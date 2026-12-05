@@ -9,6 +9,17 @@
         <description>Hourglass updates feed.</description>
         <language>en</language>
         <item>
+            <title>Version 0.4.3</title>
+            <pubDate>Sat, 05 Dec 2026 06:00:55 +0000</pubDate>
+            <sparkle:version>10</sparkle:version>
+            <sparkle:shortVersionString>0.4.3</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <enclosure
+                url="https://hourglass-downloads.ammesatyajit.workers.dev/update/0.4.3/Hourglass.dmg"
+                type="application/octet-stream"
+                sparkle:edSignature="UpGb1BuyQQTBfUT1QnELlO7bDwi8njs6G1YuRXE6RlQxsfRoPpBbvUnjVkFLWfUXK6KscBw6GKuTTkYgi1DeBQ==" length="21332920" />
+        </item>
+        <item>
             <title>Version 0.4.2</title>
             <pubDate>Tue, 01 Sep 2026 03:18:48 +0000</pubDate>
             <sparkle:version>9</sparkle:version>
