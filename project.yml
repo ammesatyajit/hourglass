@@ -104,6 +104,8 @@ targets:
     sources:
       - path: Sources
         excludes:
+          # CLI has top-level code; it collides with the app's @main.
+          - CLI
           - NL/MLXRuntime.swift
           - NL/ModelDownloader.swift
           - NL/NLModelPreference.swift
