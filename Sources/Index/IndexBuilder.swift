@@ -230,11 +230,12 @@ public enum IndexBuilder {
             // Read the stamp with `try`, not `try?`: a transient read error
             // must surface and retry on the next sync pass, not masquerade
             // as a missing stamp and discard a healthy window corpus.
-            let windowedBehind = try store.lastWindowedROWID() < last
             let stampedVersion = try store.state(.windowAlgorithmVersion)
                 .flatMap(Int.init) ?? 1
-            if windowedBehind || stampedVersion < ConversationWindowIndexer.algorithmVersion {
+            if stampedVersion < ConversationWindowIndexer.algorithmVersion {
                 _ = try ConversationWindowIndexer.rebuildAll(store: store)
+            } else {
+                try catchUpWindows(store: store, indexedThrough: last)
             }
             return 0   // Nothing new.
         }
@@ -302,35 +303,72 @@ public enum IndexBuilder {
                 try store.setState(.lastIndexedROWID, value: String(maxROWIDSeen))
             }
         }
-        // If the window checkpoint already trailed the message checkpoint
-        // BEFORE this pass ingested anything (an interrupted rebuild or
-        // tail update), a tail rebuild keyed on `last` would skip every
-        // row the interrupted pass never windowed and then advance the
-        // checkpoint past them — silently shrinking semantic search.
-        // Rebuild the window corpus instead; the steady state is
-        // `windowedBefore == last`, so this costs nothing when healthy.
-        let windowedBefore = try store.lastWindowedROWID()
-        if windowedBefore < last {
+        // The window phase resumes from the windows' own checkpoint rather
+        // than from `last`: a prior pass can commit message-FTS batches and
+        // then die before its window phase finishes, leaving rows between
+        // `lastWindowedROWID` and `last` unwindowed. Keying the resume on
+        // `last` would skip exactly those rows' chats and then advance the
+        // window checkpoint past them — silently shrinking semantic search
+        // (Codex audit P1 #4). In the healthy steady state the checkpoints
+        // agree and this is the ordinary tail update over just the new rows.
+        try catchUpWindows(store: store, indexedThrough: maxROWIDSeen)
+        return indexed
+    }
+
+    /// Bring conversation windows to parity with message FTS, resuming from
+    /// the windows' own checkpoint (`lastWindowedROWID`) instead of the
+    /// message checkpoint, so an interrupted pass loses no chat: every chat
+    /// touched by a row past the window checkpoint — including rows an
+    /// earlier pass indexed but never windowed — gets a tail rebuild before
+    /// the checkpoint moves.
+    ///
+    /// Why the targeted resume is safe to re-run from any crash point:
+    /// `lastWindowedROWID > 0` is only ever published after a window pass
+    /// completed every affected chat (`rebuildAll` resets it to 0 inside
+    /// its wipe transaction; `rebuildChats` advances it only after its last
+    /// chat commits), and each chat's tail rebuild is a single transaction
+    /// that also replaces stale windows referencing rows past the resume
+    /// boundary. So at `W = lastWindowedROWID`, the corpus is a clean-
+    /// equivalent build through `W` plus, at worst, whole-chat updates a
+    /// killed pass already committed — and re-running those chats' tail
+    /// rebuilds from `W` is idempotent (no duplicate windows, same final
+    /// membership as a from-scratch build). Chats with no row past `W`
+    /// are already at their clean state and stay untouched, keeping their
+    /// window rows and backfilled embeddings.
+    ///
+    /// A checkpoint of zero means an interrupted full rebuild: the corpus
+    /// may hold a partial prefix of some chat's windows, about which the
+    /// per-chat tail resume can prove nothing — fall back to the full
+    /// rebuild. (`rebuildChats` likewise falls back internally when the
+    /// persisted window-algorithm stamp is outdated.)
+    private static func catchUpWindows(
+        store: IndexStore,
+        indexedThrough: Int64
+    ) throws {
+        let windowedThrough = try store.lastWindowedROWID()
+        guard windowedThrough < indexedThrough else { return }
+        if windowedThrough == 0 {
             _ = try ConversationWindowIndexer.rebuildAll(store: store)
-            return indexed
+            return
         }
         let affectedChats: Set<Int64> = try store.dbQueue.read { db in
             Set(try Int64.fetchAll(db, sql: """
                 SELECT DISTINCT chat_id
                 FROM message_meta
                 WHERE rowid > ? AND chat_id IS NOT NULL
-            """, arguments: [last]))
+            """, arguments: [windowedThrough]))
         }
-        if !affectedChats.isEmpty {
+        if affectedChats.isEmpty {
+            // Rows without a chat are never windowed by any build path, so
+            // the corpus already equals a clean build; record the parity.
+            try store.setState(.lastWindowedROWID, value: String(indexedThrough))
+        } else {
             _ = try ConversationWindowIndexer.rebuildChats(
                 affectedChats,
                 store: store,
-                afterRowID: last
+                afterRowID: windowedThrough
             )
-        } else {
-            try store.setState(.lastWindowedROWID, value: String(maxROWIDSeen))
         }
-        return indexed
     }
 
     /// Re-emit the mirror rows for the past `days` of messages, in case

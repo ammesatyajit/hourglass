@@ -47,7 +47,7 @@ final class ConversationWindowRetrievalTests: XCTestCase {
     private func insertSourceMessage(
         store: IndexStore,
         rowID: Int64,
-        chatID: Int64,
+        chatID: Int64?,
         body: String,
         minuteOffset: Int,
         isFromMe: Bool,
@@ -70,7 +70,7 @@ final class ConversationWindowRetrievalTests: XCTestCase {
     private func insertSourceMessageRawDate(
         store: IndexStore,
         rowID: Int64,
-        chatID: Int64,
+        chatID: Int64?,
         body: String,
         rawDate: Int64,
         isFromMe: Bool,
@@ -1054,5 +1054,307 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             embedding,
             "a vector encoded for the old body must not attach to the replacement window"
         )
+    }
+
+    // MARK: - Interrupted window phase recovery (Codex P1 #4)
+
+    /// Minimal real chat.db for end-to-end `IndexBuilder` tests: exactly the
+    /// tables and columns the builder's SELECT touches. `balloon_bundle_id`
+    /// and `message_attachment_join` are intentionally absent — the builder
+    /// probes for both and substitutes defaults.
+    private func makeSourceChatDB(at url: URL) throws -> DatabaseQueue {
+        let queue = try DatabaseQueue(path: url.path)
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE message (
+                    ROWID INTEGER PRIMARY KEY,
+                    guid TEXT,
+                    text TEXT,
+                    attributedBody BLOB,
+                    date INTEGER NOT NULL,
+                    is_from_me INTEGER NOT NULL DEFAULT 0,
+                    handle_id INTEGER,
+                    associated_message_type INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            try db.execute(sql: """
+                CREATE TABLE chat_message_join (
+                    chat_id INTEGER,
+                    message_id INTEGER
+                )
+            """)
+        }
+        return queue
+    }
+
+    private func appendSourceRow(
+        _ queue: DatabaseQueue,
+        rowID: Int64,
+        chatID: Int64?,
+        body: String,
+        minuteOffset: Int,
+        isFromMe: Bool,
+        handleID: Int64?
+    ) throws {
+        let date = Date(timeIntervalSince1970: 1_700_000_000 + Double(minuteOffset * 60))
+        try queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO message(
+                    ROWID, guid, text, date, is_from_me, handle_id,
+                    associated_message_type
+                ) VALUES (?, ?, ?, ?, ?, ?, 0)
+            """, arguments: [
+                rowID, "message-\(rowID)", body,
+                MessageDate.nanosecondsSinceMacEpoch(from: date),
+                isFromMe ? 1 : 0, handleID,
+            ])
+            if let chatID {
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join(chat_id, message_id) VALUES (?, ?)",
+                    arguments: [chatID, rowID]
+                )
+            }
+        }
+    }
+
+    private func persistedWindowCount(store: IndexStore) throws -> Int {
+        try store.dbQueue.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM conversation_window") ?? -1
+        }
+    }
+
+    /// Build the exact Codex P1 #4 precondition: message FTS committed
+    /// through row 14 while conversation windows (and their checkpoint)
+    /// cover only rows 1–12 — the state a crash leaves between catchUp's
+    /// per-batch ingestion checkpoints and its window phase. Chat 1
+    /// (rows 1–8) is fully windowed and untouched by the gap; chat 2's
+    /// rows 13–14 sit in message FTS but belong to no window.
+    private func makeInterruptedWindowPhaseFixture(
+        in directory: URL,
+        gapChatID: Int64? = 2
+    ) throws -> (source: DatabaseQueue, sourceURL: URL, store: IndexStore) {
+        let sourceURL = directory.appending(path: "chat.db")
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<8 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        for index in 0..<4 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 9), chatID: 2,
+                body: "beta turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 202
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.lastWindowedROWID(), 12)
+
+        // The gap: rows 13–14 reach the source and the message mirror
+        // (batch checkpoints commit before the window phase runs), but
+        // the process dies before any window work happens.
+        for (rowID, offset) in [(Int64(13), 4), (14, 5)] {
+            try appendSourceRow(
+                source, rowID: rowID, chatID: gapChatID,
+                body: "beta turn \(offset)", minuteOffset: offset,
+                isFromMe: rowID.isMultiple(of: 2),
+                handleID: rowID.isMultiple(of: 2) ? nil : 202
+            )
+            try insertSourceMessage(
+                store: store, rowID: rowID, chatID: gapChatID,
+                body: "beta turn \(offset)", minuteOffset: offset,
+                isFromMe: rowID.isMultiple(of: 2),
+                handleID: rowID.isMultiple(of: 2) ? nil : 202
+            )
+        }
+        try store.setState(.lastIndexedROWID, value: "14")
+        return (source, sourceURL, store)
+    }
+
+    /// Plant a recognizable embedding on one of a chat's windows so tests
+    /// can tell whether that window ROW survived a sync: a full-store
+    /// rebuild wipes it, a targeted resume must leave untouched chats'
+    /// windows (ids, backfilled vectors) in place.
+    private func plantMarkerEmbedding(
+        store: IndexStore,
+        chatID: Int64
+    ) throws -> (id: Int64, marker: Data) {
+        let marker = Data([0xBE, 0xEF, 0xBE, 0xEF])
+        let id = try XCTUnwrap(try store.dbQueue.read { db in
+            try Int64.fetchOne(db, sql: """
+                SELECT id FROM conversation_window WHERE chat_id = ? ORDER BY id LIMIT 1
+            """, arguments: [chatID])
+        })
+        try store.dbQueue.write { db in
+            try db.execute(
+                sql: "UPDATE conversation_window SET embedding = ? WHERE id = ?",
+                arguments: [marker, id]
+            )
+        }
+        return (id, marker)
+    }
+
+    private func embedding(store: IndexStore, windowID: Int64) throws -> Data? {
+        try store.dbQueue.read { db in
+            try Data.fetchOne(
+                db,
+                sql: "SELECT embedding FROM conversation_window WHERE id = ?",
+                arguments: [windowID]
+            )
+        }
+    }
+
+    /// Exact Codex audit P1 #4 repro: windows complete through row 12,
+    /// message FTS through row 14 (chat 2's rows 13–14 never windowed),
+    /// and row 15 arrives in chat 3 before the restart. The next sync
+    /// must still window the gap rows — selecting affected chats from
+    /// the message checkpoint would skip chat 2 (touched only by rows
+    /// between the two checkpoints) and then advance the window
+    /// checkpoint past it forever. The healed corpus must equal a clean
+    /// build of the same source.
+    func testRestartAfterInterruptedWindowPhaseWindowsTheGapChats() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, sourceURL, store) = try makeInterruptedWindowPhaseFixture(in: directory)
+
+        // Row 15 arrives in a different chat before the restart, so the
+        // sync pass has fresh mail and cannot rely on a no-work repair.
+        try appendSourceRow(
+            source, rowID: 15, chatID: 3, body: "gamma turn 0",
+            minuteOffset: 0, isFromMe: false, handleID: 303
+        )
+
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
+
+        let healed = try windowSnapshots(store: store)
+        XCTAssertTrue(
+            Set(healed.flatMap(\.memberRowIDs)).isSuperset(of: [13, 14, 15]),
+            "rows between the window and message checkpoints must be windowed"
+        )
+        XCTAssertEqual(try store.lastWindowedROWID(), 15)
+        XCTAssertTrue(try store.conversationWindowsAreReady())
+        XCTAssertEqual(
+            try persistedWindowCount(store: store), healed.count,
+            "no two persisted windows may describe the same exchange"
+        )
+
+        let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
+        XCTAssertEqual(healed, try windowSnapshots(store: freshStore))
+    }
+
+    /// The recovery must resume from the windows' own checkpoint, not
+    /// rebuild the whole corpus: only a sliver was missed, so chats with
+    /// no row past that checkpoint keep their window rows — and their
+    /// backfilled embeddings — in place.
+    func testWindowResumeLeavesUntouchedChatsInPlace() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, sourceURL, store) = try makeInterruptedWindowPhaseFixture(in: directory)
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+
+        try appendSourceRow(
+            source, rowID: 15, chatID: 3, body: "gamma turn 0",
+            minuteOffset: 0, isFromMe: false, handleID: 303
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
+
+        XCTAssertEqual(
+            try embedding(store: store, windowID: markerID), marker,
+            "an untouched chat's windows must not be rebuilt (and its backfilled vectors must not be wiped) when only a sliver of the corpus was missed"
+        )
+        XCTAssertEqual(try store.lastWindowedROWID(), 15)
+        let healed = try windowSnapshots(store: store)
+        let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
+        XCTAssertEqual(healed, try windowSnapshots(store: freshStore))
+    }
+
+    /// A resume killed between chats — one gap chat's tail already
+    /// committed, the checkpoint not yet advanced — must finish
+    /// idempotently on the next sync pass: the twice-processed chat gains
+    /// no duplicate windows, the remaining chat is windowed, untouched
+    /// chats stay in place, and the checkpoint advances only now. This
+    /// exercises the no-work repair branch (no new source rows).
+    func testResumeKilledBetweenChatsFinishesIdempotently() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, sourceURL, store) = try makeInterruptedWindowPhaseFixture(in: directory)
+
+        // Row 15 reached both the source and the message mirror before the
+        // killed resume ran, so the retry sees no new mail at all.
+        try appendSourceRow(
+            source, rowID: 15, chatID: 3, body: "gamma turn 0",
+            minuteOffset: 0, isFromMe: false, handleID: 303
+        )
+        try insertSourceMessage(
+            store: store, rowID: 15, chatID: 3, body: "gamma turn 0",
+            minuteOffset: 0, isFromMe: false, handleID: 303
+        )
+        try store.setState(.lastIndexedROWID, value: "15")
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+
+        // The killed resume already committed chat 2's tail rebuild…
+        _ = try ConversationWindowIndexer.rebuildChats(
+            [2], store: store, afterRowID: 12, includeEmbeddings: false
+        )
+        // …but died before every affected chat was done, so the window
+        // checkpoint it would have published never landed.
+        try store.setState(.lastWindowedROWID, value: "12")
+
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+
+        let healed = try windowSnapshots(store: store)
+        XCTAssertTrue(Set(healed.flatMap(\.memberRowIDs)).isSuperset(of: [13, 14, 15]))
+        XCTAssertEqual(
+            try persistedWindowCount(store: store), healed.count,
+            "re-running an already-committed chat's tail rebuild must not double-window it"
+        )
+        XCTAssertEqual(try store.lastWindowedROWID(), 15)
+        XCTAssertTrue(try store.conversationWindowsAreReady())
+        XCTAssertEqual(try embedding(store: store, windowID: markerID), marker)
+
+        let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
+        XCTAssertEqual(healed, try windowSnapshots(store: freshStore))
+    }
+
+    /// Gap rows that belong to no chat are never windowed by any build
+    /// path, so the resume must advance the window checkpoint past them
+    /// without touching the corpus — not fall back to a full rebuild.
+    func testResumeAdvancesPastChatlessGapRowsWithoutRebuilding() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, sourceURL, store) = try makeInterruptedWindowPhaseFixture(
+            in: directory, gapChatID: nil
+        )
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+        let before = try windowSnapshots(store: store)
+
+        // The new arrival is chatless too: the resume has nothing to
+        // window, yet must still record parity.
+        try appendSourceRow(
+            source, rowID: 15, chatID: nil, body: "gamma turn 0",
+            minuteOffset: 0, isFromMe: false, handleID: 303
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
+
+        XCTAssertEqual(try store.lastWindowedROWID(), 15)
+        XCTAssertTrue(try store.conversationWindowsAreReady())
+        XCTAssertEqual(try windowSnapshots(store: store), before)
+        XCTAssertEqual(try embedding(store: store, windowID: markerID), marker)
     }
 }
