@@ -91,10 +91,11 @@ extension MessageSearchTools {
         for hit in distinctHits {
             var window = hit.memberRowIDs.compactMap { resultMap[$0] }
             if let range = request.dateRange {
-                // Half-open — `range.upperBound` is the exclusive end
-                // instant; plain `contains` would keep a row stamped
-                // exactly at the next period's first instant.
-                window.removeAll { !range.containsHalfOpen($0.message.date) }
+                // Half-open membership on the STORED timestamp — the
+                // materialized `Date` rounds (~119 ns), so a row 1 ns
+                // before the cutoff would be wrongly rejected here after
+                // every SQL path included it. See Result.isWithinHalfOpen.
+                window.removeAll { !$0.isWithinHalfOpen(range) }
             }
             // Search long pasted text through normal message FTS, but exclude
             // it from conversational ranking. Keep the surrounding ordinary

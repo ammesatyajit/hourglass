@@ -301,18 +301,31 @@ final class SearchDateReviewRound2Tests: XCTestCase {
         let hi = cal.dateInterval(of: .day, for: lo)!.end
         let (sql, args) = DashboardLoader.dateClause(lo...hi, upperExclusive: true)
         XCTAssertFalse(sql.contains("BETWEEN"))
+        XCTAssertEqual(args.count, 4)
+        // BIT-FOR-BIT the engines' binds: raw ns pair + raw Double
+        // seconds pair, half-open. (An earlier version reused the
+        // dashboard's integer-seconds grid, whose negative lower-bound
+        // floor turned an empty pre-2001 range into a one-second window.)
         let ns = args.compactMap { $0 as? Int64 }
-        XCTAssertEqual(ns.count, 4)
-        XCTAssertEqual(ns[1], MessageDate.nanosecondsSinceMacEpoch(from: hi),
-                       "the exclusive bound IS the cutoff — no +1 ns, no back-off")
+        XCTAssertEqual(ns, [
+            MessageDate.nanosecondsSinceMacEpoch(from: lo),
+            MessageDate.nanosecondsSinceMacEpoch(from: hi),
+        ], "the exclusive bound IS the cutoff — no +1 ns, no back-off")
+        let secs = args.compactMap { $0 as? TimeInterval }
+        XCTAssertEqual(secs, [
+            MessageDate.secondsSinceMacEpoch(from: lo),
+            MessageDate.secondsSinceMacEpoch(from: hi),
+        ], "legacy branch binds the same seconds search binds")
         // A row half a millisecond before midnight is inside; the next
         // midnight itself is out — exactly like the search engines.
-        let finalMS = MessageDate.nanosecondsSinceMacEpoch(from: hi) - 500_000
-        XCTAssertLessThan(finalMS, ns[1])
-        // Degenerate timestamped range: `>= x AND < x` matches nothing.
-        let (_, dArgs) = DashboardLoader.dateClause(lo...lo, upperExclusive: true)
-        let dNS = dArgs.compactMap { $0 as? Int64 }
-        XCTAssertEqual(dNS[0], dNS[1], "empty on the aggregate side like in search")
+        XCTAssertLessThan(MessageDate.nanosecondsSinceMacEpoch(from: hi) - 500_000, ns[1])
+        // Degenerate timestamped range: `>= x AND < x` matches nothing —
+        // including the pre-2001 legacy case codex round 3 flagged
+        // (2000-12-31T23:59:59Z at both ends must NOT become [−2, −1)).
+        let pre2001 = Date(timeIntervalSinceReferenceDate: -1)
+        let (_, dArgs) = DashboardLoader.dateClause(pre2001...pre2001, upperExclusive: true)
+        let dSecs = dArgs.compactMap { $0 as? TimeInterval }
+        XCTAssertEqual(dSecs, [-1.0, -1.0], "empty on the aggregate side like in search")
         // Dashboard default is untouched: inclusive cutoff = upper + 1 ns.
         let (_, incArgs) = DashboardLoader.dateClause(lo...hi)
         let incNS = incArgs.compactMap { $0 as? Int64 }
@@ -501,6 +514,151 @@ final class SearchDateReviewRound3Tests: XCTestCase {
             whole,
             "the 119 ns the Date carries must survive the helper"
         )
+    }
+}
+
+// MARK: - Review round 4 (codex 2026-12-08 on the round-3 commit)
+
+/// Round-4 findings: period ADDITION preserves the clock time across a
+/// DST-skipped midnight (America/Asuncion's months/days can start at
+/// 01:00), Swift-side membership on the materialized `Date` loses the
+/// stored timestamp's final ~119 ns at a cutoff, and the dashboard's
+/// integer-seconds grid broke the engine-equivalence of `upperExclusive`
+/// for pre-2001 bounds (covered in the round-2 class's cutoff test).
+final class SearchDateReviewRound4Tests: XCTestCase {
+
+    /// Asuncion skipped midnight on 2023-10-01 (DST start): the civil day
+    /// and the month both begin at 01:00.
+    private var asuncion: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "America/Asuncion")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+
+    private func date(_ y: Int, _ mo: Int, _ d: Int, _ h: Int = 12, _ mi: Int = 0) -> Date {
+        asuncion.date(from: DateComponents(
+            year: y, month: mo, day: d, hour: h, minute: mi))!
+    }
+
+    func testAsuncionSkipsMidnight_precondition() {
+        let oct = asuncion.dateInterval(of: .month, for: date(2023, 10, 15))!
+        XCTAssertEqual(asuncion.component(.hour, from: oct.start), 1,
+                       "fixture: October 2023 must start at 01:00 in Asuncion")
+        let nov = asuncion.dateInterval(of: .month, for: date(2023, 11, 15))!
+        XCTAssertEqual(asuncion.component(.hour, from: nov.start), 0)
+    }
+
+    /// "in October 2023": month ADDITION carried October's 01:00 start
+    /// into November, so a November 1 00:30 message leaked into October's
+    /// window. Interval-derived bounds end at November's genuine first
+    /// instant.
+    func testNamedMonthEndsAtNextMonthsGenuineFirstInstant_acrossSkippedMidnight() throws {
+        let named = try XCTUnwrap(ScopedPersonQuery.parseNamedMonth(
+            from: "plans in october 2023", now: date(2023, 11, 20),
+            calendar: asuncion))
+        let oct = asuncion.dateInterval(of: .month, for: date(2023, 10, 15))!
+        XCTAssertEqual(named.0.lowerBound, oct.start, "October's true 01:00 start")
+        XCTAssertEqual(named.0.upperBound, oct.end, "November's true 00:00 start")
+        XCTAssertFalse(named.0.containsHalfOpen(date(2023, 11, 1, 0, 30)),
+                       "Nov 1 00:30 belongs to November")
+    }
+
+    /// "last month" during October 2023: subtracting a month from
+    /// October's 01:00 start landed on Sep 1 01:00, dropping September's
+    /// first hour (half past midnight existed in September — no skip
+    /// there). And during November, last month must cover October from
+    /// its genuine 01:00 start through November's 00:00 start.
+    func testLastMonthWindows_acrossSkippedMidnight() throws {
+        let (sept, _) = ScopedPersonQuery.parseWindow(
+            from: "what did we plan last month", now: date(2023, 10, 15),
+            calendar: asuncion)
+        let s = try XCTUnwrap(sept)
+        XCTAssertTrue(s.containsHalfOpen(date(2023, 9, 1, 0, 30)),
+                      "September's first half hour is September")
+        let oct = asuncion.dateInterval(of: .month, for: date(2023, 10, 15))!
+        XCTAssertEqual(s.upperBound, oct.start)
+
+        let (octR, _) = ScopedPersonQuery.parseWindow(
+            from: "what did we plan last month", now: date(2023, 11, 20),
+            calendar: asuncion)
+        let o = try XCTUnwrap(octR)
+        XCTAssertEqual(o.lowerBound, oct.start)
+        XCTAssertEqual(o.upperBound, oct.end)
+    }
+
+    /// PlanJSON `.yesterday` around the skip: on October 2 the window is
+    /// [Oct 1 01:00, Oct 2 00:00); on the skip day itself it is
+    /// [Sep 30 00:00, Oct 1 01:00). Both tile exactly with `.today`.
+    func testPlanJSONYesterdayTilesAcrossSkippedMidnight() throws {
+        let dayAfter = date(2023, 10, 2)
+        let y1 = try XCTUnwrap(PlanJSON.TimeWindow.yesterday.toDateRange(
+            now: dayAfter, calendar: asuncion))
+        XCTAssertEqual(asuncion.component(.hour, from: y1.lowerBound), 1,
+                       "the skip day's genuine first instant")
+        XCTAssertEqual(y1.upperBound, asuncion.startOfDay(for: dayAfter))
+
+        let skipDay = date(2023, 10, 1)
+        let y0 = try XCTUnwrap(PlanJSON.TimeWindow.yesterday.toDateRange(
+            now: skipDay, calendar: asuncion))
+        XCTAssertEqual(y0.upperBound, asuncion.startOfDay(for: skipDay),
+                       "yesterday ends where the 01:00 day begins")
+        XCTAssertEqual(asuncion.component(.day, from: y0.lowerBound), 30)
+
+        let lastMo = try XCTUnwrap(PlanJSON.TimeWindow.lastMonth.toDateRange(
+            now: date(2023, 11, 20), calendar: asuncion))
+        let oct = asuncion.dateInterval(of: .month, for: date(2023, 10, 15))!
+        XCTAssertEqual(lastMo.lowerBound, oct.start)
+        XCTAssertEqual(lastMo.upperBound, oct.end)
+    }
+
+    /// Membership on the STORED timestamp: a row 1 ns before the cutoff
+    /// materializes to a `Date` that rounds to the cutoff itself (~119 ns
+    /// ulp), so the Date-space check rejected a row every SQL path
+    /// included. `isWithinHalfOpen` judges the raw value instead.
+    func testMembershipUsesStoredTimestampAtTheCutoff() {
+        var la = Calendar(identifier: .gregorian)
+        la.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let day = la.dateInterval(
+            of: .day, for: la.date(from: DateComponents(year: 2026, month: 4, day: 15))!)!
+        let range = day.start...day.end
+        let cutoffNS = MessageDate.nanosecondsSinceMacEpoch(from: day.end)
+
+        func result(raw: Int64?, date: Date) -> MessageSearch.Result {
+            MessageSearch.Result(
+                message: Message(
+                    id: 1, guid: "g", date: date, isFromMe: false,
+                    chatRowID: 1, senderHandle: nil, chatStyle: 45,
+                    chatDisplayName: nil, body: "x", associatedMessageType: 0),
+                partnerName: "p", senderName: "s",
+                pageCursor: raw.map { MessageSearch.PageCursor(rawDate: $0, rowID: 1) })
+        }
+
+        // 1 ns before midnight: Date materialization rounds TO midnight —
+        // the raw check must still include it.
+        let justBefore = result(raw: cutoffNS - 1,
+                                date: MessageDate.date(fromRaw: cutoffNS - 1))
+        XCTAssertFalse(range.containsHalfOpen(justBefore.message.date),
+                       "sanity: the Date-space check is exactly what loses this row")
+        XCTAssertTrue(justBefore.isWithinHalfOpen(range))
+
+        // Exactly midnight stays out.
+        XCTAssertFalse(result(raw: cutoffNS,
+                              date: MessageDate.date(fromRaw: cutoffNS))
+            .isWithinHalfOpen(range))
+
+        // Legacy seconds-format row at the boundary second.
+        let cutoffS = Int64(MessageDate.secondsSinceMacEpoch(from: day.end))
+        XCTAssertTrue(result(raw: cutoffS - 1,
+                             date: MessageDate.date(fromRaw: cutoffS - 1))
+            .isWithinHalfOpen(range))
+        XCTAssertFalse(result(raw: cutoffS,
+                              date: MessageDate.date(fromRaw: cutoffS))
+            .isWithinHalfOpen(range))
+
+        // Hand-built rows (nil cursor) fall back to the Date-space check.
+        XCTAssertTrue(result(raw: nil, date: day.start).isWithinHalfOpen(range))
+        XCTAssertFalse(result(raw: nil, date: day.end).isWithinHalfOpen(range))
     }
 }
 

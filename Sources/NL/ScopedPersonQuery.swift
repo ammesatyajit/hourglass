@@ -231,8 +231,12 @@ public enum ScopedPersonQuery {
     ///   - "last week/month/year", "this week/month/year", "yesterday",
     ///     "recently".
     ///   - "in <Month>" / "in <Month> <Year>" → that calendar month.
-    static func parseWindow(from query: String, now: Date) -> (ClosedRange<Date>?, String) {
-        let cal = Calendar(identifier: .gregorian)
+    static func parseWindow(
+        from query: String,
+        now: Date,
+        calendar: Calendar = Calendar(identifier: .gregorian)
+    ) -> (ClosedRange<Date>?, String) {
+        let cal = calendar
 
         // 1. "N units ago" — reuse RuleBasedQueryBuilder's number parsing and
         //    center the window on the target. Pad proportionally to the unit
@@ -280,10 +284,15 @@ public enum ScopedPersonQuery {
             // THIS month's first instant, EXCLUSIVE: the consumers render
             // `date < upper` (DateExpression.swift convention), so the old
             // `− 1 s` upper dropped a message in the month's final second
-            // (codex round-2 P2, 2026-12-08).
-            if let startOfThis = cal.date(from: cal.dateComponents([.year, .month], from: now)),
-               let startOfPrev = cal.date(byAdding: .month, value: -1, to: startOfThis) {
-                return (startOfPrev...startOfThis, "last month")
+            // (codex round-2 P2, 2026-12-08). Both endpoints come from
+            // `dateInterval(of: .month)` — month-ADDITION preserves the
+            // clock time, so in a zone whose month starts at 01:00 (DST
+            // skips midnight, e.g. America/Asuncion Oct 2023) it missed
+            // the first hour of the month (codex round-3 P2, 2026-12-08).
+            if let thisMonth = cal.dateInterval(of: .month, for: now),
+               let prevMonth = cal.dateInterval(
+                   of: .month, for: thisMonth.start.addingTimeInterval(-1)) {
+                return (prevMonth.start...prevMonth.end, "last month")
             }
         }
         if lower.contains("this month") {
@@ -299,7 +308,7 @@ public enum ScopedPersonQuery {
         if lower.contains("recently"), let r = range(daysBack: 30) { return (r, "recently") }
 
         // 3. "in <Month> [<Year>]".
-        if let monthRange = parseNamedMonth(from: query, now: now) {
+        if let monthRange = parseNamedMonth(from: query, now: now, calendar: cal) {
             return monthRange
         }
 
@@ -317,8 +326,12 @@ public enum ScopedPersonQuery {
     /// Parse "in May", "in May 2026" → that calendar month's range. When no
     /// year is given, pick the most RECENT past occurrence of that month
     /// (matches how people refer to "in May" meaning the last May).
-    static func parseNamedMonth(from query: String, now: Date) -> (ClosedRange<Date>, String)? {
-        let cal = Calendar(identifier: .gregorian)
+    static func parseNamedMonth(
+        from query: String,
+        now: Date,
+        calendar: Calendar = Calendar(identifier: .gregorian)
+    ) -> (ClosedRange<Date>, String)? {
+        let cal = calendar
         let tokens = query.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
         for (i, tok) in tokens.enumerated() {
             guard let month = monthNames[tok] else { continue }
@@ -340,12 +353,16 @@ public enum ScopedPersonQuery {
                 guard let prev = cal.date(from: comps) else { continue }
                 start = prev
             }
-            // Upper bound = the NEXT month's first instant, EXCLUSIVE under
-            // the consumers' `date < upper` — the old `− 1 s` lost the
-            // month's final second (codex round-2 P2, 2026-12-08).
-            guard let nextMonth = cal.date(byAdding: .month, value: 1, to: start) else { continue }
+            // Bounds from the month's `dateInterval`: `end` is the NEXT
+            // month's genuine first instant, EXCLUSIVE under the
+            // consumers' `date < upper` (the old `− 1 s` lost the month's
+            // final second — codex round-2 P2). Month-ADDITION would
+            // preserve the clock time across a skipped midnight (a month
+            // starting at 01:00 would leak the next month's first hour in
+            // — codex round-3 P2, 2026-12-08, America/Asuncion Oct 2023).
+            guard let interval = cal.dateInterval(of: .month, for: start) else { continue }
             let label = "in \(tok.capitalized)\(hasExplicitYear ? " \(year)" : "")"
-            return (start...nextMonth, label)
+            return (interval.start...interval.end, label)
         }
         return nil
     }

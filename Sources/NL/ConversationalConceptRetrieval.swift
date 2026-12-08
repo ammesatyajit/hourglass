@@ -449,8 +449,10 @@ extension NLAgent {
             var byID: [Int64: MessageSearch.Result] = [seed.message.id: seed]
             for result in local + context {
                 guard result.message.chatRowID == seed.message.chatRowID else { continue }
-                // Half-open membership — see ClosedRange.containsHalfOpen.
-                if let dateRange, !dateRange.containsHalfOpen(result.message.date) { continue }
+                // Half-open membership on the STORED timestamp (the
+                // materialized Date rounds ~119 ns at the cutoff) — see
+                // Result.isWithinHalfOpen.
+                if let dateRange, !result.isWithinHalfOpen(dateRange) { continue }
                 byID[result.message.id] = result
             }
             let sorted = byID.values.sorted { $0.message.date < $1.message.date }

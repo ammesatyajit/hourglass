@@ -2140,3 +2140,29 @@ public struct MessageSearch: Sendable {
         return hs
     }
 }
+
+extension MessageSearch.Result {
+    /// Half-open date-range membership judged on the STORED chat.db
+    /// timestamp when the row carries one (`pageCursor.rawDate` — both
+    /// engines set it on every row they return), using the same
+    /// dual-format ns/seconds comparison the SQL predicates make.
+    ///
+    /// Why not `message.date`: materializing the raw timestamp into a
+    /// `Date` costs ~119 ns of Double rounding at modern instants, so a
+    /// row stored 1 ns BEFORE a midnight cutoff rounds TO midnight — a
+    /// `Date`-space check then rejects a row every SQL path included
+    /// (codex round-3 P3, 2026-12-08). Hand-built rows (nil cursor — NL
+    /// synthesis, tests) fall back to the `Date`-space half-open check.
+    public func isWithinHalfOpen(_ range: ClosedRange<Date>) -> Bool {
+        guard let raw = pageCursor?.rawDate else {
+            return range.containsHalfOpen(message.date)
+        }
+        if raw > 1_000_000_000_000 { // ns-format row (post-10.13)
+            return raw >= MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
+                && raw < MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
+        }
+        let rawSeconds = TimeInterval(raw) // legacy seconds-format row
+        return rawSeconds >= MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
+            && rawSeconds < MessageDate.secondsSinceMacEpoch(from: range.upperBound)
+    }
+}

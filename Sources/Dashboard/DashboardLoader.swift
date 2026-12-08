@@ -1793,6 +1793,28 @@ public enum DashboardLoader {
         upperExclusive: Bool = false
     ) -> (String, [DatabaseValueConvertible]) {
         guard let range else { return ("", []) }
+        // `upperExclusive` — the NL delegation's engine-convention path:
+        // bind EXACTLY what the search engines bind (raw ns pair + raw
+        // Double seconds pair, half-open), so an Ask aggregate matches a
+        // search over the same range bit-for-bit. The integer-grid logic
+        // below belongs to the dashboard's own INCLUSIVE contract; run
+        // through it, the legacy lower-bound floor turned an empty
+        // pre-2001 range [−1 s, −1 s) into [−2, −1) seconds and counted
+        // a row search excluded (codex round-3 P3, 2026-12-08).
+        if upperExclusive {
+            let sql = """
+                AND (
+                      (m.date > 1000000000000 AND m.date >= ? AND m.date < ?)
+                   OR (m.date <= 1000000000000 AND m.date >= ? AND m.date < ?)
+                )
+                """
+            return (sql, [
+                MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound),
+                MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound),
+                MessageDate.secondsSinceMacEpoch(from: range.lowerBound),
+                MessageDate.secondsSinceMacEpoch(from: range.upperBound),
+            ])
+        }
         let loNSRaw = MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
         let loNS = wholeDayBounds ? snapToMillisecond(loNSRaw) : loNSRaw
         // Legacy lower bound: smallest integer second ≥ the ns bound.
@@ -1809,9 +1831,7 @@ public enum DashboardLoader {
         // (saturating so Date.distantFuture doesn't wrap).
         let hiNSInclusive = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
         let hiNSExclusive: Int64
-        if upperExclusive {
-            hiNSExclusive = hiNSInclusive // the bound IS the cutoff
-        } else if hiNSInclusive > Int64.max - 1_500_000 {
+        if hiNSInclusive > Int64.max - 1_500_000 {
             hiNSExclusive = Int64.max
         } else if hiNSInclusive < 0 {
             hiNSExclusive = hiNSInclusive + 1 // pre-2001: plain inclusive

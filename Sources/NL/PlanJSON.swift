@@ -80,8 +80,11 @@ public struct PlanJSON: Codable, Sendable, Equatable {
         /// just the carrier. The inclusive-contract DashboardLoader paths
         /// take the exclusive cutoff explicitly at the delegation boundary
         /// (`Tools.swift` passes `upperExclusive: true`).
-        public func toDateRange(now: Date) -> ClosedRange<Date>? {
-            let cal = Calendar(identifier: .gregorian)
+        public func toDateRange(
+            now: Date,
+            calendar: Calendar = Calendar(identifier: .gregorian)
+        ) -> ClosedRange<Date>? {
+            let cal = calendar
             switch self {
             // Rolling windows — look back from `now`, no boundary alignment.
             case .last24h:  return rollingRange(.hour,  -24, cal, now)
@@ -96,23 +99,35 @@ public struct PlanJSON: Codable, Sendable, Equatable {
             case .today:
                 return cal.startOfDay(for: now)...now
             case .yesterday:
+                // The day INTERVAL containing (today's first instant − 1 s):
+                // day-SUBTRACTION preserves the clock time, so stepping back
+                // across a DST-skipped midnight lands an hour inside the
+                // wrong day (codex round-3 P2, 2026-12-08). The interval's
+                // `end` is today's first instant by construction — the
+                // windows tile.
                 let startToday = cal.startOfDay(for: now)
-                guard let startY = cal.date(byAdding: .day, value: -1, to: startToday) else { return nil }
-                return startY...startToday
+                guard let y = cal.dateInterval(
+                    of: .day, for: startToday.addingTimeInterval(-1)) else { return nil }
+                return y.start...y.end
             case .thisWeek:
                 guard let wk = cal.dateInterval(of: .weekOfYear, for: now) else { return nil }
                 return wk.start...now
             case .lastWeek:
+                // Previous period via its own dateInterval (not period
+                // addition) — same DST reasoning as `.yesterday`.
                 guard let wk = cal.dateInterval(of: .weekOfYear, for: now),
-                      let prev = cal.date(byAdding: .weekOfYear, value: -1, to: wk.start) else { return nil }
-                return prev...wk.start
+                      let prev = cal.dateInterval(
+                          of: .weekOfYear, for: wk.start.addingTimeInterval(-1)) else { return nil }
+                return prev.start...prev.end
             case .thisMonth:
                 guard let mo = cal.dateInterval(of: .month, for: now) else { return nil }
                 return mo.start...now
             case .lastMonth:
+                // Previous period via its own dateInterval — see `.yesterday`.
                 guard let mo = cal.dateInterval(of: .month, for: now),
-                      let prev = cal.date(byAdding: .month, value: -1, to: mo.start) else { return nil }
-                return prev...mo.start
+                      let prev = cal.dateInterval(
+                          of: .month, for: mo.start.addingTimeInterval(-1)) else { return nil }
+                return prev.start...prev.end
             }
         }
 
