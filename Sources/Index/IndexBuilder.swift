@@ -227,8 +227,11 @@ public enum IndexBuilder {
             // parity, because no new rowid ever reaches the incremental
             // rebuild. Repair both states instead of leaving hybrid
             // retrieval degraded forever.
-            let windowedBehind = ((try? store.lastWindowedROWID()) ?? 0) < last
-            let stampedVersion = ((try? store.state(.windowAlgorithmVersion)) ?? nil)
+            // Read the stamp with `try`, not `try?`: a transient read error
+            // must surface and retry on the next sync pass, not masquerade
+            // as a missing stamp and discard a healthy window corpus.
+            let windowedBehind = try store.lastWindowedROWID() < last
+            let stampedVersion = try store.state(.windowAlgorithmVersion)
                 .flatMap(Int.init) ?? 1
             if windowedBehind || stampedVersion < ConversationWindowIndexer.algorithmVersion {
                 _ = try ConversationWindowIndexer.rebuildAll(store: store)

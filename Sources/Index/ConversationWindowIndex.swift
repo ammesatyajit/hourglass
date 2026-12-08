@@ -333,6 +333,12 @@ enum ConversationWindowIndexer {
             try db.execute(sql: "DELETE FROM window_member")
             try db.execute(sql: "DELETE FROM window_fts")
             try db.execute(sql: "DELETE FROM conversation_window")
+            // Readiness keys on the window checkpoint: a rebuild interrupted
+            // after its first batch must not present a partial corpus as a
+            // ready one. Reset the checkpoint in the same transaction that
+            // clears the tables; it is republished, together with the
+            // algorithm stamp, only after the final batch commits.
+            try IndexStore.setState(db: db, key: .lastWindowedROWID, value: "0")
         }
 
         // A per-chat SELECT + transaction is prohibitively expensive on a
@@ -387,8 +393,10 @@ enum ConversationWindowIndexer {
         try persistPending()
 
         let through = try store.lastIndexedROWID()
-        try store.setState(.lastWindowedROWID, value: String(through))
-        try store.setState(.windowAlgorithmVersion, value: String(algorithmVersion))
+        try store.dbQueue.write { db in
+            try IndexStore.setState(db: db, key: .lastWindowedROWID, value: String(through))
+            try IndexStore.setState(db: db, key: .windowAlgorithmVersion, value: String(algorithmVersion))
+        }
         return total
     }
 
