@@ -242,14 +242,23 @@ enum ConversationWindowIndexer {
     static let maximumIndexedMessageCharacters = 2_000
     static let maximumIndexedWindowCharacters = 12_000
 
-    /// Window-construction algorithm version stamped into `index_state`.
-    /// 2 = grid-aligned incremental rebuild. Stores produced by the earlier
-    /// tail-prefix algorithm can hold misaligned windows and messages that
-    /// belong to no window at all; incremental repair assumes a clean-
-    /// equivalent baseline, so such stores get one full window rebuild from
-    /// the message mirror (message FTS is untouched; dense vectors refill
-    /// through the utility backfill, exactly as on first launch).
-    static let algorithmVersion = 2
+    /// Window-construction algorithm and checkpoint-provenance version
+    /// stamped into `index_state`.
+    /// 2 = grid-aligned incremental rebuild. 3 = additionally guarantees
+    /// the window checkpoint's provenance: `rebuildAll` resets it inside
+    /// the wipe transaction and republishes it (with this stamp) only
+    /// after the final batch, so a positive checkpoint always describes a
+    /// complete corpus — the invariant the targeted window catch-up in
+    /// `IndexBuilder` relies on. (One interim development build stamped 2
+    /// before the reset was made atomic, so a stamp of 2 cannot vouch for
+    /// its checkpoint.) Stores stamped lower than the current version may
+    /// hold misaligned windows, messages that belong to no window at all,
+    /// or a positive checkpoint over a partially wiped corpus; incremental
+    /// repair assumes a clean-equivalent baseline, so such stores get one
+    /// full window rebuild from the message mirror (message FTS is
+    /// untouched; dense vectors refill through the utility backfill,
+    /// exactly as on first launch).
+    static let algorithmVersion = 3
 
     struct SourceMessage: Sendable, Equatable {
         let rowid: Int64

@@ -225,18 +225,9 @@ public enum IndexBuilder {
             // the window checkpoint advances — and a store written by an
             // older window algorithm stays damaged even at full checkpoint
             // parity, because no new rowid ever reaches the incremental
-            // rebuild. Repair both states instead of leaving hybrid
-            // retrieval degraded forever.
-            // Read the stamp with `try`, not `try?`: a transient read error
-            // must surface and retry on the next sync pass, not masquerade
-            // as a missing stamp and discard a healthy window corpus.
-            let stampedVersion = try store.state(.windowAlgorithmVersion)
-                .flatMap(Int.init) ?? 1
-            if stampedVersion < ConversationWindowIndexer.algorithmVersion {
-                _ = try ConversationWindowIndexer.rebuildAll(store: store)
-            } else {
-                try catchUpWindows(store: store, indexedThrough: last)
-            }
+            // rebuild. The window catch-up repairs both states instead of
+            // leaving hybrid retrieval degraded forever.
+            try catchUpWindows(store: store, indexedThrough: last)
             return 0   // Nothing new.
         }
 
@@ -336,27 +327,72 @@ public enum IndexBuilder {
     /// are already at their clean state and stay untouched, keeping their
     /// window rows and backfilled embeddings.
     ///
-    /// A checkpoint of zero means an interrupted full rebuild: the corpus
-    /// may hold a partial prefix of some chat's windows, about which the
-    /// per-chat tail resume can prove nothing — fall back to the full
-    /// rebuild. (`rebuildChats` likewise falls back internally when the
-    /// persisted window-algorithm stamp is outdated.)
+    /// The targeted resume is only provable under two preconditions, each
+    /// guarded by a full-rebuild fallback: the persisted algorithm/
+    /// provenance stamp must be current (older stamps cannot vouch for
+    /// either their windows or their checkpoint), and the checkpoint must
+    /// be nonzero (an interrupted full rebuild can leave a partial prefix
+    /// of some chat's windows, about which the per-chat tail resume can
+    /// prove nothing). One further hazard is a gap row whose chat
+    /// assignment changed in the mirror between passes (the recent-window
+    /// refresh re-snapshots rows in place): the row's former chat can hold
+    /// a committed window referencing it while owning no mirror row past
+    /// the checkpoint, so no tail rebuild would ever visit it — detected
+    /// below and likewise sent to the full rebuild. Mutations of rows at
+    /// or below the checkpoint remain the pre-existing, documented
+    /// `refreshRecentWindow` limitation: windows reflect them only when a
+    /// future edit hook rebuilds the windows that reference edited rows.
     private static func catchUpWindows(
         store: IndexStore,
         indexedThrough: Int64
     ) throws {
+        // Read the stamp with `try`, not `try?`: a transient read error
+        // must surface and retry on the next sync pass, not masquerade
+        // as a missing stamp and discard a healthy window corpus. The
+        // version check precedes every shortcut below — checkpoint parity
+        // or a chat-less gap must not postpone the one-time migration or
+        // publish readiness over a legacy corpus.
+        let stampedVersion = try store.state(.windowAlgorithmVersion)
+            .flatMap(Int.init) ?? 1
+        if stampedVersion < ConversationWindowIndexer.algorithmVersion {
+            _ = try ConversationWindowIndexer.rebuildAll(store: store)
+            return
+        }
         let windowedThrough = try store.lastWindowedROWID()
         guard windowedThrough < indexedThrough else { return }
         if windowedThrough == 0 {
             _ = try ConversationWindowIndexer.rebuildAll(store: store)
             return
         }
+        // NOT INDEXED pins the rowid-range seek: the planner otherwise
+        // satisfies DISTINCT via a walk of the whole chat_id index, which
+        // costs ~300k VM steps against a 100k-row mirror for a one-row
+        // gap versus a few dozen for the range plus a temp b-tree.
         let affectedChats: Set<Int64> = try store.dbQueue.read { db in
             Set(try Int64.fetchAll(db, sql: """
                 SELECT DISTINCT chat_id
-                FROM message_meta
+                FROM message_meta NOT INDEXED
                 WHERE rowid > ? AND chat_id IS NOT NULL
             """, arguments: [windowedThrough]))
+        }
+        // Chats whose committed windows reference rows past the checkpoint
+        // are the ones an interrupted pass already rebuilt; each must own
+        // a mirror row past the checkpoint (so its tail rebuild replaces
+        // that stale state), or its gap row was re-homed to another chat
+        // and only a full rebuild can restore clean equivalence. The probe
+        // ranges over `idx_window_member_message` and is empty both in
+        // steady state and in every append-only recovery.
+        let staleWindowChats: Set<Int64> = try store.dbQueue.read { db in
+            Set(try Int64.fetchAll(db, sql: """
+                SELECT DISTINCT cw.chat_id
+                FROM window_member wm
+                JOIN conversation_window cw ON cw.id = wm.window_id
+                WHERE wm.message_rowid > ?
+            """, arguments: [windowedThrough]))
+        }
+        if !staleWindowChats.subtracting(affectedChats).isEmpty {
+            _ = try ConversationWindowIndexer.rebuildAll(store: store)
+            return
         }
         if affectedChats.isEmpty {
             // Rows without a chat are never windowed by any build path, so

@@ -869,7 +869,10 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             memberships(migrated),
             [[1, 2, 3, 4, 5, 6, 7, 8], [5, 6, 7, 8, 9, 10, 11, 12], [9, 10, 11, 12, 13, 14]]
         )
-        XCTAssertEqual(try store.state(.windowAlgorithmVersion), "2")
+        XCTAssertEqual(
+            try store.state(.windowAlgorithmVersion),
+            String(ConversationWindowIndexer.algorithmVersion)
+        )
         _ = try ConversationWindowIndexer.rebuildAll(store: store)
         XCTAssertEqual(migrated, try windowSnapshots(store: store))
     }
@@ -941,7 +944,10 @@ final class ConversationWindowRetrievalTests: XCTestCase {
 
         XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: chatURL, store: store), 0)
         XCTAssertEqual(try windowSnapshots(store: store), healthy)
-        XCTAssertEqual(try store.state(.windowAlgorithmVersion), "2")
+        XCTAssertEqual(
+            try store.state(.windowAlgorithmVersion),
+            String(ConversationWindowIndexer.algorithmVersion)
+        )
     }
 
     /// An interrupted window rebuild leaves the checkpoint at 0; if new
@@ -1356,5 +1362,147 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         XCTAssertTrue(try store.conversationWindowsAreReady())
         XCTAssertEqual(try windowSnapshots(store: store), before)
         XCTAssertEqual(try embedding(store: store, windowID: markerID), marker)
+    }
+
+    /// One interim development build stamped algorithm version 2 while its
+    /// full rebuild could still die between wiping the corpus and
+    /// resetting the checkpoint, leaving a positive checkpoint over
+    /// missing chats. A stamp older than the current provenance version
+    /// therefore cannot vouch for its checkpoint and must take one full
+    /// rebuild instead of a trusted targeted resume (Codex review).
+    func testPreProvenanceStampCannotVouchForItsCheckpoint() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, sourceURL, store) = try makeInterruptedWindowPhaseFixture(in: directory)
+
+        // The pre-atomic interrupted rebuild wiped chat 1's windows while
+        // the stale checkpoint still claims coverage through row 12.
+        try store.dbQueue.write { db in
+            try db.execute(sql: """
+                DELETE FROM window_fts
+                WHERE rowid IN (SELECT id FROM conversation_window WHERE chat_id = 1)
+            """)
+            try db.execute(sql: """
+                DELETE FROM window_member
+                WHERE window_id IN (SELECT id FROM conversation_window WHERE chat_id = 1)
+            """)
+            try db.execute(sql: "DELETE FROM conversation_window WHERE chat_id = 1")
+        }
+        try store.setState(.windowAlgorithmVersion, value: "2")
+
+        try appendSourceRow(
+            source, rowID: 15, chatID: 3, body: "gamma turn 0",
+            minuteOffset: 0, isFromMe: false, handleID: 303
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
+
+        let healed = try windowSnapshots(store: store)
+        XCTAssertTrue(
+            Set(healed.flatMap(\.memberRowIDs)).isSuperset(of: Set(1...8)),
+            "a chat wiped by the pre-atomic rebuild must be re-windowed"
+        )
+        XCTAssertEqual(
+            try store.state(.windowAlgorithmVersion),
+            String(ConversationWindowIndexer.algorithmVersion)
+        )
+        let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
+        XCTAssertEqual(healed, try windowSnapshots(store: freshStore))
+    }
+
+    /// A chat-less gap (rows that never got a chat_message_join entry)
+    /// must not shortcut past the one-time legacy migration: advancing
+    /// the window checkpoint at a stale stamp would publish readiness
+    /// over a damaged corpus until the next idle pass (Codex review).
+    func testChatlessGapDoesNotBypassLegacyMigration() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, sourceURL, store) = try makeInterruptedWindowPhaseFixture(
+            in: directory, gapChatID: nil
+        )
+
+        // Legacy damage: chat 2 has no windows at all.
+        try store.dbQueue.write { db in
+            try db.execute(sql: """
+                DELETE FROM window_fts
+                WHERE rowid IN (SELECT id FROM conversation_window WHERE chat_id = 2)
+            """)
+            try db.execute(sql: """
+                DELETE FROM window_member
+                WHERE window_id IN (SELECT id FROM conversation_window WHERE chat_id = 2)
+            """)
+            try db.execute(sql: "DELETE FROM conversation_window WHERE chat_id = 2")
+        }
+        try store.setState(.windowAlgorithmVersion, value: "1")
+
+        try appendSourceRow(
+            source, rowID: 15, chatID: nil, body: "gamma turn 0",
+            minuteOffset: 0, isFromMe: false, handleID: 303
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
+
+        let healed = try windowSnapshots(store: store)
+        XCTAssertTrue(
+            Set(healed.flatMap(\.memberRowIDs)).isSuperset(of: Set(9...12)),
+            "the legacy migration must not be bypassed by a chat-less gap"
+        )
+        XCTAssertEqual(
+            try store.state(.windowAlgorithmVersion),
+            String(ConversationWindowIndexer.algorithmVersion)
+        )
+        XCTAssertEqual(try store.lastWindowedROWID(), 15)
+        XCTAssertTrue(try store.conversationWindowsAreReady())
+        let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
+        XCTAssertEqual(healed, try windowSnapshots(store: freshStore))
+    }
+
+    /// A gap row's chat assignment can change between the interrupted
+    /// pass and the retry (the recent-window refresh re-snapshots mirror
+    /// rows in place). When the former chat keeps a committed window
+    /// referencing the row but owns no mirror row past the checkpoint,
+    /// no tail rebuild would ever visit it — the resume must detect the
+    /// orphaned stale window and fall back to a full rebuild (Codex
+    /// review).
+    func testGapRowsReHomedToAnotherChatForceFullRecovery() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, sourceURL, store) = try makeInterruptedWindowPhaseFixture(in: directory)
+
+        // The killed resume already committed chat 2's tail, so its
+        // windows reference the gap rows 13–14…
+        _ = try ConversationWindowIndexer.rebuildChats(
+            [2], store: store, afterRowID: 12, includeEmbeddings: false
+        )
+        try store.setState(.lastWindowedROWID, value: "12")
+        // …then both gap rows were re-homed to chat 3 in the source, and
+        // the recent-window refresh mirrored the change before the retry.
+        try source.write { db in
+            try db.execute(sql: "UPDATE chat_message_join SET chat_id = 3 WHERE message_id IN (13, 14)")
+        }
+        try store.dbQueue.write { db in
+            try db.execute(sql: "UPDATE message_meta SET chat_id = 3 WHERE rowid IN (13, 14)")
+        }
+
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+
+        let healed = try windowSnapshots(store: store)
+        for snapshot in healed where !Set(snapshot.memberRowIDs).isDisjoint(with: [13, 14]) {
+            XCTAssertEqual(
+                snapshot.chatID, 3,
+                "re-homed rows must not stay searchable under their former chat"
+            )
+        }
+        XCTAssertEqual(try store.lastWindowedROWID(), 14)
+        XCTAssertTrue(try store.conversationWindowsAreReady())
+        let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
+        XCTAssertEqual(healed, try windowSnapshots(store: freshStore))
     }
 }
