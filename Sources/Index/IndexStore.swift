@@ -55,6 +55,12 @@ public final class IndexStore: @unchecked Sendable {
         /// message FTS may be ready a few seconds before window construction
         /// finishes, and hybrid search must not read a half-built corpus.
         case lastWindowedROWID = "last_windowed_rowid"
+        /// Version of the window-construction algorithm that produced the
+        /// persisted conversation windows. Missing or older than
+        /// `ConversationWindowIndexer.algorithmVersion` means the windows may
+        /// be misaligned or incomplete and get one rebuild from the message
+        /// mirror — without invalidating the (expensive) message FTS.
+        case windowAlgorithmVersion = "window_algorithm_version"
     }
 
     public enum OpenError: Error, CustomStringConvertible {

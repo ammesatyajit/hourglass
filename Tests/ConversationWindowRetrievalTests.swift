@@ -54,6 +54,28 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         handleID: Int64?
     ) throws {
         let date = Date(timeIntervalSince1970: 1_700_000_000 + Double(minuteOffset * 60))
+        try insertSourceMessageRawDate(
+            store: store,
+            rowID: rowID,
+            chatID: chatID,
+            body: body,
+            rawDate: MessageDate.nanosecondsSinceMacEpoch(from: date),
+            isFromMe: isFromMe,
+            handleID: handleID
+        )
+    }
+
+    /// Insert a mirror row with an explicit raw `message.date` value, for
+    /// fixtures mixing legacy seconds-format and nanosecond-format rows.
+    private func insertSourceMessageRawDate(
+        store: IndexStore,
+        rowID: Int64,
+        chatID: Int64,
+        body: String,
+        rawDate: Int64,
+        isFromMe: Bool,
+        handleID: Int64?
+    ) throws {
         try store.dbQueue.write { db in
             try db.execute(
                 sql: "INSERT INTO messages_fts(rowid, body) VALUES (?, ?)",
@@ -65,8 +87,7 @@ final class ConversationWindowRetrievalTests: XCTestCase {
                     associated_message_type, has_attachment, balloon_bundle_id
                 ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL)
             """, arguments: [
-                rowID, "message-\(rowID)",
-                MessageDate.nanosecondsSinceMacEpoch(from: date),
+                rowID, "message-\(rowID)", rawDate,
                 isFromMe ? 1 : 0, chatID, handleID,
             ])
         }
@@ -672,6 +693,10 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         let (store, directory) = try tempStore()
         defer { try? FileManager.default.removeItem(at: directory) }
 
+        // Stamp the algorithm version so every batch exercises the
+        // incremental path rather than the one-time legacy migration.
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+
         var nextRowID: Int64 = 1
         var lastIndexed: Int64 = 0
         func append(minuteOffsets: [Int]) throws {
@@ -786,6 +811,106 @@ final class ConversationWindowRetrievalTests: XCTestCase {
 
         let incremental = try windowSnapshots(store: store)
         XCTAssertEqual(memberships(incremental), [[1, 2, 3, 7, 4, 5, 6]])
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        XCTAssertEqual(incremental, try windowSnapshots(store: store))
+    }
+
+    /// A store written by the old tail-prefix algorithm can already be
+    /// misaligned and missing messages; grid-aligned incremental repair
+    /// assumes a clean baseline and would preserve that damage forever
+    /// (Codex re-review P1). Stores without the current algorithm-version
+    /// stamp get one full window rebuild from the message mirror.
+    func testLegacyMisalignedStoreGetsOneFullWindowRebuild() throws {
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        for index in 0..<13 {
+            try insertSourceMessage(
+                store: store,
+                rowID: Int64(index + 1),
+                chatID: 1,
+                body: "turn \(index)",
+                minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        try store.setState(.lastIndexedROWID, value: "13")
+        try store.setState(.lastWindowedROWID, value: "13")
+
+        // The old algorithm left this 13-message session with a single
+        // misaligned 6–13 window: messages 1–5 belong to no window.
+        try store.dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM window_member")
+            try db.execute(sql: "DELETE FROM window_fts")
+            try db.execute(sql: "DELETE FROM conversation_window")
+        }
+        try insertWindow(
+            store: store,
+            chatID: 1,
+            body: (5..<13).map { "turn \($0)" }.joined(separator: "\n"),
+            memberIDs: Array(6...13),
+            fromMe: (5..<13).map { $0.isMultiple(of: 2) },
+            handleIDs: (5..<13).map { $0.isMultiple(of: 2) ? nil : 101 }
+        )
+        try store.setState(.windowAlgorithmVersion, value: "1")
+
+        try insertSourceMessage(
+            store: store, rowID: 14, chatID: 1, body: "turn 13",
+            minuteOffset: 13, isFromMe: false, handleID: 101
+        )
+        try store.setState(.lastIndexedROWID, value: "14")
+        _ = try ConversationWindowIndexer.rebuildChats(
+            [1], store: store, afterRowID: 13, includeEmbeddings: false
+        )
+
+        let migrated = try windowSnapshots(store: store)
+        XCTAssertEqual(
+            memberships(migrated),
+            [[1, 2, 3, 4, 5, 6, 7, 8], [5, 6, 7, 8, 9, 10, 11, 12], [9, 10, 11, 12, 13, 14]]
+        )
+        XCTAssertEqual(try store.state(.windowAlgorithmVersion), "2")
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        XCTAssertEqual(migrated, try windowSnapshots(store: store))
+    }
+
+    /// chat.db stores legacy rows in seconds and modern rows in nanoseconds,
+    /// so raw keyset order can diverge from chronology: a late arrival can
+    /// land raw-between two messages that were adjacent when their window
+    /// was built, splitting that session (Codex re-review P2). The stale
+    /// crossing window must not survive next to the rebuilt ones.
+    func testMixedTimestampArrivalCannotStrandAWindowAcrossASessionBreak() throws {
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let nano: Int64 = 1_000_000_000
+        try insertSourceMessageRawDate(
+            store: store, rowID: 1, chatID: 1, body: "legacy turn",
+            rawDate: 500_000_000, isFromMe: false, handleID: 101
+        )
+        // One minute after row 1 chronologically, but nanosecond-format, so
+        // it sorts after every seconds-format row.
+        try insertSourceMessageRawDate(
+            store: store, rowID: 2, chatID: 1, body: "modern turn",
+            rawDate: 500_000_060 * nano, isFromMe: true, handleID: nil
+        )
+        try store.setState(.lastIndexedROWID, value: "2")
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        XCTAssertEqual(memberships(try windowSnapshots(store: store)), [[1, 2]])
+
+        // A late-synced seconds-format row lands raw-between them, one hour
+        // after row 1: the old [1, 2] window now crosses a session break.
+        try insertSourceMessageRawDate(
+            store: store, rowID: 3, chatID: 1, body: "late legacy turn",
+            rawDate: 500_003_600, isFromMe: false, handleID: 101
+        )
+        try store.setState(.lastIndexedROWID, value: "3")
+        _ = try ConversationWindowIndexer.rebuildChats(
+            [1], store: store, afterRowID: 2, includeEmbeddings: false
+        )
+
+        let incremental = try windowSnapshots(store: store)
+        XCTAssertEqual(memberships(incremental), [[1], [3, 2]])
         _ = try ConversationWindowIndexer.rebuildAll(store: store)
         XCTAssertEqual(incremental, try windowSnapshots(store: store))
     }
