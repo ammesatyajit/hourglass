@@ -502,13 +502,13 @@ public enum DashboardLoader {
 
     /// One logical group after re-home merging.
     struct MergedGroupRow: Equatable {
-        /// ROWID of the busiest member row (highest own `total`). All
-        /// per-ROWID lookups — participants, group photo, share handles —
-        /// key off this.
+        /// ROWID of the member row with the highest LIFETIME total (NOT the
+        /// window total — see `mergeSplitGroupRows` for why). All per-ROWID
+        /// lookups — participants, group photo, share handles — key off this.
         var canonicalRowID: Int64
-        /// The canonical member's OWN total (not the merged sum) — kept so
-        /// a later member can win the canonical slot.
-        var canonicalTotal: Int
+        /// The canonical member's own LIFETIME total — kept so a later
+        /// member can win the canonical slot.
+        var canonicalLifetimeTotal: Int
         var displayName: String?
         var sent: Int             // summed across member rows
         var total: Int            // summed across member rows
@@ -523,34 +523,172 @@ public enum DashboardLoader {
     /// groups are NOT merged (their identity stays per-ROWID — two
     /// distinct unnamed chats can legitimately share members).
     ///
+    /// Two policy rules, both load-bearing (codex review of c6d0365):
+    ///
+    /// 1. **Membership corroboration.** A same-name match alone is NOT
+    ///    enough: two genuinely unrelated groups can share a name (two
+    ///    different "Family" chats), and merging them would leak one
+    ///    audience's stats into the other's share card. Rows merge only
+    ///    when their normalized participant-handle sets overlap by ≥50%
+    ///    of the SMALLER row's set (re-homed splinters share nearly all
+    ///    members — empirically 6/6 and 4/4 on the real DB — while
+    ///    coincidental name twins share few or none). Zero overlap, or
+    ///    a row with no known handle set, never merges. `memberHandles`
+    ///    maps chat ROWID → normalized handle strings (normalized, not
+    ///    handle ROWIDs, so an iMessage-service and an SMS-service handle
+    ///    row for the same phone number still count as the same member).
+    ///
+    /// 2. **Canonical = highest LIFETIME total, tie-break lower ROWID.**
+    ///    The snapshot path aggregates within the selected date window
+    ///    while the series path aggregates over all time; if canonical
+    ///    selection used each path's own totals, a group's
+    ///    GroupStat.id/chatRowID (and with it the photo and share
+    ///    handles) could flip mid-view when the all-time aggregate
+    ///    replaces the SQL snapshot ~0.5s after the dashboard opens.
+    ///    `lifetimeTotals` maps chat ROWID → all-time real-message count;
+    ///    both call sites pass lifetime numbers computed under identical
+    ///    filters, so identical member sets always yield identical
+    ///    canonical ROWIDs. Missing entries count as 0.
+    ///
     /// Pure function; input order is preserved (first-seen position wins
-    /// for a merged group), so callers re-sort afterwards.
-    static func mergeSplitGroupRows(_ rows: [SplitGroupRow]) -> [MergedGroupRow] {
+    /// for a merged group), so callers re-sort afterwards. Canonical
+    /// choice is order-independent (max lifetime, then lower ROWID).
+    static func mergeSplitGroupRows(
+        _ rows: [SplitGroupRow],
+        memberHandles: [Int64: Set<String>],
+        lifetimeTotals: [Int64: Int]
+    ) -> [MergedGroupRow] {
         var out: [MergedGroupRow] = []
         out.reserveCapacity(rows.count)
-        var indexByName: [String: Int] = [:]
+        // name → indexes in `out` of every (so-far unmerged-with-each-
+        // other) group carrying that name. Same-named groups that failed
+        // corroboration coexist, so this must be a list, not one index.
+        var indexesByName: [String: [Int]] = [:]
+
+        func corroborated(_ a: Int64, _ b: Int64) -> Bool {
+            guard let ha = memberHandles[a], !ha.isEmpty,
+                  let hb = memberHandles[b], !hb.isEmpty else { return false }
+            let overlap = ha.intersection(hb).count
+            return overlap > 0 && 2 * overlap >= min(ha.count, hb.count)
+        }
+
         for row in rows {
             let trimmed = row.displayName?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !trimmed.isEmpty, let idx = indexByName[trimmed] {
-                out[idx].sent += row.sent
-                out[idx].total += row.total
-                out[idx].memberRowIDs.append(row.rowID)
-                if row.total > out[idx].canonicalTotal {
-                    out[idx].canonicalRowID = row.rowID
-                    out[idx].canonicalTotal = row.total
+            let lifetime = lifetimeTotals[row.rowID] ?? 0
+
+            if !trimmed.isEmpty, let candidates = indexesByName[trimmed] {
+                // Merge into the first same-named group where membership
+                // corroborates the name match against at least one member.
+                var target: Int?
+                search: for idx in candidates {
+                    for member in out[idx].memberRowIDs
+                    where corroborated(row.rowID, member) {
+                        target = idx
+                        break search
+                    }
                 }
-                continue
+                if let idx = target {
+                    out[idx].sent += row.sent
+                    out[idx].total += row.total
+                    out[idx].memberRowIDs.append(row.rowID)
+                    if lifetime > out[idx].canonicalLifetimeTotal
+                        || (lifetime == out[idx].canonicalLifetimeTotal
+                            && row.rowID < out[idx].canonicalRowID) {
+                        out[idx].canonicalRowID = row.rowID
+                        out[idx].canonicalLifetimeTotal = lifetime
+                    }
+                    continue
+                }
             }
-            if !trimmed.isEmpty { indexByName[trimmed] = out.count }
+            if !trimmed.isEmpty { indexesByName[trimmed, default: []].append(out.count) }
             out.append(MergedGroupRow(
                 canonicalRowID: row.rowID,
-                canonicalTotal: row.total,
+                canonicalLifetimeTotal: lifetime,
                 displayName: row.displayName,
                 sent: row.sent,
                 total: row.total,
                 memberRowIDs: [row.rowID]
             ))
+        }
+        return out
+    }
+
+    /// ROWIDs of rows that could possibly merge — those sharing a trimmed,
+    /// non-empty display_name with at least one other row. Both call sites
+    /// restrict the corroboration/lifetime side queries to this set so the
+    /// common case (no duplicate names in the result) costs nothing extra.
+    static func duplicateNamedGroupRowIDs(_ rows: [SplitGroupRow]) -> [Int64] {
+        var byName: [String: [Int64]] = [:]
+        for row in rows {
+            let trimmed = row.displayName?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmed.isEmpty else { continue }
+            byName[trimmed, default: []].append(row.rowID)
+        }
+        return byName.values.filter { $0.count > 1 }.flatMap { $0 }.sorted()
+    }
+
+    /// Normalized participant-handle sets for a known set of chats, in one
+    /// round-trip. Keys on `Handle.normalize` of `handle.id` (NOT handle
+    /// ROWIDs: the same phone number gets separate handle rows per service,
+    /// and a re-homed iMessage↔SMS pair must still count as the same
+    /// members).
+    static func loadChatHandleSets(
+        db: Database,
+        chatRowIDs: [Int64]
+    ) throws -> [Int64: Set<String>] {
+        guard !chatRowIDs.isEmpty else { return [:] }
+        let placeholders = Array(repeating: "?", count: chatRowIDs.count).joined(separator: ", ")
+        let sql = """
+            SELECT chj.chat_id AS chat_id, h.id AS handle_id
+            FROM chat_handle_join chj
+            JOIN handle h ON h.ROWID = chj.handle_id
+            WHERE chj.chat_id IN (\(placeholders))
+            """
+        var args: [DatabaseValueConvertible] = []
+        for rowID in chatRowIDs { args.append(rowID) }
+        let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+
+        var out: [Int64: Set<String>] = [:]
+        for row in rows {
+            guard let chatID: Int64 = row["chat_id"],
+                  let raw: String = row["handle_id"] else { continue }
+            out[chatID, default: []].insert(Handle.normalize(raw))
+        }
+        return out
+    }
+
+    /// LIFETIME real-message counts for a known set of chats, in one
+    /// round-trip. Feeds canonical-row selection in `mergeSplitGroupRows`
+    /// from the windowed snapshot path, which otherwise only knows
+    /// in-window totals. Filters match `loadGroupSeries` exactly
+    /// (`associated_message_type = 0`; NULL-date rows excluded, mirroring
+    /// the series' `HAVING bucket_date IS NOT NULL`) so both paths compute
+    /// identical lifetime numbers and therefore identical canonical rows.
+    static func loadLifetimeGroupTotals(
+        db: Database,
+        chatRowIDs: [Int64]
+    ) throws -> [Int64: Int] {
+        guard !chatRowIDs.isEmpty else { return [:] }
+        let placeholders = Array(repeating: "?", count: chatRowIDs.count).joined(separator: ", ")
+        let sql = """
+            SELECT cmj.chat_id AS chat_id, COUNT(*) AS total
+            FROM message m
+            JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+            WHERE m.associated_message_type = 0
+              AND m.date IS NOT NULL
+              AND cmj.chat_id IN (\(placeholders))
+            GROUP BY cmj.chat_id
+            """
+        var args: [DatabaseValueConvertible] = []
+        for rowID in chatRowIDs { args.append(rowID) }
+        let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+
+        var out: [Int64: Int] = [:]
+        for row in rows {
+            guard let chatID: Int64 = row["chat_id"] else { continue }
+            out[chatID] = row["total"] ?? 0
         }
         return out
     }
@@ -611,8 +749,19 @@ public enum DashboardLoader {
         }
 
         // Merge split rows, re-rank on the merged counts, THEN cut to the
-        // caller's limit.
-        let merged = mergeSplitGroupRows(flat)
+        // caller's limit. Corroboration handle sets and LIFETIME totals
+        // (this query's totals are windowed — canonical selection must not
+        // depend on the window, or the canonical row would flip when the
+        // all-time aggregate takes over) are fetched only for rows that
+        // share a display_name with another row.
+        let mergeCandidateIDs = duplicateNamedGroupRowIDs(flat)
+        let memberHandles = try loadChatHandleSets(db: db, chatRowIDs: mergeCandidateIDs)
+        let lifetimeTotals = try loadLifetimeGroupTotals(db: db, chatRowIDs: mergeCandidateIDs)
+        let merged = mergeSplitGroupRows(
+            flat,
+            memberHandles: memberHandles,
+            lifetimeTotals: lifetimeTotals
+        )
             .sorted { lhs, rhs in
                 if lhs.sent != rhs.sent { return lhs.sent > rhs.sent }
                 return lhs.total > rhs.total
@@ -1202,7 +1351,22 @@ public enum DashboardLoader {
                     total: total
                 )
             }
-        let mergedGroups = mergeSplitGroupRows(flat)
+        // Same policy inputs as the snapshot path (`loadTopGroups`):
+        // corroboration handle sets for duplicate-named rows, and
+        // lifetime totals for canonical selection. This query already IS
+        // all-time under the same filters (associated_message_type = 0,
+        // NULL dates dropped by the bucket HAVING), so each row's own
+        // `total` is its lifetime total — no extra query needed.
+        let mergeCandidateIDs = duplicateNamedGroupRowIDs(flat)
+        let memberHandles = try loadChatHandleSets(db: db, chatRowIDs: mergeCandidateIDs)
+        let lifetimeTotals = Dictionary(
+            uniqueKeysWithValues: flat.map { ($0.rowID, $0.total) }
+        )
+        let mergedGroups = mergeSplitGroupRows(
+            flat,
+            memberHandles: memberHandles,
+            lifetimeTotals: lifetimeTotals
+        )
 
         // Resolve participants + photos once per logical group — only the
         // canonical ROWID is looked up (it's what shares/photos key off).

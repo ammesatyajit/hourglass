@@ -404,8 +404,9 @@ final class DashboardLoaderTests: XCTestCase {
 
     /// iMessage re-homes a group (iMessage ↔ SMS/RCS) into a NEW chat row
     /// with the same display_name. `mergeSplitGroupRows` must fold named
-    /// twins into one entry (summed counts, busiest ROWID canonical) and
-    /// leave unnamed rows alone.
+    /// twins into one entry (summed counts, lifetime-busiest ROWID
+    /// canonical) and leave unnamed rows alone. Twins only merge when
+    /// membership corroborates the name match (handle sets passed in).
     func testMergeSplitGroupRowsPureFunction() throws {
         let rows: [DashboardLoader.SplitGroupRow] = [
             .init(rowID: 142, displayName: "Hao did this chat start", sent: 100, total: 36_500),
@@ -416,7 +417,19 @@ final class DashboardLoaderTests: XCTestCase {
             .init(rowID: 9, displayName: "   ", sent: 5, total: 10),
             .init(rowID: 3, displayName: "Other", sent: 1, total: 2),
         ]
-        let merged = DashboardLoader.mergeSplitGroupRows(rows)
+        // Re-homed splinters share (nearly) all members.
+        let handles: [Int64: Set<String>] = [
+            142:  ["+15550000001", "+15550000002", "+15550000003"],
+            1419: ["+15550000001", "+15550000002", "+15550000003", "+15550000004"],
+            1455: ["+15550000001", "+15550000002", "+15550000003"],
+        ]
+        let lifetimes: [Int64: Int] = [
+            142: 36_500, 1419: 52_600, 1455: 991,
+            7: 60, 8: 20, 9: 10, 3: 2,
+        ]
+        let merged = DashboardLoader.mergeSplitGroupRows(
+            rows, memberHandles: handles, lifetimeTotals: lifetimes
+        )
 
         XCTAssertEqual(merged.count, 5,
                        "3 named twins fold into 1; nil/empty/whitespace names stay per-ROWID.")
@@ -425,7 +438,7 @@ final class DashboardLoaderTests: XCTestCase {
         XCTAssertEqual(hao.sent, 301, "Sent must sum across all split rows.")
         XCTAssertEqual(hao.total, 90_091, "Total must sum across all split rows.")
         XCTAssertEqual(hao.canonicalRowID, 1419,
-                       "The row with the highest own total is canonical (1419: 52.6k).")
+                       "The row with the highest lifetime total is canonical (1419: 52.6k).")
         XCTAssertEqual(hao.memberRowIDs, [142, 1419, 1455])
 
         // Unnamed rows preserved untouched, one per ROWID.
@@ -435,30 +448,121 @@ final class DashboardLoaderTests: XCTestCase {
         XCTAssertEqual(unnamedIDs, [7, 8, 9])
     }
 
-    /// Build a throwaway chat.db with a re-homed named group (two chat
-    /// rows, same display_name) plus two unnamed groups, for end-to-end
-    /// checks of `loadTopGroups` and `loadGroupSeries`.
-    ///
-    /// Shape:
-    ///   - chat 10 "Trip Planning" (iMessage era): 2 sent + 3 received,
-    ///     all on day D1
-    ///   - chat 11 "Trip Planning" (SMS era):      3 sent + 4 received,
-    ///     1 sent + 2 received on D1, 2 sent + 2 received on D2 (= D1+7d)
-    ///     → higher total (7 > 5) → canonical ROWID
-    ///   - chats 20/21: unnamed groups, 1 sent each → must stay separate
-    private func makeSplitGroupDatabase() throws -> ChatDatabase {
+    /// P1 (codex review of c6d0365): two genuinely unrelated groups that
+    /// happen to share a display_name (two different "Family" chats) must
+    /// NOT merge — one audience's share card would otherwise carry the
+    /// other chat's stats. Disjoint or missing member sets stay separate.
+    func testMergeSplitGroupRowsSameNameDisjointMembersStaySeparate() throws {
+        let rows: [DashboardLoader.SplitGroupRow] = [
+            .init(rowID: 1, displayName: "Family", sent: 10, total: 100),
+            .init(rowID: 2, displayName: "Family", sent: 20, total: 200),
+            .init(rowID: 3, displayName: "Family", sent: 5, total: 50),
+        ]
+        let handles: [Int64: Set<String>] = [
+            1: ["+15550000001", "+15550000002"],
+            2: ["+15550000003", "+15550000004"],
+            // Row 3 has NO known handle set — must never merge either.
+        ]
+        let lifetimes: [Int64: Int] = [1: 100, 2: 200, 3: 50]
+        let merged = DashboardLoader.mergeSplitGroupRows(
+            rows, memberHandles: handles, lifetimeTotals: lifetimes
+        )
+
+        XCTAssertEqual(merged.count, 3,
+                       "Same name but disjoint/unknown members → three separate rows.")
+        XCTAssertEqual(Set(merged.map(\.canonicalRowID)), [1, 2, 3])
+        for group in merged {
+            XCTAssertEqual(group.memberRowIDs.count, 1,
+                           "No row may absorb an uncorroborated name twin.")
+        }
+        // Counts stay per-row — nothing summed across unrelated chats.
+        XCTAssertEqual(merged.first { $0.canonicalRowID == 1 }?.sent, 10)
+        XCTAssertEqual(merged.first { $0.canonicalRowID == 2 }?.sent, 20)
+    }
+
+    /// The corroboration threshold is ≥50% of the SMALLER row's member
+    /// set: exactly-half overlap merges, anything below stays separate.
+    func testMergeSplitGroupRowsMembershipOverlapThreshold() throws {
+        let lifetimes: [Int64: Int] = [1: 10, 2: 20]
+
+        // Overlap 2 of smaller set 4 → exactly 50% → merge.
+        let atThreshold = DashboardLoader.mergeSplitGroupRows(
+            [
+                .init(rowID: 1, displayName: "Trip", sent: 1, total: 10),
+                .init(rowID: 2, displayName: "Trip", sent: 2, total: 20),
+            ],
+            memberHandles: [
+                1: ["+1", "+2", "+3", "+4"],
+                2: ["+3", "+4", "+5", "+6", "+7", "+8"],
+            ],
+            lifetimeTotals: lifetimes
+        )
+        XCTAssertEqual(atThreshold.count, 1, "Half of the smaller set overlapping merges.")
+        XCTAssertEqual(atThreshold.first?.memberRowIDs, [1, 2])
+
+        // Overlap 1 of smaller set 4 → 25% → stay separate.
+        let belowThreshold = DashboardLoader.mergeSplitGroupRows(
+            [
+                .init(rowID: 1, displayName: "Trip", sent: 1, total: 10),
+                .init(rowID: 2, displayName: "Trip", sent: 2, total: 20),
+            ],
+            memberHandles: [
+                1: ["+1", "+2", "+3", "+4"],
+                2: ["+4", "+5", "+6", "+7"],
+            ],
+            lifetimeTotals: lifetimes
+        )
+        XCTAssertEqual(belowThreshold.count, 2, "Below-threshold overlap must not merge.")
+    }
+
+    /// P2 (codex review of c6d0365): canonical = member row with the
+    /// highest LIFETIME total; ties break to the LOWER ROWID. Both are
+    /// independent of input order, so the snapshot path (sorted by
+    /// windowed sent DESC) and the series path (sorted by ROWID ASC)
+    /// always agree on a group's identity row.
+    func testMergeSplitGroupRowsCanonicalUsesLifetimeWithRowIDTieBreak() throws {
+        let handles: [Int64: Set<String>] = [
+            5: ["+1", "+2"], 9: ["+1", "+2"],
+        ]
+
+        // Window totals say 9 is busier, lifetime says 5 — lifetime wins.
+        let rows: [DashboardLoader.SplitGroupRow] = [
+            .init(rowID: 9, displayName: "Ski", sent: 30, total: 40),
+            .init(rowID: 5, displayName: "Ski", sent: 1, total: 2),
+        ]
+        let byLifetime = DashboardLoader.mergeSplitGroupRows(
+            rows, memberHandles: handles, lifetimeTotals: [5: 900, 9: 100]
+        )
+        XCTAssertEqual(byLifetime.first?.canonicalRowID, 5,
+                       "Canonical follows lifetime totals, not windowed totals.")
+
+        // Equal lifetimes → lower ROWID, regardless of input order.
+        for ordered in [rows, rows.reversed().map { $0 }] {
+            let tied = DashboardLoader.mergeSplitGroupRows(
+                ordered, memberHandles: handles, lifetimeTotals: [5: 400, 9: 400]
+            )
+            XCTAssertEqual(tied.count, 1)
+            XCTAssertEqual(tied.first?.canonicalRowID, 5,
+                           "Lifetime tie must break to the lower ROWID in any input order.")
+        }
+    }
+
+    /// Mac-absolute NANOsecond base timestamp for the throwaway group
+    /// DBs: same family as the shared fixture's RECENT rows. Hour offsets
+    /// keep same-day rows on one local day in any fixed-offset timezone.
+    private static let groupDBDay1: Int64 = 800_366_400_000_000_000
+    private static let groupDBHour: Int64 = 3_600_000_000_000
+
+    /// Minimal chat.db schema + message inserts for throwaway group-chat
+    /// databases. `messages` tuples: (rowid, chat, is_from_me, handle, date).
+    private func makeGroupDatabase(
+        setupSQL: String,
+        messages: [(Int64, Int64, Int, Int64?, Int64)]
+    ) throws -> ChatDatabase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("hourglass-split-group-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("chat.db")
-
-        // Base timestamp in Mac-absolute NANOseconds (modern rows): same
-        // family as the shared fixture's RECENT rows. Hour offsets keep
-        // same-day rows on one local day in any fixed-offset timezone;
-        // the +7d block is a different day everywhere.
-        let d1: Int64 = 800_366_400_000_000_000
-        let hour: Int64 = 3_600_000_000_000
-        let d2 = d1 + 7 * 24 * hour
 
         let dq = try DatabaseQueue(path: url.path)
         try dq.write { db in
@@ -479,42 +583,7 @@ final class DashboardLoaderTests: XCTestCase {
                 CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
                 CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT);
                 """)
-
-            try db.execute(sql: """
-                INSERT INTO handle (ROWID, id) VALUES (1, '+15550001111');
-                INSERT INTO handle (ROWID, id) VALUES (2, '+15550002222');
-
-                INSERT INTO chat (ROWID, guid, style, display_name) VALUES
-                    (10, 'iMessage;+;trip1', 43, 'Trip Planning'),
-                    (11, 'SMS;+;trip2',      43, 'Trip Planning'),
-                    (20, 'iMessage;+;anon1', 43, NULL),
-                    (21, 'iMessage;+;anon2', 43, '');
-
-                INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
-                    (10, 1), (11, 1), (11, 2), (20, 1), (21, 1);
-                """)
-
-            // (rowid, chat, is_from_me, handle, date)
-            let messages: [(Int64, Int64, Int, Int64?, Int64)] = [
-                // chat 10 — 2 sent + 3 received, all day D1
-                (1001, 10, 1, nil, d1),
-                (1002, 10, 1, nil, d1 + hour),
-                (1003, 10, 0, 1, d1 + 2 * hour),
-                (1004, 10, 0, 1, d1 + 3 * hour),
-                (1005, 10, 0, 1, d1 + 4 * hour),
-                // chat 11 — 1 sent + 2 received on D1
-                (1011, 11, 1, nil, d1 + 5 * hour),
-                (1012, 11, 0, 1, d1 + 6 * hour),
-                (1013, 11, 0, 2, d1 + 7 * hour),
-                // chat 11 — 2 sent + 2 received on D2
-                (1014, 11, 1, nil, d2),
-                (1015, 11, 1, nil, d2 + hour),
-                (1016, 11, 0, 1, d2 + 2 * hour),
-                (1017, 11, 0, 2, d2 + 3 * hour),
-                // unnamed groups — 1 sent each (must pass HAVING sent > 0)
-                (1020, 20, 1, nil, d1),
-                (1021, 21, 1, nil, d1),
-            ]
+            try db.execute(sql: setupSQL)
             for (rowID, chatID, isFromMe, handleID, date) in messages {
                 try db.execute(
                     sql: """
@@ -533,9 +602,76 @@ final class DashboardLoaderTests: XCTestCase {
         return try ChatDatabase(url: url)
     }
 
+    /// Build a throwaway chat.db with a re-homed named group (two chat
+    /// rows, same display_name, overlapping members) plus two unnamed
+    /// groups and two SAME-NAMED but UNRELATED groups, for end-to-end
+    /// checks of `loadTopGroups` and `loadGroupSeries`.
+    ///
+    /// Shape:
+    ///   - chat 10 "Trip Planning" (iMessage era): 2 sent + 3 received,
+    ///     all on day D1; members {handle 1}
+    ///   - chat 11 "Trip Planning" (SMS era):      3 sent + 4 received,
+    ///     1 sent + 2 received on D1, 2 sent + 2 received on D2 (= D1+7d)
+    ///     → higher total (7 > 5) → canonical ROWID; members {1, 2}
+    ///     (overlap 1 of smaller-set 1 = 100% → corroborated)
+    ///   - chats 20/21: unnamed groups, 1 sent each → must stay separate
+    ///   - chats 40/41: BOTH named "Family" but with DISJOINT members
+    ///     ({5,6} vs {7,8}), 1 sent each → must stay separate (P1)
+    private func makeSplitGroupDatabase() throws -> ChatDatabase {
+        let d1 = Self.groupDBDay1
+        let hour = Self.groupDBHour
+        let d2 = d1 + 7 * 24 * hour
+
+        let setupSQL = """
+            INSERT INTO handle (ROWID, id) VALUES
+                (1, '+15550001111'), (2, '+15550002222'),
+                (5, '+15550005555'), (6, '+15550006666'),
+                (7, '+15550007777'), (8, '+15550008888');
+
+            INSERT INTO chat (ROWID, guid, style, display_name) VALUES
+                (10, 'iMessage;+;trip1', 43, 'Trip Planning'),
+                (11, 'SMS;+;trip2',      43, 'Trip Planning'),
+                (20, 'iMessage;+;anon1', 43, NULL),
+                (21, 'iMessage;+;anon2', 43, ''),
+                (40, 'iMessage;+;fam1',  43, 'Family'),
+                (41, 'iMessage;+;fam2',  43, 'Family');
+
+            INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
+                (10, 1), (11, 1), (11, 2), (20, 1), (21, 1),
+                (40, 5), (40, 6), (41, 7), (41, 8);
+            """
+
+        // (rowid, chat, is_from_me, handle, date)
+        let messages: [(Int64, Int64, Int, Int64?, Int64)] = [
+            // chat 10 — 2 sent + 3 received, all day D1
+            (1001, 10, 1, nil, d1),
+            (1002, 10, 1, nil, d1 + hour),
+            (1003, 10, 0, 1, d1 + 2 * hour),
+            (1004, 10, 0, 1, d1 + 3 * hour),
+            (1005, 10, 0, 1, d1 + 4 * hour),
+            // chat 11 — 1 sent + 2 received on D1
+            (1011, 11, 1, nil, d1 + 5 * hour),
+            (1012, 11, 0, 1, d1 + 6 * hour),
+            (1013, 11, 0, 2, d1 + 7 * hour),
+            // chat 11 — 2 sent + 2 received on D2
+            (1014, 11, 1, nil, d2),
+            (1015, 11, 1, nil, d2 + hour),
+            (1016, 11, 0, 1, d2 + 2 * hour),
+            (1017, 11, 0, 2, d2 + 3 * hour),
+            // unnamed groups — 1 sent each (must pass HAVING sent > 0)
+            (1020, 20, 1, nil, d1),
+            (1021, 21, 1, nil, d1),
+            // same-named unrelated "Family" groups — 1 sent each
+            (1040, 40, 1, nil, d1),
+            (1041, 41, 1, nil, d1),
+        ]
+        return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
+    }
+
     /// End-to-end: `loadTopGroups` must show ONE "Trip Planning" row with
     /// summed counts, keyed to the busier chat row, while the two unnamed
-    /// groups stay separate.
+    /// groups AND the two same-named-but-unrelated "Family" groups stay
+    /// separate.
     func testTopGroupsMergeReHomedSplitRows() throws {
         let db = try makeSplitGroupDatabase()
         let stats = try db.dbQueue.read { sqlDb in
@@ -547,22 +683,33 @@ final class DashboardLoaderTests: XCTestCase {
             )
         }
 
-        XCTAssertEqual(stats.count, 3,
-                       "Two 'Trip Planning' rows merge; two unnamed groups stay separate.")
+        XCTAssertEqual(stats.count, 5,
+                       "Two 'Trip Planning' rows merge; two unnamed + two disjoint 'Family' groups stay separate.")
 
         let trip = try XCTUnwrap(stats.first { $0.displayName == "Trip Planning" })
         XCTAssertEqual(trip.sentByYou, 5, "2 (chat 10) + 3 (chat 11) sent.")
         XCTAssertEqual(trip.total, 12, "5 (chat 10) + 7 (chat 11) messages.")
         XCTAssertEqual(trip.chatRowID, 11,
-                       "Canonical ROWID = the split row with the higher total (7 > 5).")
+                       "Canonical ROWID = the split row with the higher lifetime total (7 > 5).")
         XCTAssertEqual(Set(trip.participantHandles), ["+15550001111", "+15550002222"],
                        "Participants/share handles come from the canonical chat row.")
         XCTAssertEqual(stats.first?.displayName, "Trip Planning",
-                       "Merged group (sent 5) must outrank the unnamed singles (sent 1).")
+                       "Merged group (sent 5) must outrank the singles (sent 1).")
 
-        let unnamedIDs = Set(stats.filter { $0.displayName != "Trip Planning" }.map(\.chatRowID))
+        let unnamedIDs = Set(stats.filter { $0.displayName.hasPrefix("Group chat") }.map(\.chatRowID))
         XCTAssertEqual(unnamedIDs, [20, 21],
                        "Unnamed groups must NOT merge, even with identical members.")
+
+        // P1: same display_name, disjoint members → two separate rows with
+        // un-summed counts (share-card audiences must never cross-pollinate).
+        let families = stats.filter { $0.displayName == "Family" }
+        XCTAssertEqual(families.count, 2,
+                       "Same-named groups with disjoint members must stay separate.")
+        XCTAssertEqual(Set(families.map(\.chatRowID)), [40, 41])
+        for family in families {
+            XCTAssertEqual(family.sentByYou, 1, "Counts must stay per-chat, not summed.")
+            XCTAssertEqual(family.total, 1)
+        }
     }
 
     /// End-to-end: `loadGroupSeries` (the all-time-aggregate feedstock)
@@ -582,10 +729,11 @@ final class DashboardLoaderTests: XCTestCase {
             )
         }
 
-        XCTAssertEqual(series.count, 3, "One merged named series + two unnamed.")
+        XCTAssertEqual(series.count, 5,
+                       "One merged named series + two unnamed + two disjoint 'Family' series.")
 
         let trip = try XCTUnwrap(series.first { $0.displayName == "Trip Planning" })
-        XCTAssertEqual(trip.chatRowID, 11, "Canonical ROWID = busier split row.")
+        XCTAssertEqual(trip.chatRowID, 11, "Canonical ROWID = lifetime-busier split row.")
         XCTAssertEqual(trip.days.count, 2, "D1 (both rows) + D2 (chat 11 only).")
         // D1: chat 10 (2 sent + 3 recv) + chat 11 (1 sent + 2 recv) — the
         // same local day must be SUMMED across member rows, not duplicated.
@@ -594,5 +742,108 @@ final class DashboardLoaderTests: XCTestCase {
         // D2: chat 11 only.
         XCTAssertEqual(trip.days[1].sent, 2)
         XCTAssertEqual(trip.days[1].received, 2)
+
+        // P1: the disjoint "Family" twins stay separate series here too —
+        // otherwise the steady-state recompute would cross-pollinate them
+        // right after the snapshot kept them apart.
+        let families = series.filter { $0.displayName == "Family" }
+        XCTAssertEqual(families.count, 2,
+                       "Same-named groups with disjoint members must stay separate series.")
+        XCTAssertEqual(Set(families.map(\.chatRowID)), [40, 41])
+    }
+
+    /// Build a throwaway chat.db where the WINDOWED busiest row differs
+    /// from the LIFETIME busiest row of a re-homed pair:
+    ///   - chat 30 "Ski Trip": 5 messages ~100 days back + 1 sent recent
+    ///     → lifetime 6, in-window 1
+    ///   - chat 31 "Ski Trip": 3 messages recent (2 sent + 1 received)
+    ///     → lifetime 3, in-window 3
+    ///   - identical members {1, 2} → corroborated merge
+    /// A window covering only the recent day makes chat 31 the windowed
+    /// winner while chat 30 is the lifetime winner.
+    private func makeCanonicalPolicyDatabase() throws -> ChatDatabase {
+        let recent = Self.groupDBDay1
+        let hour = Self.groupDBHour
+        let old = recent - 100 * 24 * hour
+
+        let setupSQL = """
+            INSERT INTO handle (ROWID, id) VALUES
+                (1, '+15550001111'), (2, '+15550002222');
+
+            INSERT INTO chat (ROWID, guid, style, display_name) VALUES
+                (30, 'iMessage;+;ski1', 43, 'Ski Trip'),
+                (31, 'SMS;+;ski2',      43, 'Ski Trip');
+
+            INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
+                (30, 1), (30, 2), (31, 1), (31, 2);
+            """
+
+        let messages: [(Int64, Int64, Int, Int64?, Int64)] = [
+            // chat 30 — 3 sent + 2 received, ~100 days back
+            (2001, 30, 1, nil, old),
+            (2002, 30, 1, nil, old + hour),
+            (2003, 30, 1, nil, old + 2 * hour),
+            (2004, 30, 0, 1, old + 3 * hour),
+            (2005, 30, 0, 2, old + 4 * hour),
+            // chat 30 — 1 sent, recent (so it passes HAVING sent > 0
+            // inside the window and both rows reach the merge)
+            (2006, 30, 1, nil, recent),
+            // chat 31 — 2 sent + 1 received, recent
+            (2011, 31, 1, nil, recent + hour),
+            (2012, 31, 1, nil, recent + 2 * hour),
+            (2013, 31, 0, 1, recent + 3 * hour),
+        ]
+        return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
+    }
+
+    /// P2 (codex review of c6d0365): the SQL-snapshot path (windowed) and
+    /// the series path (lifetime) must agree on a merged group's canonical
+    /// ROWID — otherwise GroupStat.id, the group photo, and the share
+    /// handles flip mid-view when the all-time aggregate replaces the
+    /// snapshot ~0.5s after the dashboard opens. Canonical = highest
+    /// LIFETIME total (chat 30 here), even when the window says otherwise.
+    func testCanonicalRowIDConsistentAcrossSnapshotAndSeriesPaths() throws {
+        let db = try makeCanonicalPolicyDatabase()
+
+        // Window covering only the recent day: chat 31 (3 msgs) outranks
+        // chat 30 (1 msg) INSIDE the window, but chat 30 wins on lifetime.
+        let windowStart = MessageDate.date(fromRaw: Self.groupDBDay1 - Self.groupDBHour)
+        let windowEnd = MessageDate.date(fromRaw: Self.groupDBDay1 + 24 * Self.groupDBHour)
+
+        let snapshot = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopGroups(
+                db: sqlDb,
+                dateRange: windowStart...windowEnd,
+                contacts: emptyContacts,
+                limit: 50
+            )
+        }
+        let series = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadGroupSeries(
+                db: sqlDb,
+                contacts: emptyContacts,
+                calendar: .current
+            )
+        }
+
+        let snapshotSki = try XCTUnwrap(snapshot.first { $0.displayName == "Ski Trip" })
+        let seriesSki = try XCTUnwrap(series.first { $0.displayName == "Ski Trip" })
+
+        XCTAssertEqual(snapshot.filter { $0.displayName == "Ski Trip" }.count, 1,
+                       "Corroborated same-named rows merge in the snapshot path.")
+        XCTAssertEqual(series.filter { $0.displayName == "Ski Trip" }.count, 1,
+                       "Corroborated same-named rows merge in the series path.")
+
+        // Windowed counts still drive the snapshot's RANKING numbers…
+        XCTAssertEqual(snapshotSki.sentByYou, 3, "1 (chat 30) + 2 (chat 31) sent in window.")
+        XCTAssertEqual(snapshotSki.total, 4, "1 (chat 30) + 3 (chat 31) messages in window.")
+
+        // …but canonical identity follows LIFETIME totals in BOTH paths.
+        XCTAssertEqual(snapshotSki.chatRowID, 30,
+                       "Snapshot canonical must be the lifetime-busiest row, not the window-busiest.")
+        XCTAssertEqual(seriesSki.chatRowID, 30,
+                       "Series canonical must be the lifetime-busiest row.")
+        XCTAssertEqual(snapshotSki.chatRowID, seriesSki.chatRowID,
+                       "Identical member sets must yield identical canonical ROWIDs across paths.")
     }
 }
