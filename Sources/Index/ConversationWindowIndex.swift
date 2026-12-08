@@ -447,38 +447,59 @@ enum ConversationWindowIndexer {
                 return (id, body)
             }
         }
-        var encoded: [(Int64, Data, Data)] = []
-        var failedIDs: [Int64] = []
+        var encoded: [(id: Int64, body: String, data: Data, signature: Data)] = []
+        var failed: [(id: Int64, body: String)] = []
         for (id, body) in rows {
             let bounded = String(body.prefix(maximumIndexedWindowCharacters))
             if let vector = encoder.vector(for: bounded) {
                 encoded.append((
                     id,
+                    body,
                     SemanticVectorCodec.encode(vector),
                     SemanticVectorCodec.binarySignature(vector)
                 ))
             } else {
-                failedIDs.append(id)
+                failed.append((id, body))
             }
         }
         try store.dbQueue.write { db in
+            // The encode loop above runs outside the store's write lock; an
+            // incremental rebuild or the one-time legacy migration can
+            // delete and recreate windows meanwhile, and SQLite reuses
+            // freed ids. Attach vectors (and failure markers) only while
+            // the row still carries the exact body that was encoded — a
+            // swapped-in window keeps embedding NULL and is picked up by a
+            // later backfill pass instead.
             if !encoded.isEmpty {
                 let statement = try db.makeStatement(sql: """
                     UPDATE conversation_window
                     SET embedding = ?, embedding_hash = ?, embedding_dimensions = ?
                     WHERE id = ?
+                      AND EXISTS (
+                          SELECT 1 FROM window_fts f
+                          WHERE f.rowid = conversation_window.id AND f.body = ?
+                      )
                 """)
-                for (id, data, signature) in encoded {
-                    try statement.execute(arguments: [data, signature, encoder.dimension, id])
+                for entry in encoded {
+                    try statement.execute(arguments: [
+                        entry.data, entry.signature, encoder.dimension,
+                        entry.id, entry.body,
+                    ])
                 }
             }
-            if !failedIDs.isEmpty {
-                let failed = try db.makeStatement(sql: """
+            if !failed.isEmpty {
+                let statement = try db.makeStatement(sql: """
                     UPDATE conversation_window
                     SET embedding_dimensions = -1
                     WHERE id = ? AND embedding IS NULL
+                      AND EXISTS (
+                          SELECT 1 FROM window_fts f
+                          WHERE f.rowid = conversation_window.id AND f.body = ?
+                      )
                 """)
-                for id in failedIDs { try failed.execute(arguments: [id]) }
+                for entry in failed {
+                    try statement.execute(arguments: [entry.id, entry.body])
+                }
             }
         }
         return rows.count
@@ -615,6 +636,7 @@ enum ConversationWindowIndexer {
         // nearest the new message can anchor the earliest affected slot, so
         // only those are retained.
         var sessionStart = MessageKey(rowid: firstNew.rowid, date: firstNew.date)
+        var boundaryPredecessor: MessageKey?
         var prefixCount = 0
         var nearestPrefix: [MessageKey] = []   // descending from firstNew
         walk: while true {
@@ -634,6 +656,7 @@ enum ConversationWindowIndexer {
             if page.isEmpty { break }
             for key in page {
                 if sessionStart.instant.timeIntervalSince(key.instant) > maximumAdjacentGap {
+                    boundaryPredecessor = key
                     break walk
                 }
                 sessionStart = key
@@ -648,36 +671,38 @@ enum ConversationWindowIndexer {
         // chronology: a newly arrived row can land raw-between two messages
         // that were adjacent when their window was built, so a persisted
         // window may cross the session boundary just discovered — it would
-        // be neither kept intact nor recreated. Same-format timelines can
-        // never produce this (an in-between arrival only shrinks gaps), so
-        // treat it as damage and rebuild this chat's windows outright.
-        let crossing = try store.dbQueue.read { db in
-            try Bool.fetchOne(db, sql: """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM conversation_window cw
-                    JOIN window_member wm0
-                      ON wm0.window_id = cw.id AND wm0.ordinal = 0
-                    JOIN message_meta mm0 ON mm0.rowid = wm0.message_rowid
-                    WHERE cw.chat_id = ?
-                      AND cw.end_date >= ?
-                      AND (mm0.date, mm0.rowid) < (?, ?)
-                      AND EXISTS (
-                          SELECT 1
-                          FROM window_member wm
-                          JOIN message_meta mm ON mm.rowid = wm.message_rowid
-                          WHERE wm.window_id = cw.id
-                            AND (mm.date, mm.rowid) >= (?, ?)
-                      )
-                )
-            """, arguments: [
-                chatID, sessionStart.date,
-                sessionStart.date, sessionStart.rowid,
-                sessionStart.date, sessionStart.rowid,
-            ]) ?? false
-        }
-        if crossing {
-            return try rebuildChat(chatID, store: store, encoder: encoder, deleteExisting: true)
+        // be neither kept intact nor recreated. Window members are raw-
+        // contiguous runs, so any crossing window necessarily contains the
+        // boundary's immediate predecessor; probing just that message keeps
+        // this check proportional to the few windows containing one row,
+        // not to the chat. Same-format timelines can never produce a
+        // crossing (an in-between arrival only shrinks gaps), so this is
+        // pure damage recovery: rebuild the chat's windows outright.
+        if let predecessor = boundaryPredecessor {
+            let crossing = try store.dbQueue.read { db in
+                try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM window_member wmp
+                        JOIN conversation_window cw ON cw.id = wmp.window_id
+                        WHERE wmp.message_rowid = ?
+                          AND cw.chat_id = ?
+                          AND EXISTS (
+                              SELECT 1
+                              FROM window_member wm
+                              JOIN message_meta mm ON mm.rowid = wm.message_rowid
+                              WHERE wm.window_id = wmp.window_id
+                                AND (mm.date, mm.rowid) >= (?, ?)
+                          )
+                    )
+                """, arguments: [
+                    predecessor.rowid, chatID,
+                    sessionStart.date, sessionStart.rowid,
+                ]) ?? false
+            }
+            if crossing {
+                return try rebuildChat(chatID, store: store, encoder: encoder, deleteExisting: true)
+            }
         }
 
         // Earliest affected grid slot. The session's windows start at

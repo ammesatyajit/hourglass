@@ -914,4 +914,113 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         _ = try ConversationWindowIndexer.rebuildAll(store: store)
         XCTAssertEqual(incremental, try windowSnapshots(store: store))
     }
+
+    /// A legacy store whose checkpoints are already at parity never reaches
+    /// the incremental rebuild, so the one-time migration must also fire
+    /// from the sync path's no-work branch (Codex re-review P1).
+    func testCaughtUpLegacyStoreStillMigratesOnSync() throws {
+        let bundle = Bundle(for: type(of: self))
+        guard let chatURL = bundle.url(forResource: "chat", withExtension: "db") else {
+            throw XCTSkip("fixture chat.db not bundled")
+        }
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: chatURL, store: store)
+        let healthy = try windowSnapshots(store: store)
+        XCTAssertFalse(healthy.isEmpty)
+
+        // Simulate the state the old algorithm leaves behind: windows are
+        // damaged, no version stamp, and both checkpoints already match
+        // chat.db — the rowid-keyed path sees nothing to do.
+        try store.dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM window_member")
+            try db.execute(sql: "DELETE FROM window_fts")
+            try db.execute(sql: "DELETE FROM conversation_window")
+        }
+        try store.setState(.windowAlgorithmVersion, value: "1")
+
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: chatURL, store: store), 0)
+        XCTAssertEqual(try windowSnapshots(store: store), healthy)
+        XCTAssertEqual(try store.state(.windowAlgorithmVersion), "2")
+    }
+
+    /// Encoder whose vector computation swaps the window out from under the
+    /// backfill, the way a concurrent incremental rebuild or migration can:
+    /// the freed window id is reused for a different exchange.
+    private final class WindowSwappingEncoder: @unchecked Sendable, SemanticTextEncoding {
+        let dimension = 3
+        private let store: IndexStore
+        private let windowID: Int64
+        private let replacementBody: String
+
+        init(store: IndexStore, windowID: Int64, replacementBody: String) {
+            self.store = store
+            self.windowID = windowID
+            self.replacementBody = replacementBody
+        }
+
+        func vector(for text: String) -> [Float]? {
+            try? store.dbQueue.write { [windowID, replacementBody] db in
+                try db.execute(
+                    sql: "DELETE FROM window_fts WHERE rowid = ?",
+                    arguments: [windowID]
+                )
+                try db.execute(
+                    sql: "INSERT INTO window_fts(rowid, body) VALUES (?, ?)",
+                    arguments: [windowID, replacementBody]
+                )
+            }
+            return [1, 0, 0]
+        }
+
+        func expandedTerms(for text: String, neighborsPerTerm: Int) -> [String] { [] }
+    }
+
+    /// The embedding backfill encodes outside the store's write lock; a
+    /// rebuild can delete and recreate windows meanwhile, and SQLite reuses
+    /// freed ids. The computed vector must never attach to a window whose
+    /// body is no longer the text that was encoded (Codex re-review P2).
+    func testBackfillCannotAttachVectorToARebuiltWindow() throws {
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let windowID: Int64 = try store.dbQueue.write { db in
+            try db.execute(sql: """
+                INSERT INTO conversation_window(
+                    chat_id, start_date, end_date, anchor_rowid, message_count,
+                    has_from_me, has_from_other, embedding, embedding_hash,
+                    embedding_dimensions
+                ) VALUES (1, 1, 1, 11, 1, 0, 1, NULL, NULL, 0)
+            """)
+            let id = db.lastInsertedRowID
+            try db.execute(
+                sql: "INSERT INTO window_fts(rowid, body) VALUES (?, ?)",
+                arguments: [id, "Them: the punchline was hilarious"]
+            )
+            try db.execute(sql: """
+                INSERT INTO window_member(window_id, message_rowid, ordinal, is_from_me, handle_id)
+                VALUES (?, 11, 0, 0, 101)
+            """, arguments: [id])
+            return id
+        }
+
+        let encoder = WindowSwappingEncoder(
+            store: store,
+            windowID: windowID,
+            replacementBody: "Them: quarterly budget spreadsheet"
+        )
+        _ = try ConversationWindowIndexer.backfillEmbeddings(
+            store: store, limit: 8, encoder: encoder
+        )
+
+        let embedding: Data? = try store.dbQueue.read { db in
+            try Data.fetchOne(db, sql: """
+                SELECT embedding FROM conversation_window WHERE id = ?
+            """, arguments: [windowID])
+        }
+        XCTAssertNil(
+            embedding,
+            "a vector encoded for the old body must not attach to the replacement window"
+        )
+    }
 }

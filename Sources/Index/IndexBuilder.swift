@@ -222,9 +222,15 @@ public enum IndexBuilder {
         }
         if liveMax <= last {
             // A process can terminate after message FTS commits but before
-            // the window checkpoint advances. Repair that state instead of
-            // leaving hybrid retrieval disabled forever.
-            if (try? store.lastWindowedROWID()) ?? 0 < last {
+            // the window checkpoint advances — and a store written by an
+            // older window algorithm stays damaged even at full checkpoint
+            // parity, because no new rowid ever reaches the incremental
+            // rebuild. Repair both states instead of leaving hybrid
+            // retrieval degraded forever.
+            let windowedBehind = ((try? store.lastWindowedROWID()) ?? 0) < last
+            let stampedVersion = ((try? store.state(.windowAlgorithmVersion)) ?? nil)
+                .flatMap(Int.init) ?? 1
+            if windowedBehind || stampedVersion < ConversationWindowIndexer.algorithmVersion {
                 _ = try ConversationWindowIndexer.rebuildAll(store: store)
             }
             return 0   // Nothing new.
