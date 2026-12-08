@@ -550,11 +550,43 @@ final class DashboardLoaderTests: XCTestCase {
         }
     }
 
-    /// Mac-absolute NANOsecond base timestamp for the throwaway group
-    /// DBs: same family as the shared fixture's RECENT rows. Hour offsets
-    /// keep same-day rows on one local day in any fixed-offset timezone.
-    private static let groupDBDay1: Int64 = 800_366_400_000_000_000
+    /// Mac-absolute NANOsecond base timestamps for the throwaway group
+    /// DBs, anchored at **local noon** of 2026-05-13 / 2026-05-20 in the
+    /// machine's current timezone (same day family as the shared
+    /// fixture's RECENT rows).
+    ///
+    /// Production buckets days via SQL `'localtime'`, so the fixture
+    /// must anchor in the same clock the loader buckets with. The old
+    /// fixed `12:00 UTC` anchor crossed local midnight on machines east
+    /// of UTC+4 (12:00 UTC + a 7-hour row offset is past 24:00 local
+    /// from UTC+5 on), splitting what these tests assert is ONE local
+    /// day. From local noon, the 0…+7h row offsets used here stay on
+    /// the same local day in every system timezone. (Offsets are
+    /// ELAPSED time, not wall-clock: on a DST-transition night even a
+    /// nominally safe offset can cross midnight — e.g. America/Nuuk
+    /// springs forward late on 2026-03-28, so noon + 11 elapsed hours
+    /// there is next-day midnight. The May 13/20 anchor days have no
+    /// transitions in the tz database; keep offsets ≤ +7h AND keep the
+    /// anchors away from transition dates when extending the fixtures.)
+    /// D2 is its own local-noon anchor (not D1 + 7×24h) so a DST
+    /// transition BETWEEN the two days can't shift D2's wall clock off
+    /// noon either.
+    private static let groupDBDay1: Int64 = localNoonNanos(year: 2026, month: 5, day: 13)
+    private static let groupDBDay2: Int64 = localNoonNanos(year: 2026, month: 5, day: 20)
     private static let groupDBHour: Int64 = 3_600_000_000_000
+
+    /// Apple-epoch nanoseconds of local noon on the given calendar day
+    /// in the current system timezone — the clock that SQL `'localtime'`
+    /// and the `.current` calendars passed to the series loaders use.
+    private static func localNoonNanos(year: Int, month: Int, day: Int) -> Int64 {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let comps = DateComponents(year: year, month: month, day: day, hour: 12)
+        guard let noon = cal.date(from: comps) else {
+            preconditionFailure("Could not construct local noon for \(year)-\(month)-\(day)")
+        }
+        return Int64(noon.timeIntervalSince1970 - MessageDate.macEpochOffset) * 1_000_000_000
+    }
 
     /// Minimal chat.db schema + message inserts for throwaway group-chat
     /// databases. `messages` tuples: (rowid, chat, is_from_me, handle, date).
@@ -624,7 +656,8 @@ final class DashboardLoaderTests: XCTestCase {
     ///   - chat 10 "Trip Planning" (iMessage era): 2 sent + 3 received,
     ///     all on day D1; members {handle 1}
     ///   - chat 11 "Trip Planning" (SMS era):      3 sent + 4 received,
-    ///     1 sent + 2 received on D1, 2 sent + 2 received on D2 (= D1+7d)
+    ///     1 sent + 2 received on D1, 2 sent + 2 received on D2 (local
+    ///     noon 7 days after D1)
     ///     → higher total (7 > 5) → canonical ROWID; members {1, 2}
     ///     (overlap 1 of smaller-set 1 = 100% → corroborated)
     ///   - chats 20/21: unnamed groups, 1 sent each → must stay separate
@@ -633,7 +666,7 @@ final class DashboardLoaderTests: XCTestCase {
     private func makeSplitGroupDatabase() throws -> ChatDatabase {
         let d1 = Self.groupDBDay1
         let hour = Self.groupDBHour
-        let d2 = d1 + 7 * 24 * hour
+        let d2 = Self.groupDBDay2
 
         let setupSQL = """
             INSERT INTO handle (ROWID, id) VALUES
@@ -993,7 +1026,10 @@ final class DashboardLoaderTests: XCTestCase {
             (5072, 70, 0, 1, d1 + 2 * hour),
         ]
         // chat 51 — 100 received, zero sent (the splinter the old HAVING
-        // filtered out pre-merge).
+        // filtered out pre-merge). Deliberately spans ~4 LOCAL days (hourly
+        // from local noon): no test may assert this fixture's per-day
+        // STRUCTURE — only totals/parity, which are bucketing-independent
+        // and therefore timezone-robust.
         for i in 0..<100 {
             messages.append((Int64(5100 + i), 51, 0, Int64(1 + i % 2), d1 + Int64(i) * hour))
         }
@@ -1090,7 +1126,7 @@ final class DashboardLoaderTests: XCTestCase {
     private func makeDoubleJoinedSplinterDatabase() throws -> ChatDatabase {
         let d1 = Self.groupDBDay1
         let hour = Self.groupDBHour
-        let d2 = d1 + 7 * 24 * hour
+        let d2 = Self.groupDBDay2
 
         let setupSQL = """
             INSERT INTO handle (ROWID, id) VALUES

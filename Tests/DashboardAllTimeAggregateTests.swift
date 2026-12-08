@@ -33,18 +33,38 @@ final class DashboardAllTimeAggregateTests: XCTestCase {
     }
 
     /// dayIndex(date) → date(forDayIndex) → same-day round trip.
+    /// TZ-robust: each direction pairs with a conversion in the SAME
+    /// calendar. (The old version fed the STATIC `dayIndex` — which
+    /// uses `Calendar.current` — into a UTC-calendar aggregate and
+    /// asserted a hard-coded UTC day; at UTC+12 and east the fixed
+    /// 12:00-UTC instant is already local May 23, so the mixed-calendar
+    /// round trip came back one day late.)
     func testDayIndexRoundTrip() {
+        let mid = Date(timeIntervalSince1970: 1_779_451_200) // 2026-05-22 12:00 UTC
+
+        // UTC calendar, both directions through the instance methods:
+        // deterministically May 22 in every system timezone.
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "UTC")!
         let aggregate = makeEmptyAggregate(calendar: cal)
-        let mid = Date(timeIntervalSince1970: 1_779_451_200) // 2026-05-22
-        let idx = DashboardAllTimeAggregate.dayIndex(for: mid)
-        let back = aggregate.date(forDayIndex: idx)
-        // The reconstructed date is the start-of-day for the same UTC
-        // day in the aggregate's calendar.
+        let back = aggregate.date(forDayIndex: aggregate.dayIndex(for: mid))
         XCTAssertEqual(cal.component(.year, from: back), 2026)
         XCTAssertEqual(cal.component(.month, from: back), 5)
         XCTAssertEqual(cal.component(.day, from: back), 22)
+
+        // The STATIC dayIndex uses Calendar.current — round-trip it
+        // through a `.current`-calendar aggregate and derive the
+        // expectation with the same local-day conversion the production
+        // `'localtime'` bucketing uses, instead of hard-coding which
+        // local day the UTC instant lands in.
+        let localAggregate = makeEmptyAggregate(calendar: .current)
+        let localBack = localAggregate.date(
+            forDayIndex: DashboardAllTimeAggregate.dayIndex(for: mid)
+        )
+        XCTAssertEqual(localBack, Calendar.current.startOfDay(for: localBack),
+                       "Reconstructed date must be a local start-of-day.")
+        XCTAssertTrue(Calendar.current.isDate(localBack, inSameDayAs: mid),
+                      "Static dayIndex must round-trip to the instant's LOCAL calendar day in any timezone.")
     }
 
     // MARK: - Binary search
