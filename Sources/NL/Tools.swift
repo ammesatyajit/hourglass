@@ -1830,7 +1830,7 @@ public struct MessageSearchTools: NLAgentTools {
         let freshness = (try? indexStore.freshness(against: chatDB)) ?? .missing
         switch freshness {
         case .ready: return true
-        case .behind, .missing: return false
+        case .behind, .missing, .stale: return false
         }
     }
 }

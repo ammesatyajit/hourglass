@@ -510,6 +510,15 @@ public final class SearchViewModel {
                 indexed: 0, total: nil, isFullIndex: true
             )
             await runFullIndex(store: store, chatDB: chatDB)
+
+        case .stale:
+            // The mirror was built from a different chat.db than the one now
+            // live (restored backup / rollback). Its rows must not be served;
+            // rebuild from scratch, INSTR covers the meantime.
+            self.indexingProgress = IndexingProgress(
+                indexed: 0, total: nil, isFullIndex: true
+            )
+            await runFullIndex(store: store, chatDB: chatDB)
         }
     }
 
@@ -654,8 +663,8 @@ public final class SearchViewModel {
         let useFTS: Bool
         if let store = indexStore, let chatDB = database {
             switch (try? store.freshness(against: chatDB)) ?? .missing {
-            case .ready:                  useFTS = true
-            case .behind, .missing:       useFTS = false
+            case .ready:                    useFTS = true
+            case .behind, .missing, .stale: useFTS = false
             }
         } else {
             useFTS = false

@@ -14,8 +14,16 @@ extension MessageSearchTools {
     public func hybridSearch(
         _ request: HybridMessageRetrievalRequest
     ) async throws -> HybridMessageRetrievalOutcome? {
+        // `conversationWindowsAreReady` is a mirror-INTERNAL parity check
+        // (windows caught up to message FTS); it says nothing about whether
+        // the mirror still describes the live chat.db. A replaced or
+        // rolled-back source must also silence hybrid retrieval — window
+        // bodies and chat scopes are mirror-side and would surface old text
+        // under the new database's chats. The identity verdict is cached,
+        // so steady-state cost is one MAX(ROWID) lookup.
         guard let store = indexStore,
               (try? store.conversationWindowsAreReady()) == true,
+              (try? store.verifySourceIdentity(source: chatDB.dbQueue)) == true,
               !request.semanticQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
 

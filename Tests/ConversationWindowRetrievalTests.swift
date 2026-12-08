@@ -1089,8 +1089,53 @@ final class ConversationWindowRetrievalTests: XCTestCase {
                     message_id INTEGER
                 )
             """)
+            // chat / handle / chat_handle_join exist so FTSSearcher's join
+            // targets resolve against the synthetic source. Tests that never
+            // run the search path simply leave them empty.
+            try db.execute(sql: """
+                CREATE TABLE chat (
+                    ROWID INTEGER PRIMARY KEY,
+                    guid TEXT,
+                    style INTEGER,
+                    chat_identifier TEXT,
+                    service_name TEXT,
+                    display_name TEXT
+                )
+            """)
+            try db.execute(sql: """
+                CREATE TABLE handle (
+                    ROWID INTEGER PRIMARY KEY,
+                    id TEXT,
+                    country TEXT,
+                    service TEXT
+                )
+            """)
+            try db.execute(sql: """
+                CREATE TABLE chat_handle_join (
+                    chat_id INTEGER,
+                    handle_id INTEGER
+                )
+            """)
         }
         return queue
+    }
+
+    /// Register a chat row in the synthetic source so FTSSearcher's
+    /// `JOIN chat` resolves and results carry this display name.
+    private func insertSourceChat(
+        _ queue: DatabaseQueue,
+        chatID: Int64,
+        displayName: String
+    ) throws {
+        try queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO chat (ROWID, guid, style, chat_identifier, service_name, display_name)
+                VALUES (?, ?, 43, ?, 'iMessage', ?)
+            """, arguments: [
+                chatID, "iMessage;+;synthetic-chat-\(chatID)",
+                "synthetic-chat-\(chatID)", displayName,
+            ])
+        }
     }
 
     private func appendSourceRow(
@@ -1100,12 +1145,13 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         body: String,
         minuteOffset: Int,
         isFromMe: Bool,
-        handleID: Int64?
+        handleID: Int64?,
+        guid: String? = nil
     ) throws {
         try appendSourceRow(
             queue, rowID: rowID, chatID: chatID, body: body,
             date: Date(timeIntervalSince1970: 1_700_000_000 + Double(minuteOffset * 60)),
-            isFromMe: isFromMe, handleID: handleID
+            isFromMe: isFromMe, handleID: handleID, guid: guid
         )
     }
 
@@ -1116,7 +1162,8 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         body: String,
         date: Date,
         isFromMe: Bool,
-        handleID: Int64?
+        handleID: Int64?,
+        guid: String? = nil
     ) throws {
         try queue.write { db in
             try db.execute(sql: """
@@ -1125,7 +1172,7 @@ final class ConversationWindowRetrievalTests: XCTestCase {
                     associated_message_type
                 ) VALUES (?, ?, ?, ?, ?, ?, 0)
             """, arguments: [
-                rowID, "message-\(rowID)", body,
+                rowID, guid ?? "message-\(rowID)", body,
                 MessageDate.nanosecondsSinceMacEpoch(from: date),
                 isFromMe ? 1 : 0, handleID,
             ])
@@ -1593,5 +1640,389 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             try Int64.fetchOne(db, sql: "SELECT chat_id FROM message_meta WHERE rowid = 1")
         }
         XCTAssertEqual(refreshedChatID, 9)
+    }
+
+    // MARK: - Source identity (Codex audit P1 #3)
+
+    private var emptyContacts: ResolvedContacts {
+        ResolvedContacts(byHandle: [:], allContacts: [])
+    }
+
+    private func makeSourceDirectory() throws -> (directory: URL, sourceURL: URL) {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return (directory, directory.appending(path: "chat.db"))
+    }
+
+    /// Delete the source file (and any journal siblings) so a new database
+    /// can be created at the same path — the restore-from-backup shape.
+    private func removeSourceFile(at url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        for suffix in ["-wal", "-shm", "-journal"] {
+            try? FileManager.default.removeItem(
+                at: URL(fileURLWithPath: url.path + suffix)
+            )
+        }
+    }
+
+    private func mirrorGUIDs(store: IndexStore) throws -> [String?] {
+        try store.dbQueue.read { db in
+            try Row.fetchAll(db, sql: "SELECT guid FROM message_meta ORDER BY rowid")
+                .map { $0["guid"] as String? }
+        }
+    }
+
+    /// The audit's P1 #3 repro: the user restores a DIFFERENT chat.db at the
+    /// same path, with overlapping ROWIDs under different GUIDs/bodies/chats.
+    /// Pre-fix, `last >= live` reads as `.ready` and the FTS path serves the
+    /// OLD mirror body joined to the NEW source's chat membership — old text
+    /// under the wrong chat, silently. The store must instead report stale,
+    /// refuse the FTS path, rebuild through the existing full-build path, and
+    /// afterwards serve only what the new database actually contains.
+    func testReplacedSourceRefusesToServeRebuildsAndMatchesTheNewDatabase() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // Source A: four messages in "Alpha Chat".
+        let sourceA = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(sourceA, chatID: 1, displayName: "Alpha Chat")
+        for index in 0..<4 {
+            try appendSourceRow(
+                sourceA, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha secret plan \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+
+        // Replacement: source B at the same path. Same MAX(ROWID), different
+        // GUIDs, different bodies, different chat.
+        removeSourceFile(at: sourceURL)
+        let sourceB = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(sourceB, chatID: 9, displayName: "Bravo Chat")
+        for index in 0..<4 {
+            try appendSourceRow(
+                sourceB, rowID: Int64(index + 1), chatID: 9,
+                body: "bravo payload \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 901,
+                guid: "replacement-\(index + 1)"
+            )
+        }
+
+        let replacedDB = try ChatDatabase(url: sourceURL)
+        let fts = FTSSearcher(store: store, chatDB: replacedDB, contacts: emptyContacts)
+
+        // Production serving decision (SearchViewModel.search / NL
+        // shouldUseFTS): mirror hits are served iff freshness == .ready.
+        // Pre-fix this branch runs and shows the exact audit symptom.
+        let freshness = try store.freshness(against: replacedDB)
+        if freshness == .ready {
+            let served = try fts.search(phrase: "alpha secret")
+            for result in served {
+                XCTAssertFalse(
+                    result.message.body.contains("alpha"),
+                    """
+                    AUDIT P1 #3 REPRO: stale mirror body "\(result.message.body)" \
+                    served under the replaced source's chat "\(result.partnerName)"
+                    """
+                )
+            }
+        }
+        XCTAssertEqual(
+            freshness, .stale,
+            "a mirror built from a different database must refuse to serve"
+        )
+        XCTAssertFalse(
+            try store.verifySourceIdentity(source: replacedDB.dbQueue)
+        )
+
+        // The sync loop's next tick rebuilds through the existing full path.
+        let rebuilt = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(rebuilt, 4, "replacement must trigger a full rebuild over source B")
+        XCTAssertEqual(try store.indexedRowCount(), 4)
+        XCTAssertEqual(
+            try mirrorGUIDs(store: store),
+            ["replacement-1", "replacement-2", "replacement-3", "replacement-4"]
+        )
+        XCTAssertEqual(try store.freshness(against: replacedDB), .ready)
+
+        // Every served body now matches source B, under source B's chat.
+        XCTAssertTrue(
+            try fts.search(phrase: "alpha").isEmpty,
+            "no trace of the replaced database may be served"
+        )
+        let served = try fts.search(phrase: "bravo")
+        XCTAssertEqual(Set(served.map(\.message.id)), [1, 2, 3, 4])
+        for result in served {
+            XCTAssertEqual(result.message.body, "bravo payload \(result.message.id - 1)")
+            XCTAssertEqual(result.partnerName, "Bravo Chat")
+            XCTAssertEqual(result.message.guid, "replacement-\(result.message.id)")
+        }
+
+        // Window-state coherence: the mirror wipe went through the one
+        // existing path, so checkpoint + stamp republished atomically and
+        // the corpus equals a clean build of source B.
+        XCTAssertEqual(try store.lastWindowedROWID(), try store.lastIndexedROWID())
+        XCTAssertEqual(
+            try store.state(.windowAlgorithmVersion),
+            String(ConversationWindowIndexer.algorithmVersion)
+        )
+        XCTAssertTrue(try store.conversationWindowsAreReady())
+        let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
+        XCTAssertEqual(
+            try windowSnapshots(store: store),
+            try windowSnapshots(store: freshStore)
+        )
+    }
+
+    /// Rollback: an older copy of the SAME database is restored. First the
+    /// bare truncation must read as stale (the mirror holds rows the source
+    /// no longer has, and `last >= live` would otherwise bless it as ready).
+    /// Then the restored AUTOINCREMENT sequence re-issues the truncated
+    /// ROWIDs to brand-new messages — ROWID parity returns, but serving the
+    /// mirror would put the OLD bodies under the NEW rows' chat.
+    func testRolledBackSourceGoesStaleEvenWhenReusedRowIDsRestoreParity() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let sourceA = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(sourceA, chatID: 1, displayName: "Alpha Chat")
+        for index in 0..<8 {
+            try appendSourceRow(
+                sourceA, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.lastIndexedROWID(), 8)
+
+        // Restore an older copy: identical rows 1–6 (same GUIDs/bodies/dates
+        // — the helper is deterministic), rows 7–8 gone.
+        removeSourceFile(at: sourceURL)
+        let rolledBack = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(rolledBack, chatID: 1, displayName: "Alpha Chat")
+        for index in 0..<6 {
+            try appendSourceRow(
+                rolledBack, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        XCTAssertEqual(
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .stale,
+            "source max below the mirror checkpoint is a rollback, not parity"
+        )
+
+        // New messages reuse ROWIDs 7–8 in a different chat.
+        try insertSourceChat(rolledBack, chatID: 2, displayName: "Beta Chat")
+        for (rowID, index) in [(Int64(7), 0), (8, 1)] {
+            try appendSourceRow(
+                rolledBack, rowID: rowID, chatID: 2,
+                body: "beta fresh \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 202,
+                guid: "post-rollback-\(rowID)"
+            )
+        }
+        let rolledDB = try ChatDatabase(url: sourceURL)
+        let fts = FTSSearcher(store: store, chatDB: rolledDB, contacts: emptyContacts)
+        let freshness = try store.freshness(against: rolledDB)
+        if freshness == .ready {
+            let served = try fts.search(phrase: "alpha turn")
+            for result in served where result.message.id > 6 {
+                XCTFail("""
+                    AUDIT P1 #3 REPRO (rollback + ROWID reuse): stale body \
+                    "\(result.message.body)" served for reused row \
+                    \(result.message.id) under chat "\(result.partnerName)"
+                    """)
+            }
+        }
+        XCTAssertEqual(freshness, .stale)
+
+        // Rebuild converges on the restored database; rows the source no
+        // longer has are gone, the reused ROWIDs carry their new content.
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 8)
+        XCTAssertEqual(try store.freshness(against: rolledDB), .ready)
+        let alpha = try fts.search(phrase: "alpha turn")
+        XCTAssertEqual(
+            Set(alpha.map(\.message.id)), [1, 2, 3, 4, 5, 6],
+            "rows the rolled-back source no longer has must not be served"
+        )
+        let beta = try fts.search(phrase: "beta fresh")
+        XCTAssertEqual(Set(beta.map(\.message.id)), [7, 8])
+        for result in beta {
+            XCTAssertEqual(result.partnerName, "Beta Chat")
+        }
+
+        // Window-state coherence after the rollback-triggered rebuild.
+        XCTAssertEqual(try store.lastWindowedROWID(), try store.lastIndexedROWID())
+        XCTAssertEqual(
+            try store.state(.windowAlgorithmVersion),
+            String(ConversationWindowIndexer.algorithmVersion)
+        )
+        let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
+        XCTAssertEqual(
+            try windowSnapshots(store: store),
+            try windowSnapshots(store: freshStore)
+        )
+    }
+
+    /// The common path must stay untouched: appending rows advances the
+    /// fingerprint through the ordinary incremental ingest — no
+    /// invalidation, zero rebuilds (the planted embedding proves the old
+    /// windows were never wiped).
+    func testNormalGrowthAdvancesFingerprintWithoutRebuild() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<8 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+
+        for index in 0..<4 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 9), chatID: 2,
+                body: "beta turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 202
+            )
+        }
+        XCTAssertEqual(
+            try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 4,
+            "growth must take the incremental path, not a rebuild"
+        )
+        XCTAssertEqual(
+            try embedding(store: store, windowID: markerID), marker,
+            "growth must not invalidate the store (a rebuild wipes backfilled vectors)"
+        )
+        let fingerprint = try store.sourceIdentityFingerprint()
+        XCTAssertEqual(
+            fingerprint.low,
+            IndexStore.SourceIdentityFingerprint.Point(rowid: 1, guid: "message-1")
+        )
+        XCTAssertEqual(
+            fingerprint.high,
+            IndexStore.SourceIdentityFingerprint.Point(rowid: 12, guid: "message-12")
+        )
+        XCTAssertTrue(try store.verifySourceIdentity(source: source, force: true))
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+    }
+
+    /// WAL checkpoint / VACUUM / a backup restore of IDENTICAL content all
+    /// re-home the same bytes to a new file identity. Content checkpoints
+    /// match, so the store must NOT invalidate — file identity is at most a
+    /// hint and is deliberately not consulted.
+    func testIdenticalContentAtNewFileIdentityStaysVerified() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<8 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+        let inodeBefore = try FileManager.default
+            .attributesOfItem(atPath: sourceURL.path)[.systemFileNumber] as? Int
+
+        // Rewrite the database file with byte-equivalent CONTENT (the helper
+        // is deterministic) at a fresh inode — what a restore of an
+        // identical backup or a VACUUM-rewrite produces.
+        removeSourceFile(at: sourceURL)
+        let restored = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<8 {
+            try appendSourceRow(
+                restored, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let inodeAfter = try FileManager.default
+            .attributesOfItem(atPath: sourceURL.path)[.systemFileNumber] as? Int
+        XCTAssertNotEqual(inodeBefore, inodeAfter, "the file identity really did change")
+
+        XCTAssertEqual(
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .ready,
+            "identical content must stay verified across a file-identity change"
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+        XCTAssertEqual(
+            try embedding(store: store, windowID: markerID), marker,
+            "no rebuild may be triggered by a pure file-identity change"
+        )
+    }
+
+    /// Messages' retention setting ("keep messages 1 year") bulk-deletes the
+    /// OLDEST rows. The mirror's low anchor disappears from the source, but
+    /// the surviving overlap still matches — this is the same database and
+    /// must not be invalidated.
+    func testRetentionPruningOfOldestRowsDoesNotInvalidate() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<8 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        for index in 0..<4 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 9), chatID: 2,
+                body: "beta turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 202
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+
+        try source.write { db in
+            try db.execute(sql: "DELETE FROM message WHERE ROWID <= 4")
+            try db.execute(sql: "DELETE FROM chat_message_join WHERE message_id <= 4")
+        }
+        XCTAssertEqual(
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .ready,
+            "pruning the oldest rows must not read as replacement"
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+        XCTAssertEqual(try embedding(store: store, windowID: markerID), marker)
+
+        // Growth after pruning still takes the incremental path.
+        try appendSourceRow(
+            source, rowID: 13, chatID: 2, body: "beta turn 4",
+            minuteOffset: 4, isFromMe: false, handleID: 202
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
+        XCTAssertEqual(try embedding(store: store, windowID: markerID), marker)
     }
 }

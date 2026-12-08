@@ -99,6 +99,12 @@ public enum IndexBuilder {
             try IndexStore.setState(db: db, key: .lastIndexedROWID, value: "0")
             try IndexStore.setState(db: db, key: .lastWindowedROWID, value: "0")
         }
+        // The wipe changed what the mirror describes; any cached identity
+        // verdict is about rows that no longer exist. Without this, a
+        // rebuild that lands on coincidentally identical (checkpoint,
+        // source-max) numbers could inherit a pre-wipe NEGATIVE verdict
+        // and keep reporting `.stale` against a now-healthy mirror.
+        store.invalidateSourceVerification()
 
         // Open a private read-only connection to the source. Sharing the
         // main app's `ChatDatabase.dbQueue` here would serialize every UI
@@ -198,6 +204,9 @@ public enum IndexBuilder {
         let iso = ISO8601DateFormatter().string(from: Date())
         try store.setState(.lastFullReindexAt, value: iso)
 
+        // Mirror now describes the source we just read; drop any verdict
+        // cached mid-build so the next check verifies the finished state.
+        store.invalidateSourceVerification()
         return indexed
     }
 
@@ -220,6 +229,32 @@ public enum IndexBuilder {
         let liveMax: Int64 = try src.read { db in
             try Int64.fetchOne(db, sql: "SELECT MAX(ROWID) FROM message") ?? 0
         }
+
+        // Identity gate (Codex audit P1 #3) — BEFORE the parity shortcut and
+        // BEFORE any ingest. The mirror's rows mean nothing against a source
+        // it wasn't built from: appending a replacement DB's new rows onto an
+        // old mirror splices two databases together (divergence), the parity
+        // shortcut below would bless a replaced same-max DB as ready, and a
+        // rolled-back source (`liveMax < last`) would read as "nothing new"
+        // while the mirror serves rows the source no longer has. One forced
+        // (uncached) verification per sync tick — four point lookups — keeps
+        // the mid-run replacement window bounded by the sync cadence while
+        // query-time checks stay on the cached verdict.
+        if last > 0 {
+            let sameSource = try store.verifySourceIdentity(
+                source: src, liveMax: liveMax, force: true
+            )
+            if !sameSource {
+                // Full wipe + rebuild through the one existing path, which
+                // also resets the window checkpoint inside the wipe and
+                // re-stamps algorithm version + checkpoint atomically at the
+                // end — the window state cannot disagree with the mirror.
+                return try buildFullIndex(
+                    chatDBURL: chatDBURL, store: store, progress: progress
+                )
+            }
+        }
+
         if liveMax <= last {
             // A process can terminate after message FTS commits but before
             // the window checkpoint advances — and a store written by an
@@ -445,6 +480,15 @@ public enum IndexBuilder {
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
+
+        // Identity gate: re-snapshotting rows from a REPLACED source would
+        // overwrite recent mirror rows with new-source values while the
+        // rest of the mirror keeps old-source rows — a mixed corpus no
+        // fingerprint could vouch for. Refuse to write; the sync loop's
+        // own gate triggers the rebuild.
+        if try !store.verifySourceIdentity(source: src, force: true) {
+            return 0
+        }
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
 

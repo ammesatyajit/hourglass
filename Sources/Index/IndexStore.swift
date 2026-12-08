@@ -80,6 +80,33 @@ public final class IndexStore: @unchecked Sendable {
     public let dbQueue: DatabaseQueue
     public let url: URL
 
+    /// Cached source-identity verdict (see `verifySourceIdentity`).
+    /// Guarded by `verificationLock`; `IndexStore` is shared across the
+    /// sync loop, the search path, and hybrid retrieval.
+    private let verificationLock = NSLock()
+    private var verificationCache: VerificationSnapshot?
+
+    private struct VerificationSnapshot {
+        /// Mirror message checkpoint the verdict was computed for. The
+        /// fingerprint is DERIVED from mirror rows, so any ingest that
+        /// could change it also advances this checkpoint — comparing the
+        /// checkpoint is enough to know the cached fingerprint is current
+        /// without re-deriving it per query. (`refreshRecentWindow`
+        /// re-snapshots rows in place without moving the checkpoint, but
+        /// it can never change a GUID: source GUIDs are immutable, and the
+        /// refresh is identity-gated before it writes.)
+        let lastIndexed: Int64
+        /// Source MAX(ROWID) observed when the verdict was computed.
+        let liveMax: Int64
+        let verdict: Bool
+        /// The fingerprint's high point at verification time. A POSITIVE
+        /// cache hit is re-validated against this with one source PK
+        /// lookup, so a same-max replacement is refused at the very next
+        /// gate consultation instead of after the next sync tick. `nil`
+        /// when the fingerprint was vacuous.
+        let high: SourceIdentityFingerprint.Point?
+    }
+
     /// Default location of the index file. Lives in Application Support so it
     /// survives app updates and isn't backed up to iCloud Documents.
     public static var defaultURL: URL {
@@ -350,7 +377,7 @@ public final class IndexStore: @unchecked Sendable {
 
 extension IndexStore {
 
-    /// Three-state freshness check against the live chat.db.
+    /// Four-state freshness check against the live chat.db.
     public enum Freshness: Sendable, Equatable {
         /// Mirror is at parity with chat.db (every row we want is indexed).
         case ready
@@ -358,15 +385,306 @@ extension IndexStore {
         case behind(rowsToCatchUp: Int64)
         /// Mirror has never been built (or has zero rows). Full-index needed.
         case missing
+        /// Mirror describes a DIFFERENT source than the live chat.db: the
+        /// file was replaced (restore from backup, different DB at the same
+        /// path) or rolled back to an older copy. Serving mirror rows would
+        /// join old bodies/GUIDs against the new source's chat membership —
+        /// old text under the wrong chat. Callers must fall back to the
+        /// non-index path; the sync loop rebuilds the mirror from scratch.
+        case stale
     }
 
     /// Compare the mirror's last-indexed ROWID against `chat.db`'s current
     /// MAX(ROWID). Cheap (microseconds) — both sides are PK lookups.
+    ///
+    /// `last >= live` is only a PROGRESS check; it says nothing about
+    /// whether `live` and the mirror describe the same database (Codex
+    /// audit P1 #3: a restored backup with overlapping ROWIDs sails
+    /// through a pure max-ROWID comparison). Identity is verified by
+    /// `verifySourceIdentity` — cached, so the per-query cost here stays
+    /// two PK lookups plus a lock in the steady state.
     public func freshness(against chatDB: ChatDatabase) throws -> Freshness {
         let last = try lastIndexedROWID()
         if last == 0 { return .missing }
         let live = try chatDB.maxMessageRowID()
+        if try !verifySourceIdentity(source: chatDB.dbQueue, liveMax: live) {
+            return .stale
+        }
         if last >= live { return .ready }
         return .behind(rowsToCatchUp: live - last)
+    }
+}
+
+// MARK: - Source identity (Codex audit P1 #3)
+
+extension IndexStore {
+
+    /// Content fingerprint binding the mirror to the source database it was
+    /// built from. DERIVED from the mirror's own rows rather than recorded
+    /// as separate state: the mirror stores each source row's GUID beside
+    /// its ROWID, so its (rowid → guid) mapping *is* the provenance record.
+    /// Deriving it keeps the fingerprint atomically consistent with the
+    /// rows at every crash point — there is no separate stamp that a kill
+    /// between a batch commit and a state write could leave behind or ahead.
+    ///
+    /// Two sample points bound the mirror's ROWID range:
+    ///   - `low`  — the earliest GUID-bearing mirror row. Survives normal
+    ///     growth (appends never change the earliest row); retention
+    ///     pruning may delete it from the SOURCE, which is why a missing
+    ///     low row is tolerated as long as the source's own lowest
+    ///     surviving row still matches the mirror (see the verifier).
+    ///   - `high` — the latest GUID-bearing mirror row; advances with every
+    ///     ingest batch. A replaced or rolled-back source cannot vouch for
+    ///     it: either the ROWID maps to a different GUID (replacement /
+    ///     divergence) or it no longer exists (rollback).
+    ///
+    /// GUIDs are globally unique per message and immutable, so a match at
+    /// a given ROWID identifies the row's content provenance. Real chat.db
+    /// rows always carry a GUID; a mirror with no GUID-bearing rows at all
+    /// (degenerate synthetic data) yields a vacuous fingerprint that
+    /// verifies trivially.
+    public struct SourceIdentityFingerprint: Equatable, Sendable {
+        public struct Point: Equatable, Sendable {
+            public let rowid: Int64
+            public let guid: String
+            public init(rowid: Int64, guid: String) {
+                self.rowid = rowid
+                self.guid = guid
+            }
+        }
+        public let low: Point?
+        public let high: Point?
+        public init(low: Point?, high: Point?) {
+            self.low = low
+            self.high = high
+        }
+    }
+
+    /// Derive the fingerprint from the mirror. Two reverse/forward PK walks
+    /// that stop at the first GUID-bearing row — microseconds.
+    public func sourceIdentityFingerprint() throws -> SourceIdentityFingerprint {
+        try dbQueue.read { db in
+            func point(order: String) throws -> SourceIdentityFingerprint.Point? {
+                guard let row = try Row.fetchOne(db, sql: """
+                    SELECT rowid, guid FROM message_meta
+                    WHERE guid IS NOT NULL
+                    ORDER BY rowid \(order) LIMIT 1
+                    """),
+                    let rowid: Int64 = row["rowid"],
+                    let guid: String = row["guid"]
+                else { return nil }
+                return .init(rowid: rowid, guid: guid)
+            }
+            return SourceIdentityFingerprint(
+                low: try point(order: "ASC"),
+                high: try point(order: "DESC")
+            )
+        }
+    }
+
+    /// Verify that `source` is the database this mirror was built from.
+    /// Returns `false` for all three failure classes:
+    ///
+    ///   - REPLACEMENT — a different database (or a restored backup of
+    ///     different content) now lives at the source path. Its rows reuse
+    ///     ROWIDs the mirror already holds, under different GUIDs: the
+    ///     probes below see the GUID mismatch.
+    ///   - ROLLBACK — an older copy of the same database was restored. The
+    ///     source's MAX(ROWID) fell below the mirror's checkpoint; served
+    ///     hits would include rows the source no longer has, and AUTOINCREMENT
+    ///     restarts from the restored sequence so future rows would silently
+    ///     collide with mirror ROWIDs.
+    ///   - DIVERGENCE — the source grew past the mirror but its overlap
+    ///     region holds different rows (replacement with a larger DB).
+    ///     Caught before `catchUp` can splice new-source rows onto an
+    ///     old-source mirror.
+    ///
+    /// Probe design (all point lookups): verification runs SOURCE-driven to
+    /// tolerate legitimate deletions. For the high end we ask the source for
+    /// its highest GUID-bearing row at or below the mirror's high point and
+    /// require the mirror to hold the same GUID at that ROWID — so deleting
+    /// an interior recent message (same DB, max unchanged) moves the probe
+    /// to the surviving neighbor instead of false-positiving on the missing
+    /// row. For the low end we ask the source for
+    /// its lowest GUID-bearing row at or above the mirror's low point, so
+    /// retention pruning (Messages' "keep 1 year" bulk-deletes the oldest
+    /// rows) moves the probe to the oldest SURVIVING row instead of failing.
+    ///
+    /// Deliberately NOT used: file identity (inode / creation date). WAL
+    /// checkpoints and VACUUM can re-home identical content to a new file
+    /// identity, and a backup restore can place identical content at a new
+    /// inode — both must NOT invalidate. Conversely an in-place overwrite
+    /// can preserve the inode across a true replacement. Content checks are
+    /// already microsecond-cheap, so the "fast-path hint" file identity
+    /// could provide buys nothing and can lie in both directions.
+    ///
+    /// Known accepted limits (documented, not bugs):
+    ///   - Divergence strictly interior to (low, high) with identical
+    ///     endpoints is undetectable without hashing the whole table; real
+    ///     replacements differ at the newest rows, which `high` samples.
+    ///   - Deleting the single newest message makes source max < mirror
+    ///     checkpoint, which the rollback guard conservatively treats as
+    ///     stale (one rebuild). Distinguishing that from a true rollback
+    ///     would require trusting file identity, which can't be trusted.
+    ///
+    /// Caching: the verdict is cached keyed on (mirror checkpoint, source
+    /// max), BUT a positive hit is never served blind — it is re-validated
+    /// with a single source PK lookup against the cached high point, so
+    /// even a replacement that preserves MAX(ROWID) is refused at the next
+    /// gate consultation. What the cache saves per query is the mirror-side
+    /// fingerprint derivation and the low probe (the mirror queue may be
+    /// busy with multi-second ingest batches; the source lookup is a
+    /// microsecond PK hit on an otherwise-read connection). The full probe
+    /// set re-runs on first use after open (cache starts empty), whenever
+    /// the mirror ingests (checkpoint moves), whenever the source's max
+    /// moves backward or — for a cached negative — changes at all, and on
+    /// every `catchUp` tick (`force: true`). Pure growth on a re-validated
+    /// positive verdict is otherwise served from cache: appending rows
+    /// cannot change the identity of the overlap that was verified.
+    public func verifySourceIdentity(
+        source: DatabaseQueue,
+        liveMax: Int64? = nil,
+        force: Bool = false
+    ) throws -> Bool {
+        let lastIndexed = try lastIndexedROWID()
+        let liveMax = try liveMax ?? source.read { db in
+            try Int64.fetchOne(db, sql: "SELECT MAX(ROWID) FROM message") ?? 0
+        }
+
+        if !force {
+            verificationLock.lock()
+            let cached = verificationCache
+            verificationLock.unlock()
+            if let cached, cached.lastIndexed == lastIndexed {
+                if cached.verdict, liveMax >= cached.liveMax {
+                    // Re-validate the cached positive with one point lookup:
+                    // the source must still hold the checkpoint GUID. A
+                    // vacuous fingerprint has nothing to re-validate (and
+                    // nothing a replacement could contradict).
+                    guard let high = cached.high else { return true }
+                    let sourceGUID = try source.read { db in
+                        try String.fetchOne(
+                            db,
+                            sql: "SELECT guid FROM message WHERE ROWID = ?",
+                            arguments: [high.rowid]
+                        )
+                    }
+                    if sourceGUID == high.guid { return true }
+                    // Mismatch OR missing row: fall through to the full
+                    // probe set (a deleted interior row walks to its
+                    // surviving neighbor there instead of invalidating).
+                } else if !cached.verdict, liveMax == cached.liveMax {
+                    return false
+                }
+            }
+        }
+
+        let fingerprint = try sourceIdentityFingerprint()
+        let verdict = try computeSourceIdentityVerdict(
+            fingerprint: fingerprint,
+            source: source,
+            lastIndexed: lastIndexed,
+            liveMax: liveMax
+        )
+        verificationLock.lock()
+        verificationCache = VerificationSnapshot(
+            lastIndexed: lastIndexed, liveMax: liveMax,
+            verdict: verdict, high: fingerprint.high
+        )
+        verificationLock.unlock()
+        return verdict
+    }
+
+    /// Drop the cached verdict. Called around mirror wipes so a rebuild
+    /// that lands on coincidentally identical (checkpoint, source max)
+    /// numbers cannot inherit a pre-wipe verdict.
+    public func invalidateSourceVerification() {
+        verificationLock.lock()
+        verificationCache = nil
+        verificationLock.unlock()
+    }
+
+    private func computeSourceIdentityVerdict(
+        fingerprint: SourceIdentityFingerprint,
+        source: DatabaseQueue,
+        lastIndexed: Int64,
+        liveMax: Int64
+    ) throws -> Bool {
+        // Nothing mirrored (or nothing attributable) → nothing to contradict.
+        guard fingerprint.low != nil || fingerprint.high != nil else { return true }
+
+        // ROLLBACK: the source's max ROWID fell below what the mirror
+        // ingested. Even when the surviving overlap matches (an older copy
+        // of the SAME database), the mirror holds rows the source no longer
+        // has, and the restored AUTOINCREMENT sequence will re-issue those
+        // ROWIDs to future messages — exactly the wrong-chat hazard.
+        if liveMax < lastIndexed { return false }
+        if let high = fingerprint.high, liveMax < high.rowid { return false }
+
+        func sourceProbe(_ sql: String, _ boundary: Int64) throws -> SourceIdentityFingerprint.Point? {
+            try source.read { db in
+                guard let row = try Row.fetchOne(db, sql: sql, arguments: [boundary]),
+                      let rowid: Int64 = row["ROWID"],
+                      let guid: String = row["guid"]
+                else { return nil }
+                return .init(rowid: rowid, guid: guid)
+            }
+        }
+        func mirrorGUID(at rowid: Int64) throws -> String? {
+            try dbQueue.read { db in
+                try String.fetchOne(
+                    db,
+                    sql: "SELECT guid FROM message_meta WHERE rowid = ?",
+                    arguments: [rowid]
+                )
+            }
+        }
+
+        if let high = fingerprint.high {
+            // The source's highest surviving GUID row within the mirror's
+            // range. Common case: exactly the mirror's high point — one
+            // lookup, direct compare. If the source kept NOTHING at or
+            // below the mirror's checkpoint, every mirrored row is
+            // unaccounted for → stale.
+            guard let probe = try sourceProbe("""
+                SELECT ROWID, guid FROM message
+                WHERE ROWID <= ? AND guid IS NOT NULL
+                ORDER BY ROWID DESC LIMIT 1
+                """, high.rowid)
+            else { return false }
+            if probe.rowid == high.rowid {
+                if probe.guid != high.guid { return false }
+            } else {
+                guard let mirrored = try mirrorGUID(at: probe.rowid),
+                      mirrored == probe.guid else { return false }
+            }
+        }
+
+        if let low = fingerprint.low {
+            // The source's lowest surviving GUID row at or above the
+            // mirror's anchor. Retention pruning moves it upward — fine,
+            // as long as the mirror agrees on whatever survived. A source
+            // whose low rows carry different GUIDs (replacement) or sit at
+            // ROWIDs the mirror never ingested (different allocation
+            // history) fails here.
+            guard let probe = try sourceProbe("""
+                SELECT ROWID, guid FROM message
+                WHERE ROWID >= ? AND guid IS NOT NULL
+                ORDER BY ROWID ASC LIMIT 1
+                """, low.rowid)
+            else { return false }
+            if probe.rowid == low.rowid {
+                if probe.guid != low.guid { return false }
+            } else if probe.rowid <= lastIndexed {
+                guard let mirrored = try mirrorGUID(at: probe.rowid),
+                      mirrored == probe.guid else { return false }
+            }
+            // probe.rowid > lastIndexed: the source's oldest surviving row
+            // is newer than everything the mirror ingested — only reachable
+            // when the whole mirrored range was pruned, which the high
+            // probe already rejected.
+        }
+
+        return true
     }
 }
