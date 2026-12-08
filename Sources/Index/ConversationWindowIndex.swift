@@ -545,18 +545,37 @@ enum ConversationWindowIndexer {
         return Int64(windows.count)
     }
 
-    /// Rebuild only the suffix affected by newly appended rows. We prepend up
-    /// to seven prior turns so an overlap/session that began before the sync
-    /// boundary remains intact, delete only existing windows touching that
-    /// suffix, then insert the replacement windows. Cost is proportional to
-    /// new messages, not to the lifetime size of an active chat.
+    /// Rebuild the suffix affected by newly appended rows so that incremental
+    /// indexing produces exactly the windows a clean rebuild would.
+    ///
+    /// Window starts sit on a stride grid anchored at each session's first
+    /// message, so an appended message can change every window of the session
+    /// it extends — and, after an out-of-order ROWID arrival, splice into or
+    /// merge sessions anywhere in the chat. The previous implementation
+    /// rebuilt from a fixed seven-message tail prefix: that grid was aligned
+    /// to an arbitrary point, and deleting every window touching the prefix
+    /// removed older overlapping windows without recreating them, silently
+    /// dropping their earlier members from semantic search (Codex P1 #1).
+    ///
+    /// We instead re-window from the start of the session containing the
+    /// earliest new message (all new rows sort at or after it in the raw
+    /// `(date, rowid)` keyset order shared by every build path, so that
+    /// boundary is a session start of both the old and the merged timeline),
+    /// then replace only from the earliest affected grid slot: a window slot
+    /// whose full span ends strictly before the first new message's session
+    /// position holds the same eight messages in the old and clean builds
+    /// and is kept in place, preserving its row id and backfilled embedding.
+    /// Everything from that slot onward — including any later session the
+    /// new rows spliced into — is deleted and recreated to match the clean
+    /// build exactly. Cost for the ordinary tail append stays proportional
+    /// to the new messages plus one window span, not to the chat.
     private static func rebuildChatTail(
         _ chatID: Int64,
         afterRowID: Int64,
         store: IndexStore,
         encoder: (any SemanticTextEncoding)?
     ) throws -> Int64 {
-        let newMessages = try loadSourceMessages(
+        let firstNew = try loadSourceMessages(
             store: store,
             sql: """
                 SELECT m.rowid AS rowid, f.body AS body, m.date AS date,
@@ -565,11 +584,43 @@ enum ConversationWindowIndexer {
                 JOIN messages_fts f ON f.rowid = m.rowid
                 WHERE m.chat_id = ? AND m.associated_message_type = 0 AND m.rowid > ?
                 ORDER BY m.date ASC, m.rowid ASC
+                LIMIT 1
             """,
             arguments: [chatID, afterRowID]
-        )
-        guard let firstNew = newMessages.first else { return 0 }
-        var prefix = try loadSourceMessages(
+        ).first
+        guard let firstNew else { return 0 }
+
+        // Walk back to the start of the session the earliest new message
+        // joins. Only already-indexed rows are crossed, in bounded pages;
+        // the walk stops at the first conversational break.
+        var rangeStart = firstNew
+        walk: while true {
+            let page = try loadSourceMessages(
+                store: store,
+                sql: """
+                    SELECT m.rowid AS rowid, f.body AS body, m.date AS date,
+                           m.is_from_me AS is_from_me, m.handle_id AS handle_id
+                    FROM message_meta m
+                    JOIN messages_fts f ON f.rowid = m.rowid
+                    WHERE m.chat_id = ? AND m.associated_message_type = 0
+                      AND (m.date < ? OR (m.date = ? AND m.rowid < ?))
+                    ORDER BY m.date DESC, m.rowid DESC
+                    LIMIT ?
+                """,
+                arguments: [chatID, rangeStart.date, rangeStart.date, rangeStart.rowid, 256]
+            )
+            if page.isEmpty { break }
+            for message in page {
+                if rangeStart.instant.timeIntervalSince(message.instant) > maximumAdjacentGap {
+                    break walk
+                }
+                rangeStart = message
+            }
+        }
+
+        // Everything from that session start through the chat tail — old and
+        // new rows interleaved in the exact order a clean rebuild sees them.
+        let source = try loadSourceMessages(
             store: store,
             sql: """
                 SELECT m.rowid AS rowid, f.body AS body, m.date AS date,
@@ -577,45 +628,65 @@ enum ConversationWindowIndexer {
                 FROM message_meta m
                 JOIN messages_fts f ON f.rowid = m.rowid
                 WHERE m.chat_id = ? AND m.associated_message_type = 0
-                  AND (m.date < ? OR (m.date = ? AND m.rowid < ?))
-                ORDER BY m.date DESC, m.rowid DESC
-                LIMIT ?
+                  AND (m.date > ? OR (m.date = ? AND m.rowid >= ?))
+                ORDER BY m.date ASC, m.rowid ASC
             """,
-            arguments: [
-                chatID, firstNew.date, firstNew.date, firstNew.rowid,
-                maximumMessages - 1,
-            ]
+            arguments: [chatID, rangeStart.date, rangeStart.date, rangeStart.rowid]
         )
-        prefix.reverse()
-        let source = prefix + newMessages
-        let windows = makeWindows(from: source)
-        let prefixIDs = prefix.map(\.rowid)
-        let prefixPlaceholders = Array(repeating: "?", count: prefixIDs.count).joined(separator: ",")
-        let prefixClause = prefixIDs.isEmpty
-            ? ""
-            : " OR wm.message_rowid IN (\(prefixPlaceholders))"
-        var affectedArguments: [DatabaseValueConvertible] = [chatID, afterRowID]
-        affectedArguments.append(contentsOf: prefixIDs)
+
+        // Earliest affected grid slot. The session's windows start at
+        // positions 0, stride, 2·stride, … relative to the session start.
+        // A slot `s` still holds exactly the same messages after the splice
+        // iff its full span ends at or before the first new message's
+        // position (`s + maximumMessages <= newIndex`); the smallest slot
+        // that changed is the first multiple of `stride` greater than
+        // `newIndex - maximumMessages`. Positions before `newIndex` are in
+        // one gap-free session by construction of the walk above.
+        let newIndex = source.firstIndex { $0.rowid == firstNew.rowid } ?? 0
+        let slotStart = max(0, (newIndex - (maximumMessages - stride)) / stride) * stride
+        let affectedFrom = source[slotStart]
+        let keepBoundary = (affectedFrom.date, affectedFrom.rowid)
+        let windows = makeWindows(from: source).filter { window in
+            guard let first = window.members.first else { return false }
+            return (first.date, first.rowid) >= keepBoundary
+        }
 
         try store.dbQueue.write { db in
+            // A window needs replacing exactly when its first member sits at
+            // or after the earliest affected slot (its slot's membership
+            // changed, or it belongs to a later session the new rows touch
+            // and is recreated identically), or when it references a row
+            // newer than the sync boundary (stale state from an interrupted
+            // pass). `end_date` narrows candidates through the chat index
+            // before the member probes; the raw date comparisons mirror the
+            // raw keyset order used by every build path, so mixed second/
+            // nanosecond chats stay self-consistent.
             let affectedSubquery = """
-                SELECT DISTINCT wm.window_id
-                FROM window_member wm
-                JOIN conversation_window cw ON cw.id = wm.window_id
+                SELECT cw.id
+                FROM conversation_window cw
+                JOIN window_member wm0
+                  ON wm0.window_id = cw.id AND wm0.ordinal = 0
+                LEFT JOIN message_meta mm0 ON mm0.rowid = wm0.message_rowid
                 WHERE cw.chat_id = ?
-                  AND (wm.message_rowid > ?\(prefixClause))
+                  AND cw.end_date >= ?
+                  AND (mm0.date > ?
+                       OR (mm0.date = ? AND mm0.rowid >= ?)
+                       OR EXISTS (
+                           SELECT 1 FROM window_member wm
+                           WHERE wm.window_id = cw.id AND wm.message_rowid > ?
+                       ))
             """
-            // Keep window_member until last so the same bounded subquery can
-            // identify targets for both parent tables without constructing a
-            // potentially huge SQLite placeholder list after a long offline
-            // catch-up.
+            let affectedArguments: StatementArguments = [
+                chatID, affectedFrom.date, affectedFrom.date,
+                affectedFrom.date, affectedFrom.rowid, afterRowID,
+            ]
             try db.execute(
                 sql: "DELETE FROM window_fts WHERE rowid IN (\(affectedSubquery))",
-                arguments: StatementArguments(affectedArguments)
+                arguments: affectedArguments
             )
             try db.execute(
                 sql: "DELETE FROM conversation_window WHERE id IN (\(affectedSubquery))",
-                arguments: StatementArguments(affectedArguments)
+                arguments: affectedArguments
             )
             try db.execute(
                 sql: "DELETE FROM window_member WHERE window_id NOT IN (SELECT id FROM conversation_window)"

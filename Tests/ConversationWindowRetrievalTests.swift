@@ -549,4 +549,244 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         }
         XCTAssertEqual(orphanCount, 0)
     }
+
+    // MARK: - Incremental == clean rebuild invariant (Codex P1 #1)
+
+    /// Canonical, id-independent description of one persisted window. Two
+    /// index states are equivalent exactly when their snapshot sets match.
+    private struct WindowSnapshot: Hashable {
+        let chatID: Int64
+        let startDate: Int64
+        let endDate: Int64
+        let anchorRowID: Int64
+        let messageCount: Int
+        let memberRowIDs: [Int64]
+        let body: String
+    }
+
+    private func windowSnapshots(store: IndexStore) throws -> Set<WindowSnapshot> {
+        try store.dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT w.id AS id, w.chat_id AS chat_id, w.start_date AS start_date,
+                       w.end_date AS end_date, w.anchor_rowid AS anchor_rowid,
+                       w.message_count AS message_count, f.body AS body
+                FROM conversation_window w
+                JOIN window_fts f ON f.rowid = w.id
+            """)
+            var output = Set<WindowSnapshot>()
+            for row in rows {
+                guard let id: Int64 = row["id"],
+                      let chatID: Int64 = row["chat_id"],
+                      let startDate: Int64 = row["start_date"],
+                      let endDate: Int64 = row["end_date"],
+                      let anchorRowID: Int64 = row["anchor_rowid"],
+                      let messageCount: Int = row["message_count"] else { continue }
+                let members = try Int64.fetchAll(db, sql: """
+                    SELECT message_rowid FROM window_member
+                    WHERE window_id = ? ORDER BY ordinal
+                """, arguments: [id])
+                output.insert(WindowSnapshot(
+                    chatID: chatID,
+                    startDate: startDate,
+                    endDate: endDate,
+                    anchorRowID: anchorRowID,
+                    messageCount: messageCount,
+                    memberRowIDs: members,
+                    body: (row["body"] as String?) ?? ""
+                ))
+            }
+            return output
+        }
+    }
+
+    private func memberships(_ snapshots: Set<WindowSnapshot>) -> Set<[Int64]> {
+        Set(snapshots.map(\.memberRowIDs))
+    }
+
+    private func windowIDs(store: IndexStore) throws -> Set<Int64> {
+        try store.dbQueue.read { db in
+            Set(try Int64.fetchAll(db, sql: "SELECT id FROM conversation_window"))
+        }
+    }
+
+    /// Exact Codex P1 #1 repro: 12 consecutive messages in one session give
+    /// overlapping windows 1–8 and 5–12. Appending message 13 made the old
+    /// tail rebuild delete BOTH (each touched the seven-message prefix) but
+    /// recreate only 6–13, so messages 1–5 silently left semantic search.
+    func testAppendingOneMessageKeepsOlderWindowsSearchable() throws {
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        for index in 0..<12 {
+            try insertSourceMessage(
+                store: store,
+                rowID: Int64(index + 1),
+                chatID: 1,
+                body: "turn \(index)",
+                minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        try store.setState(.lastIndexedROWID, value: "12")
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        XCTAssertEqual(
+            memberships(try windowSnapshots(store: store)),
+            [[1, 2, 3, 4, 5, 6, 7, 8], [5, 6, 7, 8, 9, 10, 11, 12]]
+        )
+        let idsBefore = try windowIDs(store: store)
+
+        try insertSourceMessage(
+            store: store, rowID: 13, chatID: 1, body: "turn 12",
+            minuteOffset: 12, isFromMe: false, handleID: 101
+        )
+        try store.setState(.lastIndexedROWID, value: "13")
+        _ = try ConversationWindowIndexer.rebuildChats(
+            [1], store: store, afterRowID: 12, includeEmbeddings: false
+        )
+
+        let incremental = try windowSnapshots(store: store)
+        XCTAssertTrue(
+            try windowIDs(store: store).isSuperset(of: idsBefore),
+            "windows whose membership is unchanged must keep their rows"
+        )
+        XCTAssertEqual(
+            Set(incremental.flatMap(\.memberRowIDs)),
+            Set(1...13),
+            "every message must remain a member of at least one semantic window"
+        )
+
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        let clean = try windowSnapshots(store: store)
+        XCTAssertEqual(incremental, clean)
+        XCTAssertEqual(
+            memberships(clean),
+            [[1, 2, 3, 4, 5, 6, 7, 8], [5, 6, 7, 8, 9, 10, 11, 12], [9, 10, 11, 12, 13]]
+        )
+    }
+
+    /// Appending in several batches — mid-session growth, growth past one
+    /// stride, and fresh sessions — must land on exactly the same windows as
+    /// one from-scratch build over the final message set.
+    func testIncrementalBatchesMatchCleanRebuildAcrossSessions() throws {
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        var nextRowID: Int64 = 1
+        var lastIndexed: Int64 = 0
+        func append(minuteOffsets: [Int]) throws {
+            let afterRowID = lastIndexed
+            for offset in minuteOffsets {
+                try insertSourceMessage(
+                    store: store,
+                    rowID: nextRowID,
+                    chatID: 1,
+                    body: "exchange turn \(nextRowID)",
+                    minuteOffset: offset,
+                    isFromMe: nextRowID.isMultiple(of: 2),
+                    handleID: nextRowID.isMultiple(of: 2) ? nil : 404
+                )
+                lastIndexed = nextRowID
+                nextRowID += 1
+            }
+            try store.setState(.lastIndexedROWID, value: String(lastIndexed))
+            _ = try ConversationWindowIndexer.rebuildChats(
+                [1], store: store, afterRowID: afterRowID, includeEmbeddings: false
+            )
+        }
+
+        try append(minuteOffsets: [0, 1, 2])
+        try append(minuteOffsets: [3, 4, 5, 6, 7, 8])
+        try append(minuteOffsets: [120, 121])
+        try append(minuteOffsets: [122, 123, 124, 125, 126, 127, 128, 129, 130])
+        try append(minuteOffsets: [600])
+
+        let incremental = try windowSnapshots(store: store)
+        XCTAssertEqual(Set(incremental.flatMap(\.memberRowIDs)), Set(1..<nextRowID))
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        XCTAssertEqual(incremental, try windowSnapshots(store: store))
+    }
+
+    /// A gap beyond the 45-minute session threshold must still split: the
+    /// appended message starts its own window, and the pre-gap session's
+    /// window rows survive untouched (same ids — no churn, no re-embedding).
+    func testSessionGapStillSplitsWindowsAfterIncrementalAppend() throws {
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        for index in 0..<6 {
+            try insertSourceMessage(
+                store: store,
+                rowID: Int64(index + 1),
+                chatID: 1,
+                body: "turn \(index)",
+                minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        try store.setState(.lastIndexedROWID, value: "6")
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        let idsBefore = try windowIDs(store: store)
+        XCTAssertEqual(memberships(try windowSnapshots(store: store)), [[1, 2, 3, 4, 5, 6]])
+
+        try insertSourceMessage(
+            store: store, rowID: 7, chatID: 1, body: "much later",
+            minuteOffset: 120, isFromMe: false, handleID: 101
+        )
+        try store.setState(.lastIndexedROWID, value: "7")
+        _ = try ConversationWindowIndexer.rebuildChats(
+            [1], store: store, afterRowID: 6, includeEmbeddings: false
+        )
+
+        let incremental = try windowSnapshots(store: store)
+        XCTAssertEqual(memberships(incremental), [[1, 2, 3, 4, 5, 6], [7]])
+        XCTAssertTrue(
+            try windowIDs(store: store).isSuperset(of: idsBefore),
+            "windows before the session gap must not be rewritten"
+        )
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        XCTAssertEqual(incremental, try windowSnapshots(store: store))
+    }
+
+    /// The sync pipeline keys on ROWID, so a late-synced row can carry an
+    /// earlier date. Here it lands inside a 48-minute gap and bridges two
+    /// sessions into one; the incremental result must equal a clean rebuild.
+    func testOutOfOrderRowIDArrivalMergesSessionsLikeCleanRebuild() throws {
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let offsets = [0, 1, 2, 50, 51, 52]
+        for (index, offset) in offsets.enumerated() {
+            try insertSourceMessage(
+                store: store,
+                rowID: Int64(index + 1),
+                chatID: 1,
+                body: "turn \(index)",
+                minuteOffset: offset,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        try store.setState(.lastIndexedROWID, value: "6")
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        XCTAssertEqual(
+            memberships(try windowSnapshots(store: store)),
+            [[1, 2, 3], [4, 5, 6]]
+        )
+
+        try insertSourceMessage(
+            store: store, rowID: 7, chatID: 1, body: "late sync",
+            minuteOffset: 25, isFromMe: true, handleID: nil
+        )
+        try store.setState(.lastIndexedROWID, value: "7")
+        _ = try ConversationWindowIndexer.rebuildChats(
+            [1], store: store, afterRowID: 6, includeEmbeddings: false
+        )
+
+        let incremental = try windowSnapshots(store: store)
+        XCTAssertEqual(memberships(incremental), [[1, 2, 3, 7, 4, 5, 6]])
+        _ = try ConversationWindowIndexer.rebuildAll(store: store)
+        XCTAssertEqual(incremental, try windowSnapshots(store: store))
+    }
 }
