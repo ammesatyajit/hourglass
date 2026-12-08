@@ -40,6 +40,10 @@ import XCTest
 /// Build a throwaway chat.db at a temp path:
 ///  - one 1:1 chat (ROWID 1) with handle "+15550001111"
 ///  - every row in `rows` as a received message in that chat
+///  - every ROWID in `alsoJoinToSecondChat` ADDITIONALLY joined to a second
+///    chat (ROWID 2) — the real-world "re-homed group" shape where
+///    chat_message_join carries two rows for one message, fanning the
+///    engines' `JOIN chat_message_join` out to duplicate result rows.
 /// Returns the DB file URL (open it read-only via `ChatDatabase(url:)`).
 ///
 /// Top-level + synchronous ON PURPOSE: inside a `@MainActor` async test,
@@ -47,7 +51,8 @@ import XCTest
 /// closure can't capture the row array; a plain nonisolated function keeps
 /// the synchronous overload for both test classes.
 private func makePaginationFixtureDB(
-    rows: [(rowid: Int64, rawDate: Int64, text: String)]
+    rows: [(rowid: Int64, rawDate: Int64, text: String)],
+    alsoJoinToSecondChat: [Int64] = []
 ) throws -> URL {
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("hourglass-pagination-\(UUID().uuidString)", isDirectory: true)
@@ -90,6 +95,19 @@ private func makePaginationFixtureDB(
         for row in rows {
             try msgStmt.execute(arguments: [row.rowid, "MSG-\(row.rowid)", row.text, row.rawDate])
             try joinStmt.execute(arguments: [row.rowid])
+        }
+        if !alsoJoinToSecondChat.isEmpty {
+            try db.execute(sql: """
+                INSERT INTO chat (ROWID, guid, style, display_name)
+                    VALUES (2, 'iMessage;+;chat-rehomed', 43, 'Re-homed');
+                INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (2, 1);
+                """)
+            let dupStmt = try db.makeStatement(
+                sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (2, ?)"
+            )
+            for rowid in alsoJoinToSecondChat {
+                try dupStmt.execute(arguments: [rowid])
+            }
         }
     }
     try dq.close()
@@ -279,7 +297,10 @@ final class SearchViewModelPaginationTests: XCTestCase {
     /// match. The pre-fix inclusive date cursor re-selected the same 500
     /// rows forever; the strict `(date, ROWID)` cursor must load all
     /// `cap + 3` rows and terminate.
-    private func makeViewModel(sortDescending: Bool) async throws -> SearchViewModel {
+    private func makeViewModel(
+        sortDescending: Bool,
+        alsoJoinToSecondChat: [Int64] = []
+    ) async throws -> SearchViewModel {
         let shared: Int64 = 790_000_000_000_000_000
         let sharedCount = SearchViewModel.liveResultCap + 1 // 501
         var rows: [(rowid: Int64, rawDate: Int64, text: String)] = [
@@ -289,7 +310,9 @@ final class SearchViewModelPaginationTests: XCTestCase {
         for id in 1000..<(1000 + Int64(sharedCount)) {
             rows.append((id, shared, "cactus shared \(id)"))
         }
-        let url = try makePaginationFixtureDB(rows: rows)
+        let url = try makePaginationFixtureDB(
+            rows: rows, alsoJoinToSecondChat: alsoJoinToSecondChat
+        )
 
         let vm = SearchViewModel()
         vm.attachDatabaseForTesting(try ChatDatabase(url: url))
@@ -332,5 +355,58 @@ final class SearchViewModelPaginationTests: XCTestCase {
         await runToExhaustion(vm)
         let sharedAsc = (1000..<1501).map(Int64.init)
         assertFullCoverage(vm, expectedIDs: [50] + sharedAsc + [900_000])
+    }
+
+    // MARK: - First-page deduplication (Codex review flag, 2026-12-08)
+    //
+    // Both engines `JOIN chat_message_join`, so a message linked to TWO
+    // chats (a re-homed group) fans out to two raw result rows.
+    // `loadOlderResults()` always deduplicated; `search()` published the
+    // raw first page as-is, so the duplicate reached the panel's `ForEach`,
+    // which keys on message ID.
+
+    /// A double-joined message must appear exactly once on the first page.
+    func testFirstPagePublishesDistinctMessages_acrossRehomedChats() async throws {
+        let base: Int64 = 790_000_000_000_000_000
+        var rows: [(rowid: Int64, rawDate: Int64, text: String)] = []
+        for id in 1...5 as ClosedRange<Int64> {
+            rows.append((id, base + id * Self.hourNS, "cactus \(id)"))
+        }
+        let url = try makePaginationFixtureDB(rows: rows, alsoJoinToSecondChat: [3])
+
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(try ChatDatabase(url: url))
+        vm.sortDescending = true
+        vm.query = "cactus"
+        await vm.search()
+
+        XCTAssertEqual(vm.results.map(\.message.id), [5, 4, 3, 2, 1],
+                       "first page must publish each message exactly once, in order")
+        XCTAssertFalse(vm.canLoadOlder)
+    }
+
+    /// The repro at the REAL page size: shared-timestamp rowids descend
+    /// 1500...1000, so double-joining 1003 puts both copies at raw rows
+    /// 499-500 — INSIDE the first raw page. Pre-fix the published first
+    /// page carried the duplicate (504 rows total); post-fix every message
+    /// appears exactly once and the cursor still resumes from the raw tail.
+    func testFirstPageDedupe_duplicateWithinFirstPage() async throws {
+        let vm = try await makeViewModel(sortDescending: true, alsoJoinToSecondChat: [1003])
+        await runToExhaustion(vm)
+        let sharedDesc = (1000..<1501).map(Int64.init).reversed()
+        assertFullCoverage(vm, expectedIDs: [900_000] + sharedDesc + [50])
+    }
+
+    /// The nasty interplay: the duplicate PAIR straddles the raw 500-row
+    /// page boundary. Raw row 500 is rowid 1002 — double-joining 1002 puts
+    /// copy #1 at raw row 500 (end of page 1) and copy #2 at raw row 501.
+    /// The STRICT cursor `(date, ROWID)` excludes copy #2 from page 2
+    /// (identical key), so the message appears exactly once overall and
+    /// nothing else is skipped.
+    func testFirstPageDedupe_duplicateStraddlingPageBoundary() async throws {
+        let vm = try await makeViewModel(sortDescending: true, alsoJoinToSecondChat: [1002])
+        await runToExhaustion(vm)
+        let sharedDesc = (1000..<1501).map(Int64.init).reversed()
+        assertFullCoverage(vm, expectedIDs: [900_000] + sharedDesc + [50])
     }
 }

@@ -691,10 +691,18 @@ public final class SearchViewModel {
 
         switch outcome {
         case .success(let res):
-            self.results = res
+            // Both engines join through chat_message_join, so a message
+            // re-homed across chats can surface twice in one raw page.
+            // Publish distinct messages only — the panel's ForEach keys on
+            // message ID — exactly as `loadOlderResults()` already does.
+            var seen = Set<Int64>()
+            self.results = res.filter { seen.insert($0.message.id).inserted }
             // Arm the panel's infinite scroll from the strict cursor: a
             // full first page means older matches may exist, and the last
             // row's `(raw date, ROWID)` is where the next page resumes.
+            // Paging decisions judge the RAW page — the cursor must resume
+            // from the furthest raw row the engine actually returned, and
+            // has-more asks whether the raw page filled the cap.
             self.olderPageCursor = res.last?.pageCursor
             self.canLoadOlder = res.count >= Self.liveResultCap
                 && res.last?.pageCursor != nil
