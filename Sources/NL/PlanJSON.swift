@@ -78,8 +78,8 @@ public struct PlanJSON: Codable, Sendable, Equatable {
         /// uppers were built for inclusive BETWEEN and lost the final
         /// second under `<` (codex P2 #2, 2026-12-08). `ClosedRange` is
         /// just the carrier. The inclusive-contract DashboardLoader paths
-        /// convert at the delegation boundary (`Tools.swift`,
-        /// `dashboardInclusive(_:)`).
+        /// take the exclusive cutoff explicitly at the delegation boundary
+        /// (`Tools.swift` passes `upperExclusive: true`).
         public func toDateRange(now: Date) -> ClosedRange<Date>? {
             let cal = Calendar(identifier: .gregorian)
             switch self {

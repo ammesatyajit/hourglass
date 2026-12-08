@@ -62,6 +62,19 @@
 
 import Foundation
 
+extension ClosedRange where Bound == Date {
+    /// Membership under the search convention this file defines: every
+    /// range is `[lower, upper)` with the EXCLUSIVE end instant stored in
+    /// `upperBound` (`ClosedRange` is only the carrier). Swift's own
+    /// `contains` is inclusive at the top — using it on these ranges
+    /// admits the NEXT period's first instant (a midnight row leaked into
+    /// the preceding day's results through the semantic ranking paths;
+    /// codex round-2 P2, 2026-12-08).
+    public func containsHalfOpen(_ date: Date) -> Bool {
+        date >= lowerBound && date < upperBound
+    }
+}
+
 /// Resolved date filter for one operator.
 public enum DateExpression: Equatable, Sendable {
     /// A single instant — anchor for "before" / "after".

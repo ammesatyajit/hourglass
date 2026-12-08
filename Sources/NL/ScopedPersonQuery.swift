@@ -276,11 +276,14 @@ public enum ScopedPersonQuery {
         }
         if lower.contains("last month") {
             // The PRIOR calendar month, not "last 30 days" — "what did I plan
-            // with X last month" means May when it's June.
+            // with X last month" means May when it's June. Upper bound is
+            // THIS month's first instant, EXCLUSIVE: the consumers render
+            // `date < upper` (DateExpression.swift convention), so the old
+            // `− 1 s` upper dropped a message in the month's final second
+            // (codex round-2 P2, 2026-12-08).
             if let startOfThis = cal.date(from: cal.dateComponents([.year, .month], from: now)),
-               let startOfPrev = cal.date(byAdding: .month, value: -1, to: startOfThis),
-               let endOfPrev = cal.date(byAdding: .second, value: -1, to: startOfThis) {
-                return (startOfPrev...endOfPrev, "last month")
+               let startOfPrev = cal.date(byAdding: .month, value: -1, to: startOfThis) {
+                return (startOfPrev...startOfThis, "last month")
             }
         }
         if lower.contains("this month") {
@@ -337,10 +340,12 @@ public enum ScopedPersonQuery {
                 guard let prev = cal.date(from: comps) else { continue }
                 start = prev
             }
-            guard let nextMonth = cal.date(byAdding: .month, value: 1, to: start),
-                  let end = cal.date(byAdding: .second, value: -1, to: nextMonth) else { continue }
+            // Upper bound = the NEXT month's first instant, EXCLUSIVE under
+            // the consumers' `date < upper` — the old `− 1 s` lost the
+            // month's final second (codex round-2 P2, 2026-12-08).
+            guard let nextMonth = cal.date(byAdding: .month, value: 1, to: start) else { continue }
             let label = "in \(tok.capitalized)\(hasExplicitYear ? " \(year)" : "")"
-            return (start...end, label)
+            return (start...nextMonth, label)
         }
         return nil
     }

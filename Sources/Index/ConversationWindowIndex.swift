@@ -1383,11 +1383,17 @@ enum ConversationWindowIndex {
             let upperNS = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
             let lowerS = MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
             let upperS = MessageDate.secondsSinceMacEpoch(from: range.upperBound)
+            // Overlap with the HALF-OPEN window [lower, upper):
+            // `start_date < upper`, strictly — `<=` admitted a window that
+            // STARTS exactly at the exclusive end instant (all of its rows
+            // belong to the next period), and hybrid ranking could then
+            // surface a midnight message as the answer for the preceding
+            // day (codex round-2 P2, 2026-12-08).
             clauses.append("""
                 ((\(alias).end_date > 1000000000000
-                    AND \(alias).end_date >= ? AND \(alias).start_date <= ?)
+                    AND \(alias).end_date >= ? AND \(alias).start_date < ?)
                  OR (\(alias).end_date <= 1000000000000
-                    AND \(alias).end_date >= ? AND \(alias).start_date <= ?))
+                    AND \(alias).end_date >= ? AND \(alias).start_date < ?))
             """)
             args.append(lowerNS)
             args.append(upperNS)

@@ -977,10 +977,14 @@ public enum DashboardLoader {
         // scope the ranking to a chat's members ("of the people in <group>,
         // who you text the most"). Keys come from `contactIdentity`.
         restrictToContactKeys: Set<String>? = nil,
-        wholeDayBounds: Bool = false
+        wholeDayBounds: Bool = false,
+        // See `dateClause` — set by the NL delegation so Ask aggregates
+        // agree with search over the same half-open range.
+        upperExclusive: Bool = false
     ) throws -> [DashboardStats.ContactStat] {
 
-        let (dateSQL, dateArgs) = dateClause(dateRange, wholeDayBounds: wholeDayBounds)
+        let (dateSQL, dateArgs) = dateClause(
+            dateRange, wholeDayBounds: wholeDayBounds, upperExclusive: upperExclusive)
 
         // For 1:1 chats (style=45), the partner is the chat's single
         // non-self participant — STABLE across the lifetime of the chat.
@@ -1405,10 +1409,14 @@ public enum DashboardLoader {
         dateRange: ClosedRange<Date>?,
         contacts: ResolvedContacts,
         limit: Int = 50,
-        wholeDayBounds: Bool = false
+        wholeDayBounds: Bool = false,
+        // See `dateClause` — set by the NL delegation so Ask aggregates
+        // agree with search over the same half-open range.
+        upperExclusive: Bool = false
     ) throws -> [DashboardStats.GroupStat] {
 
-        let (dateSQL, dateArgs) = dateClause(dateRange, wholeDayBounds: wholeDayBounds)
+        let (dateSQL, dateArgs) = dateClause(
+            dateRange, wholeDayBounds: wholeDayBounds, upperExclusive: upperExclusive)
 
         // We aggregate count metrics per chat. The chat label (members for
         // unnamed groups) needs a second join, so we keep this query lean
@@ -1759,6 +1767,18 @@ public enum DashboardLoader {
     ///     bound, `upper + 1 ns` cutoff ≡ inclusive at the requested
     ///     instant. No widening, no snapping.
     ///
+    ///   - `upperExclusive: true` — the caller's `upperBound` already IS
+    ///     the exclusive cutoff (the search engines' convention: the
+    ///     next period's first instant, DateExpression.swift). Used by
+    ///     the NL tools delegating aggregates here, so an Ask count
+    ///     matches a search over the same `in:` range bit-for-bit — the
+    ///     earlier Date-space back-off conversion disagreed with search
+    ///     inside the window's final millisecond, and admitted the
+    ///     boundary instant of a degenerate timestamped range (codex
+    ///     round-2 P2, 2026-12-08). Takes precedence over
+    ///     `wholeDayBounds`; the dashboard's own callers never set it,
+    ///     so the inclusive contract above is untouched.
+    ///
     /// Legacy-seconds cutoffs are the integer CEIL of the ns values:
     /// exact for integer-second rows, and a whole-second day boundary
     /// stays exactly exclusive (the old Double `+ 0.001` could land
@@ -1769,7 +1789,8 @@ public enum DashboardLoader {
     /// the dashboard needs exact day boundaries.)
     static func dateClause(
         _ range: ClosedRange<Date>?,
-        wholeDayBounds: Bool = false
+        wholeDayBounds: Bool = false,
+        upperExclusive: Bool = false
     ) -> (String, [DatabaseValueConvertible]) {
         guard let range else { return ("", []) }
         let loNSRaw = MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
@@ -1788,7 +1809,9 @@ public enum DashboardLoader {
         // (saturating so Date.distantFuture doesn't wrap).
         let hiNSInclusive = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
         let hiNSExclusive: Int64
-        if hiNSInclusive > Int64.max - 1_500_000 {
+        if upperExclusive {
+            hiNSExclusive = hiNSInclusive // the bound IS the cutoff
+        } else if hiNSInclusive > Int64.max - 1_500_000 {
             hiNSExclusive = Int64.max
         } else if hiNSInclusive < 0 {
             hiNSExclusive = hiNSInclusive + 1 // pre-2001: plain inclusive

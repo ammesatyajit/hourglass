@@ -82,19 +82,36 @@ public enum MessageDate {
         // either converts exactly or trips the overflow checks.
         if seconds >= 9.2e18 { return Int64.max }
         if seconds <= -9.2e18 { return Int64.min }
-        let whole = seconds.rounded(.down)          // exact (|whole| < 2^63)
-        let frac = seconds - whole                  // in [0, 1), exact
+        // Split TOWARD ZERO, not down: with `floor`, a negative instant
+        // like −9_223_372_036.5 s produced a whole-second product that
+        // already overflowed Int64 even though the true result (after the
+        // positive fraction pulled it back) fits — saturating ~0.85 s of
+        // representable pre-1971 range to Int64.min (codex round-2 P3,
+        // 2026-12-08). Truncation keeps the fraction the SAME SIGN as the
+        // value, so the intermediate product is never farther from zero
+        // than the result.
+        let whole = seconds.rounded(.towardZero)    // exact (|whole| < 2^63)
+        let frac = seconds - whole                  // in (−1, 1), sign of `seconds`, exact
         let fracNS = Int64((frac * 1_000_000_000.0).rounded())
         let (base, mulOverflow) = Int64(whole).multipliedReportingOverflow(by: 1_000_000_000)
         if mulOverflow { return whole > 0 ? Int64.max : Int64.min }
         let (total, addOverflow) = base.addingReportingOverflow(fracNS)
-        if addOverflow { return Int64.max } // fracNS ≥ 0: only the top can overflow
+        if addOverflow { return fracNS > 0 ? Int64.max : Int64.min }
         return total
     }
 
     /// Convert a `Date` to Mac-absolute-time in **seconds**.
     /// Use this when writing predicates that should also catch pre-10.13 rows.
+    ///
+    /// Reads `timeIntervalSinceReferenceDate` directly — the reference
+    /// date IS the Mac epoch. The old Unix-epoch detour re-rounded at the
+    /// 1970 magnitude and could collapse sub-second bits the `Date`
+    /// carries, so the legacy-seconds SQL branch disagreed with the ns
+    /// branch about the same instant: an exclusive upper of
+    /// `800_000_000.0.nextUp` kept its 119 ns in ns-space but came back
+    /// as the bare whole second here, excluding an integer-seconds row
+    /// the ns twin included (codex round-2 P3, 2026-12-08).
     public static func secondsSinceMacEpoch(from date: Date) -> TimeInterval {
-        return date.timeIntervalSince1970 - macEpochOffset
+        return date.timeIntervalSinceReferenceDate
     }
 }

@@ -289,21 +289,34 @@ final class SearchDateReviewRound2Tests: XCTestCase {
         XCTAssertEqual(lastMonth.upperBound, thisMonth.lowerBound)
     }
 
-    /// The dashboard-delegation boundary converts the engines' exclusive
-    /// upper to the dashboard's inclusive contract by backing off one
-    /// millisecond (the dashboard's own grid). Nil passes through; a
-    /// degenerate sub-millisecond window clamps instead of inverting.
-    func testDashboardInclusiveConversion() {
-        XCTAssertNil(MessageSearchTools.dashboardInclusive(nil))
+    /// The dashboard-delegation boundary passes the engines' exclusive
+    /// cutoff straight through in integer ns-space
+    /// (`dateClause(upperExclusive: true)`), so an Ask aggregate and a
+    /// search over the same `in:` range agree bit-for-bit — including a
+    /// 23:59:59.9995 row inside the final millisecond, and a degenerate
+    /// `T..T` timestamped range, which stays empty on both sides. The
+    /// default keeps the dashboard's own inclusive contract (+1 ns).
+    func testDashboardDelegationUsesExactExclusiveCutoff() throws {
         let lo = referenceNow
-        let hi = lo.addingTimeInterval(86_400)
-        let converted = MessageSearchTools.dashboardInclusive(lo...hi)!
-        XCTAssertEqual(converted.lowerBound, lo)
-        XCTAssertEqual(converted.upperBound.timeIntervalSince(hi), -0.001,
-                       accuracy: 0.000_1)
-        let tiny = MessageSearchTools.dashboardInclusive(lo...lo.addingTimeInterval(0.000_2))!
-        XCTAssertEqual(tiny.lowerBound, tiny.upperBound)
-        XCTAssertEqual(tiny.lowerBound, lo)
+        let hi = cal.dateInterval(of: .day, for: lo)!.end
+        let (sql, args) = DashboardLoader.dateClause(lo...hi, upperExclusive: true)
+        XCTAssertFalse(sql.contains("BETWEEN"))
+        let ns = args.compactMap { $0 as? Int64 }
+        XCTAssertEqual(ns.count, 4)
+        XCTAssertEqual(ns[1], MessageDate.nanosecondsSinceMacEpoch(from: hi),
+                       "the exclusive bound IS the cutoff — no +1 ns, no back-off")
+        // A row half a millisecond before midnight is inside; the next
+        // midnight itself is out — exactly like the search engines.
+        let finalMS = MessageDate.nanosecondsSinceMacEpoch(from: hi) - 500_000
+        XCTAssertLessThan(finalMS, ns[1])
+        // Degenerate timestamped range: `>= x AND < x` matches nothing.
+        let (_, dArgs) = DashboardLoader.dateClause(lo...lo, upperExclusive: true)
+        let dNS = dArgs.compactMap { $0 as? Int64 }
+        XCTAssertEqual(dNS[0], dNS[1], "empty on the aggregate side like in search")
+        // Dashboard default is untouched: inclusive cutoff = upper + 1 ns.
+        let (_, incArgs) = DashboardLoader.dateClause(lo...hi)
+        let incNS = incArgs.compactMap { $0 as? Int64 }
+        XCTAssertEqual(incNS[1], MessageDate.nanosecondsSinceMacEpoch(from: hi) + 1)
     }
 
     /// Codex's literal repro, keyword side: a message stamped in the final
@@ -379,6 +392,114 @@ final class SearchDateReviewRound2Tests: XCTestCase {
             MessageDate.nanosecondsSinceMacEpoch(
                 from: Date(timeIntervalSinceReferenceDate: whole)),
             "distinct Dates one ulp apart must stay distinct in ns"
+        )
+    }
+}
+
+// MARK: - Review round 3 (codex 2026-12-08 on the round-2 commit)
+
+/// Round-3 findings: more callers off the half-open convention
+/// (ScopedPersonQuery month windows, the conversation-window overlap +
+/// `ClosedRange.contains` membership in the semantic paths, the Date-space
+/// dashboard conversion) and two conversion edges (negative fractional
+/// saturation, the legacy-seconds helper's 1970 detour).
+final class SearchDateReviewRound3Tests: XCTestCase {
+
+    private var cal: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+    private var referenceNow: Date {
+        cal.date(from: DateComponents(year: 2026, month: 4, day: 20, hour: 12))!
+    }
+
+    /// Person-scoped Ask month windows end at the NEXT period's first
+    /// instant — `readMessagesInChats` renders `date < upper`, so the old
+    /// `− 1 s` uppers dropped a message in the month's final second.
+    /// (ScopedPersonQuery anchors on Calendar.current; expectations are
+    /// computed the same way, so this holds in any machine zone.)
+    func testScopedPersonMonthWindowsEndAtNextPeriodFirstInstant() throws {
+        let now = referenceNow
+        let current = Calendar.current
+
+        let (lastMonth, label) = ScopedPersonQuery.parseWindow(
+            from: "what did I discuss with annika last month", now: now)
+        XCTAssertEqual(label, "last month")
+        let range = try XCTUnwrap(lastMonth)
+        let startOfThis = current.date(
+            from: current.dateComponents([.year, .month], from: now))!
+        XCTAssertEqual(range.upperBound, startOfThis,
+                       "exclusive end = this month's first instant, not − 1 s")
+        XCTAssertEqual(range.lowerBound,
+                       current.date(byAdding: .month, value: -1, to: startOfThis)!)
+
+        let named = try XCTUnwrap(ScopedPersonQuery.parseNamedMonth(
+            from: "plans in may 2026", now: now))
+        let mayStart = current.date(
+            from: DateComponents(year: 2026, month: 5, day: 1))!
+        XCTAssertEqual(named.0.lowerBound, mayStart)
+        XCTAssertEqual(named.0.upperBound,
+                       current.date(byAdding: .month, value: 1, to: mayStart)!,
+                       "exclusive end = June 1's first instant")
+    }
+
+    /// Half-open membership for the semantic ranking paths: the carrier
+    /// `ClosedRange`'s own `contains` admits the exclusive end instant.
+    func testContainsHalfOpenExcludesTheEndInstant() {
+        let lo = referenceNow
+        let hi = cal.dateInterval(of: .day, for: lo)!.end
+        let range = lo...hi
+        XCTAssertTrue(range.containsHalfOpen(lo))
+        XCTAssertTrue(range.containsHalfOpen(hi.addingTimeInterval(-1)))
+        XCTAssertFalse(range.containsHalfOpen(hi),
+                       "the end instant belongs to the next period")
+        XCTAssertFalse(range.containsHalfOpen(lo.addingTimeInterval(-1)))
+        XCTAssertTrue(range.contains(hi),
+                      "sanity: plain ClosedRange.contains is the inclusive trap")
+    }
+
+    /// Negative fractional instants: with a floor split the whole-second
+    /// product of −9_223_372_036.5 s overflowed before the positive
+    /// fraction could pull it back, saturating a representable instant to
+    /// Int64.min. Truncation keeps the intermediate inside the result.
+    func testNegativeFractionalNanosecondsDoNotSaturateEarly() {
+        XCTAssertEqual(
+            MessageDate.nanosecondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: -9_223_372_036.5)),
+            -9_223_372_036_500_000_000
+        )
+        // The true limits still saturate, on the correct side.
+        XCTAssertEqual(
+            MessageDate.nanosecondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: -9_223_372_037.0)),
+            Int64.min
+        )
+        // Positive mirror is unaffected by the split change.
+        XCTAssertEqual(
+            MessageDate.nanosecondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: 9_223_372_036.5)),
+            9_223_372_036_500_000_000
+        )
+    }
+
+    /// The legacy-seconds helper must see the same sub-second bits the ns
+    /// helper sees, or the two SQL branches disagree about one instant
+    /// (an integer-seconds row at the bound was excluded while its ns
+    /// twin was included).
+    func testLegacySecondsHelperKeepsSubSecondBits() {
+        let whole = 800_000_000.0
+        XCTAssertEqual(
+            MessageDate.secondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: whole)),
+            whole
+        )
+        XCTAssertGreaterThan(
+            MessageDate.secondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: whole.nextUp)),
+            whole,
+            "the 119 ns the Date carries must survive the helper"
         )
     }
 }

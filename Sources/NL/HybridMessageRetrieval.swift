@@ -91,7 +91,10 @@ extension MessageSearchTools {
         for hit in distinctHits {
             var window = hit.memberRowIDs.compactMap { resultMap[$0] }
             if let range = request.dateRange {
-                window.removeAll { !range.contains($0.message.date) }
+                // Half-open — `range.upperBound` is the exclusive end
+                // instant; plain `contains` would keep a row stamped
+                // exactly at the next period's first instant.
+                window.removeAll { !range.containsHalfOpen($0.message.date) }
             }
             // Search long pasted text through normal message FTS, but exclude
             // it from conversational ranking. Keep the surrounding ordinary

@@ -719,27 +719,15 @@ public struct MessageSearchTools: NLAgentTools {
     // — every query is parameterized through the loader's prepared
     // statements.
 
-    /// Convert an engine-convention date range (EXCLUSIVE upper bound —
-    /// the next period's first instant; DateExpression.swift) to the
-    /// INCLUSIVE contract `DashboardLoader.dateClause` keeps for the
-    /// dashboard's own callers (its SQL cutoff is `upper + 1 ns`).
-    /// Handing it the exclusive upper unconverted would count a row
-    /// stamped exactly at the end instant — which belongs to the NEXT
-    /// period. Exact inversion through a `Date`-typed API is impossible
-    /// (`Date`'s ~119 ns ulp at modern instants can't represent "one
-    /// nanosecond before midnight"), so back off ONE MILLISECOND — the
-    /// dashboard's own grid (its wholeDayBounds path snaps to ms). Cost:
-    /// an NL aggregate can miss rows inside the window's final
-    /// millisecond; the previous inclusive producers (`… − 1 s`) missed
-    /// the final SECOND of every window.
-    static func dashboardInclusive(_ range: ClosedRange<Date>?) -> ClosedRange<Date>? {
-        guard let range else { return nil }
-        let upper = range.upperBound.addingTimeInterval(-0.001)
-        guard upper > range.lowerBound else {
-            return range.lowerBound...range.lowerBound
-        }
-        return range.lowerBound...upper
-    }
+    // NL ranges carry the search engines' EXCLUSIVE upper bound (the next
+    // period's first instant — DateExpression.swift). The dashboard
+    // loaders keep an INCLUSIVE contract for the dashboard's own callers,
+    // so every delegation below passes `upperExclusive: true`, which makes
+    // `DashboardLoader.dateClause` use the bound as the cutoff directly.
+    // (A round-2 version converted in Date space by backing off 1 ms —
+    // that disagreed with search inside the window's final millisecond
+    // and admitted the boundary instant of a degenerate timestamped
+    // range; the integer-ns flag is exact. Codex round-2 P2, 2026-12-08.)
 
     public func topContacts(
         in dateRange: ClosedRange<Date>?,
@@ -747,14 +735,14 @@ public struct MessageSearchTools: NLAgentTools {
     ) async throws -> [DashboardStats.ContactStat] {
         let contacts = instr.contacts
         let chatDB = self.chatDB
-        let dashRange = Self.dashboardInclusive(dateRange)
         return try await Task.detached(priority: .userInitiated) {
             try chatDB.dbQueue.read { db in
                 try DashboardLoader.loadTopContacts(
                     db: db,
-                    dateRange: dashRange,
+                    dateRange: dateRange,
                     contacts: contacts,
-                    limit: max(1, limit)
+                    limit: max(1, limit),
+                    upperExclusive: true
                 )
             }
         }.value
@@ -772,7 +760,6 @@ public struct MessageSearchTools: NLAgentTools {
         }
         let contacts = instr.contacts
         let chatDB = self.chatDB
-        let dashRange = Self.dashboardInclusive(dateRange)
         return try await Task.detached(priority: .userInitiated) {
             try chatDB.dbQueue.read { db in
                 // Resolve the chat's participant handles → the same bucket
@@ -786,10 +773,11 @@ public struct MessageSearchTools: NLAgentTools {
                 guard !memberKeys.isEmpty else { return [] }
                 return try DashboardLoader.loadTopContacts(
                     db: db,
-                    dateRange: dashRange,
+                    dateRange: dateRange,
                     contacts: contacts,
                     limit: max(1, limit),
-                    restrictToContactKeys: memberKeys
+                    restrictToContactKeys: memberKeys,
+                    upperExclusive: true
                 )
             }
         }.value
@@ -826,14 +814,14 @@ public struct MessageSearchTools: NLAgentTools {
     ) async throws -> [DashboardStats.GroupStat] {
         let contacts = instr.contacts
         let chatDB = self.chatDB
-        let dashRange = Self.dashboardInclusive(dateRange)
         return try await Task.detached(priority: .userInitiated) {
             try chatDB.dbQueue.read { db in
                 try DashboardLoader.loadTopGroups(
                     db: db,
-                    dateRange: dashRange,
+                    dateRange: dateRange,
                     contacts: contacts,
-                    limit: max(1, limit)
+                    limit: max(1, limit),
+                    upperExclusive: true
                 )
             }
         }.value
@@ -854,13 +842,13 @@ public struct MessageSearchTools: NLAgentTools {
                 }
             }.value
         }
-        // `dateClause` keeps the dashboard's INCLUSIVE upper-bound contract
-        // (cutoff = upper + 1 ns); our range carries the engines' EXCLUSIVE
-        // end instant — convert at this boundary (see `dashboardInclusive`).
-        let range = Self.dashboardInclusive(dateRange)!
+        let range = dateRange!
         return try await Task.detached(priority: .userInitiated) { () throws -> DashboardStats.OverviewCounters in
             try chatDB.dbQueue.read { db in
-                let (dateSQL, dateArgs) = DashboardLoader.dateClause(range)
+                // `upperExclusive` — our range carries the engines'
+                // exclusive end instant (see the note above `topContacts`).
+                let (dateSQL, dateArgs) = DashboardLoader.dateClause(
+                    range, upperExclusive: true)
                 struct Row1: FetchableRecord {
                     let total: Int
                     let sent: Int
