@@ -510,6 +510,87 @@ final class TimelineNavigatorMathTests: XCTestCase {
         XCTAssertEqual(shifted!.lowerBound, oneYear.lowerBound)
     }
 
+    /// Codex P1 (review of 995c835): since an empty preset∩archive
+    /// intersection keeps the REQUESTED range as the brush, the brush
+    /// can sit entirely OUTSIDE the strip's full range (stale archive:
+    /// brush after the data; future-only archive: brush before it).
+    /// Pre-fix, the edge-resize branches clamped against `fullRange`
+    /// and formed an inverted `ClosedRange` → crash on any arrow key.
+    /// Now a disjoint brush recovers by snapping onto the nearest end
+    /// of the strip, preserving its length where it fits.
+    func testShiftedRangeRecoversBrushAfterFullRange() {
+        // Stale archive: data span is `oneYear`; brush = a 30-day
+        // window ~2 years later (what the 30d preset resolves to).
+        let brushLo = oneYear.upperBound.addingTimeInterval(700 * 86_400)
+        let brushHi = brushLo.addingTimeInterval(30 * 86_400)
+        // Plain arrow = right edge — the exact pre-fix trap.
+        let shifted = TimelineNavigatorMath.shiftedRange(
+            brushLo...brushHi,
+            edge: .rightHandle,
+            byDays: 1,
+            calendar: calendar,
+            fullRange: oneYear,
+            minWindowDays: 7
+        )
+        let recovered = shifted ?? oneYear
+        XCTAssertNotNil(shifted)
+        XCTAssertEqual(recovered.upperBound, oneYear.upperBound,
+                       "Off-span-after brush must snap to the strip's tail.")
+        XCTAssertEqual(
+            recovered.upperBound.timeIntervalSince(recovered.lowerBound),
+            30 * 86_400, accuracy: 1.0,
+            "Recovery preserves the window length."
+        )
+        // Left edge and pill body must not trap either.
+        for edge in [NavigatorDragTarget.leftHandle, .pillBody] {
+            XCTAssertNotNil(TimelineNavigatorMath.shiftedRange(
+                brushLo...brushHi, edge: edge, byDays: -1,
+                calendar: calendar, fullRange: oneYear, minWindowDays: 7
+            ))
+        }
+    }
+
+    func testShiftedRangeRecoversBrushBeforeFullRange() {
+        // Future-only archive: data span is `oneYear`; brush = a 30-day
+        // window ~1 year earlier.
+        let brushHi = oneYear.lowerBound.addingTimeInterval(-300 * 86_400)
+        let brushLo = brushHi.addingTimeInterval(-30 * 86_400)
+        // Shift-arrow = left edge — the mirrored pre-fix trap.
+        let shifted = TimelineNavigatorMath.shiftedRange(
+            brushLo...brushHi,
+            edge: .leftHandle,
+            byDays: 1,
+            calendar: calendar,
+            fullRange: oneYear,
+            minWindowDays: 7
+        )
+        let recovered = shifted ?? oneYear
+        XCTAssertNotNil(shifted)
+        XCTAssertEqual(recovered.lowerBound, oneYear.lowerBound,
+                       "Off-span-before brush must snap to the strip's head.")
+        XCTAssertEqual(
+            recovered.upperBound.timeIntervalSince(recovered.lowerBound),
+            30 * 86_400, accuracy: 1.0
+        )
+    }
+
+    /// A disjoint brush LONGER than the whole strip snaps to the full
+    /// strip rather than overshooting either edge.
+    func testShiftedRangeRecoveryClampsLengthToStrip() {
+        let brushLo = oneYear.upperBound.addingTimeInterval(100 * 86_400)
+        let brushHi = brushLo.addingTimeInterval(800 * 86_400) // > 365d strip
+        let shifted = TimelineNavigatorMath.shiftedRange(
+            brushLo...brushHi,
+            edge: .rightHandle,
+            byDays: 1,
+            calendar: calendar,
+            fullRange: oneYear,
+            minWindowDays: 7
+        )
+        XCTAssertEqual(shifted, oneYear,
+                       "Oversized off-span brush recovers to the full strip.")
+    }
+
     func testShiftedRangeTranslatesPillBody() {
         let start = oneYear.lowerBound.addingTimeInterval(50 * 86_400)
         let end = oneYear.lowerBound.addingTimeInterval(80 * 86_400)

@@ -611,10 +611,13 @@ struct TimelineNavigator: View {
         let cal = calendar
         let lo = f.string(from: range.lowerBound)
         let hi = f.string(from: range.upperBound)
-        let days = max(
-            1,
-            cal.dateComponents([.day], from: range.lowerBound, to: range.upperBound).day ?? 0
-        )
+        // Count INCLUSIVE local dates, not elapsed 24h periods: the
+        // day-bucketed recompute always includes the upper bound's
+        // whole day, so "Apr 21 → May 20" covers 30 dates — the old
+        // elapsed-day count labeled the 30-day preset "29 days"
+        // (codex review of 995c835; shared helper handles the
+        // skipped-midnight civil-date edge from the re-review too).
+        let days = DashboardLoader.inclusiveDayCount(of: range, calendar: cal)
         return "\(lo) → \(hi) · \(days) day\(days == 1 ? "" : "s")"
     }
 
@@ -886,6 +889,27 @@ public struct TimelineNavigatorMath: Sendable {
         minWindowDays: Int
     ) -> ClosedRange<Date>? {
         guard days != 0 else { return nil }
+        // Off-span brush (no overlap with the data span): since the
+        // codex-P1 fix, an empty preset∩archive intersection keeps the
+        // REQUESTED range as the brush — e.g. the 30d preset on an
+        // archive whose newest message is months old (see
+        // `DashboardViewModel.clampToAggregateSpan`). The edge-resize
+        // branches below clamp against `fullRange` and would invert
+        // the bounds (`ClosedRange` trap). Recover instead: any arrow
+        // key snaps the window onto the nearest end of the strip,
+        // preserving its length where it fits.
+        if range.lowerBound > fullRange.upperBound || range.upperBound < fullRange.lowerBound {
+            let length = min(
+                range.upperBound.timeIntervalSince(range.lowerBound),
+                fullRange.upperBound.timeIntervalSince(fullRange.lowerBound)
+            )
+            if range.lowerBound > fullRange.upperBound {
+                // Brush is after the data (stale archive) → strip tail.
+                return fullRange.upperBound.addingTimeInterval(-length)...fullRange.upperBound
+            }
+            // Brush is before the data (future-only archive) → strip head.
+            return fullRange.lowerBound...fullRange.lowerBound.addingTimeInterval(length)
+        }
         let secondsDelta = TimeInterval(days) * 86_400
         switch edge {
         case .leftHandle:

@@ -282,11 +282,11 @@ struct OverviewPage: View {
             formatter.timeStyle = .none
             let lo = formatter.string(from: visibleRange.lowerBound)
             let hi = formatter.string(from: visibleRange.upperBound)
-            let days = max(
-                1,
-                Calendar.current.dateComponents(
-                    [.day], from: visibleRange.lowerBound, to: visibleRange.upperBound
-                ).day ?? 0
+            // Inclusive local-date count (not elapsed 24h periods) —
+            // the day-bucketed stats include the upper bound's whole
+            // day, so the 30-day preset must read "30 days", not 29.
+            let days = DashboardLoader.inclusiveDayCount(
+                of: visibleRange, calendar: .current
             )
             let suffix = "\(lo) → \(hi) · \(days) day\(days == 1 ? "" : "s")"
             let isCustom = viewModel.brushedRange != nil && !viewModel.brushMatchesPreset
@@ -336,11 +336,9 @@ struct OverviewPage: View {
         }
         guard viewModel.stats != nil else { return nil }
         if let brushed = viewModel.brushedRange, !viewModel.brushMatchesPreset {
-            let days = max(
-                1,
-                Calendar.current.dateComponents(
-                    [.day], from: brushed.lowerBound, to: brushed.upperBound
-                ).day ?? 0
+            // Inclusive local-date count — see `spanLabel`.
+            let days = DashboardLoader.inclusiveDayCount(
+                of: brushed, calendar: .current
             )
             return "Custom · \(days) day\(days == 1 ? "" : "s")"
         }

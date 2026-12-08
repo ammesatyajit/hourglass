@@ -185,22 +185,29 @@ public enum DashboardLoader {
         let dateRange = dateRange(for: window, now: now, calendar: calendar)
 
         return try database.dbQueue.read { db in
-            let overview = try loadOverview(db: db, dateRange: dateRange)
+            // `wholeDayBounds: true` — preset ranges from `dateRange(for:)`
+            // are day-shaped by construction; the SQL cutoffs must land
+            // exactly on the local day boundaries to match the
+            // aggregate's day buckets (see `dateClause`).
+            let overview = try loadOverview(db: db, dateRange: dateRange, wholeDayBounds: true)
             let timeSeries = try loadTimeSeries(
                 db: db,
                 bucketing: window.bucketing,
                 dateRange: dateRange,
-                calendar: calendar
+                calendar: calendar,
+                wholeDayBounds: true
             )
             let topContacts = try loadTopContacts(
                 db: db,
                 dateRange: dateRange,
-                contacts: contacts
+                contacts: contacts,
+                wholeDayBounds: true
             )
             let topGroups = try loadTopGroups(
                 db: db,
                 dateRange: dateRange,
-                contacts: contacts
+                contacts: contacts,
+                wholeDayBounds: true
             )
             return DashboardStats(
                 overview: overview,
@@ -219,7 +226,8 @@ public enum DashboardLoader {
     /// before the all-time brush aggregate has finished loading.
     static func loadOverview(
         db: Database,
-        dateRange: ClosedRange<Date>? = nil
+        dateRange: ClosedRange<Date>? = nil,
+        wholeDayBounds: Bool = false
     ) throws -> DashboardStats.OverviewCounters {
         struct Row1: FetchableRecord {
             let total: Int
@@ -236,7 +244,7 @@ public enum DashboardLoader {
             }
         }
 
-        let (dateSQL, dateArgs) = dateClause(dateRange)
+        let (dateSQL, dateArgs) = dateClause(dateRange, wholeDayBounds: wholeDayBounds)
 
         // One query for the message counters and visible date span. The
         // COALESCE on is_from_me defends against pathological rows where the
@@ -301,10 +309,11 @@ public enum DashboardLoader {
         db: Database,
         bucketing: Bucketing,
         dateRange: ClosedRange<Date>?,
-        calendar: Calendar
+        calendar: Calendar,
+        wholeDayBounds: Bool = false
     ) throws -> [DashboardStats.TimeBucket] {
 
-        let (dateSQL, dateArgs) = dateClause(dateRange)
+        let (dateSQL, dateArgs) = dateClause(dateRange, wholeDayBounds: wholeDayBounds)
         let format = bucketing.strftimeFormat
 
         let sql = """
@@ -381,10 +390,11 @@ public enum DashboardLoader {
         // When non-nil, keep only buckets whose key is in this set. Used to
         // scope the ranking to a chat's members ("of the people in <group>,
         // who you text the most"). Keys come from `contactIdentity`.
-        restrictToContactKeys: Set<String>? = nil
+        restrictToContactKeys: Set<String>? = nil,
+        wholeDayBounds: Bool = false
     ) throws -> [DashboardStats.ContactStat] {
 
-        let (dateSQL, dateArgs) = dateClause(dateRange)
+        let (dateSQL, dateArgs) = dateClause(dateRange, wholeDayBounds: wholeDayBounds)
 
         // For 1:1 chats (style=45), the partner is the chat's single
         // non-self participant — STABLE across the lifetime of the chat.
@@ -711,10 +721,11 @@ public enum DashboardLoader {
     static func loadDedupedGroupCounts(
         db: Database,
         chatRowIDs: [Int64],
-        dateRange: ClosedRange<Date>?
+        dateRange: ClosedRange<Date>?,
+        wholeDayBounds: Bool = false
     ) throws -> (sent: Int, total: Int) {
         guard !chatRowIDs.isEmpty else { return (0, 0) }
-        let (dateSQL, dateArgs) = dateClause(dateRange)
+        let (dateSQL, dateArgs) = dateClause(dateRange, wholeDayBounds: wholeDayBounds)
         let placeholders = Array(repeating: "?", count: chatRowIDs.count).joined(separator: ", ")
         // CASE yields NULL for non-matching rows; COUNT(DISTINCT …)
         // ignores NULLs, so `sent` is the distinct count of sent-by-me
@@ -794,10 +805,11 @@ public enum DashboardLoader {
         db: Database,
         dateRange: ClosedRange<Date>?,
         contacts: ResolvedContacts,
-        limit: Int = 50
+        limit: Int = 50,
+        wholeDayBounds: Bool = false
     ) throws -> [DashboardStats.GroupStat] {
 
-        let (dateSQL, dateArgs) = dateClause(dateRange)
+        let (dateSQL, dateArgs) = dateClause(dateRange, wholeDayBounds: wholeDayBounds)
 
         // We aggregate count metrics per chat. The chat label (members for
         // unnamed groups) needs a second join, so we keep this query lean
@@ -887,7 +899,8 @@ public enum DashboardLoader {
             let deduped = try loadDedupedGroupCounts(
                 db: db,
                 chatRowIDs: mergedAll[i].memberRowIDs,
-                dateRange: dateRange
+                dateRange: dateRange,
+                wholeDayBounds: wholeDayBounds
             )
             mergedAll[i].sent = deduped.sent
             mergedAll[i].total = deduped.total
@@ -1058,40 +1071,149 @@ public enum DashboardLoader {
         }
     }
 
+    /// Inclusive count of local calendar DATES covered by `range` —
+    /// what the dashboard's "N days" labels must show, since the
+    /// day-bucketed stats include both boundary days in full.
+    ///
+    /// Compares the two bounds at a COMMON CIVIL TIME (local noon)
+    /// instead of their start-of-day instants: on a skipped-midnight
+    /// day (America/Santiago 2026-09-06 starts at 01:00) the two
+    /// day-starts differ in wall-clock time, so the calendar's
+    /// day-difference comes up one short and a 30-day preset read
+    /// "29 days" (codex re-review of fa4c112). No tz-database zone
+    /// skips noon, so noon-to-noon always yields the exact civil-date
+    /// distance.
+    static func inclusiveDayCount(of range: ClosedRange<Date>, calendar: Calendar) -> Int {
+        let loNoon = calendar.date(
+            bySettingHour: 12, minute: 0, second: 0, of: range.lowerBound
+        )
+        let hiNoon = calendar.date(
+            bySettingHour: 12, minute: 0, second: 0, of: range.upperBound
+        )
+        guard let loNoon, let hiNoon else {
+            // Defensive fallback — bySettingHour only fails for
+            // degenerate calendars.
+            let days = calendar.dateComponents(
+                [.day], from: range.lowerBound, to: range.upperBound
+            ).day ?? 0
+            return max(1, days + 1)
+        }
+        let days = calendar.dateComponents([.day], from: loNoon, to: hiNoon).day ?? 0
+        return max(1, days + 1)
+    }
+
     /// Last representable instant (to millisecond precision) of the
     /// local day containing `date` — the inclusive upper bound for
     /// whole-day preset ranges.
     ///
-    /// Not the next midnight itself: `dateClause` renders an inclusive
-    /// `BETWEEN`, and `DashboardAllTimeAggregate.recomputeForRange`
-    /// would widen a midnight upper bound into the whole NEXT day
-    /// (`dayIndex(nextMidnight)` = tomorrow). One millisecond before
-    /// keeps both consumers inside today. Timestamps in the final
-    /// sub-millisecond of a day are beyond any realistic chat.db clock.
+    /// Not the next day's first instant itself:
+    /// `DashboardAllTimeAggregate.recomputeForRange` would widen that
+    /// bound into the whole NEXT day (`dayIndex(nextDayStart)` =
+    /// tomorrow). One millisecond before keeps the aggregate on today;
+    /// `dateClause` adds the millisecond back on the SQL side so the
+    /// raw predicate's cutoff lands exactly ON the next day's start,
+    /// exclusive — no row inside today is lost to the gap.
+    ///
+    /// Uses `dateInterval(of: .day)` rather than `startOfDay + 1 day`:
+    /// when a DST jump SKIPS midnight (e.g. America/Santiago,
+    /// 2026-09-06 starts at 01:00), calendar day-addition on the
+    /// 01:00 day-start carries 01:00 into the NEXT day, overshooting
+    /// the boundary by an hour (codex review of 995c835). The day
+    /// interval's `end` is the true first instant of the next day.
     static func endOfLocalDay(containing date: Date, calendar: Calendar) -> Date {
-        let dayStart = calendar.startOfDay(for: date)
-        guard let nextMidnight = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
-            return dayStart.addingTimeInterval(86_400 - 0.001)
+        if let day = calendar.dateInterval(of: .day, for: date) {
+            return day.end.addingTimeInterval(-0.001)
         }
-        return nextMidnight.addingTimeInterval(-0.001)
+        // Fallback — dateInterval only fails for degenerate calendars.
+        return calendar.startOfDay(for: date).addingTimeInterval(86_400 - 0.001)
+    }
+
+    /// Round a non-negative ns value to the NEAREST whole millisecond.
+    /// Only ever applied under `wholeDayBounds` (see `dateClause`),
+    /// where the caller guarantees the bound is a whole-ms instant by
+    /// construction and the only deviation is Date's Double rounding
+    /// (~100 ns) — there is no inference here.
+    private static func snapToMillisecond(_ ns: Int64) -> Int64 {
+        guard ns >= 0, ns <= Int64.max - 1_500_000 else { return ns }
+        return ((ns + 500_000) / 1_000_000) * 1_000_000
     }
 
     /// Build the `m.date` predicate that handles BOTH ns and seconds rows.
-    /// Mirrors `MessageSearch.dateClause` exactly — kept local so the
-    /// dashboard layer is independent.
-    static func dateClause(_ range: ClosedRange<Date>?) -> (String, [DatabaseValueConvertible]) {
+    ///
+    /// Lower bound inclusive; upper bound rendered half-open. The
+    /// semantics are EXPLICIT, not inferred (codex re-review rounds
+    /// 2–3: any proximity heuristic misclassifies some genuinely
+    /// sub-ms NL rolling bound):
+    ///
+    ///   - `wholeDayBounds: true` — the caller guarantees day-shaped
+    ///     preset bounds (`startOfDay … endOfLocalDay`, whole-ms by
+    ///     construction; only `loadSync` sets this). Bounds are
+    ///     snapped to the millisecond grid to shed Date's ~100 ns
+    ///     Double rounding, and the cutoff is `upper + 1 ms` — i.e.
+    ///     exactly the next day's first instant, exclusive. A
+    ///     nanosecond row inside the day's final millisecond
+    ///     (23:59:59.9995) counts; a row at exactly the next midnight
+    ///     does not — matching the aggregate's day buckets.
+    ///
+    ///   - `wholeDayBounds: false` (default) — arbitrary bounds (NL
+    ///     rolling windows, tests) pass through exactly: raw ns lower
+    ///     bound, `upper + 1 ns` cutoff ≡ inclusive at the requested
+    ///     instant. No widening, no snapping.
+    ///
+    /// Legacy-seconds cutoffs are the integer CEIL of the ns values:
+    /// exact for integer-second rows, and a whole-second day boundary
+    /// stays exactly exclusive (the old Double `+ 0.001` could land
+    /// one ULP past midnight and admit the boundary row).
+    ///
+    /// (Shape derived from `MessageSearch.dateClause`, but kept local
+    /// and deliberately divergent: search keeps the inclusive BETWEEN,
+    /// the dashboard needs exact day boundaries.)
+    static func dateClause(
+        _ range: ClosedRange<Date>?,
+        wholeDayBounds: Bool = false
+    ) -> (String, [DatabaseValueConvertible]) {
         guard let range else { return ("", []) }
-        let loNS = MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
-        let hiNS = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
-        let loS = MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
-        let hiS = MessageDate.secondsSinceMacEpoch(from: range.upperBound)
+        let loNSRaw = MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
+        let loNS = wholeDayBounds ? snapToMillisecond(loNSRaw) : loNSRaw
+        // Legacy lower bound: smallest integer second ≥ the ns bound.
+        let loS: Int64
+        if loNS < 0 {
+            loS = loNS / 1_000_000_000 - 1 // distantPast-ish; pre-2001 has no rows
+        } else if loNS > Int64.max - 999_999_999 {
+            loS = loNS / 1_000_000_000
+        } else {
+            loS = (loNS + 999_999_999) / 1_000_000_000
+        }
+
+        // Upper bound → exclusive cutoff, all in integer ns-space
+        // (saturating so Date.distantFuture doesn't wrap).
+        let hiNSInclusive = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
+        let hiNSExclusive: Int64
+        if hiNSInclusive > Int64.max - 1_500_000 {
+            hiNSExclusive = Int64.max
+        } else if hiNSInclusive < 0 {
+            hiNSExclusive = hiNSInclusive + 1 // pre-2001: plain inclusive
+        } else if wholeDayBounds {
+            hiNSExclusive = snapToMillisecond(hiNSInclusive) + 1_000_000
+        } else {
+            hiNSExclusive = hiNSInclusive + 1 // exact inclusive
+        }
+        // Legacy upper cutoff: smallest integer second ≥ the ns cutoff.
+        let hiSExclusive: Int64
+        if hiNSExclusive > Int64.max - 999_999_999 {
+            hiSExclusive = hiNSExclusive / 1_000_000_000
+        } else if hiNSExclusive < 0 {
+            hiSExclusive = hiNSExclusive / 1_000_000_000
+        } else {
+            hiSExclusive = (hiNSExclusive + 999_999_999) / 1_000_000_000
+        }
         let sql = """
             AND (
-                  (m.date > 1000000000000 AND m.date BETWEEN ? AND ?)
-               OR (m.date <= 1000000000000 AND m.date BETWEEN ? AND ?)
+                  (m.date > 1000000000000 AND m.date >= ? AND m.date < ?)
+               OR (m.date <= 1000000000000 AND m.date >= ? AND m.date < ?)
             )
             """
-        return (sql, [loNS, hiNS, loS, hiS])
+        return (sql, [loNS, hiNSExclusive, loS, hiSExclusive])
     }
 
     // MARK: - All-time aggregate (powers the brush-drag interaction)

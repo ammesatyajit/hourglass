@@ -416,6 +416,64 @@ final class DashboardLoaderTests: XCTestCase {
             to: calendar.startOfDay(for: range.upperBound)
         ).day
         XCTAssertEqual(wholeDays, 29, "Midnight-to-midnight distance = 29 → 30 day-buckets inclusive.")
+        XCTAssertEqual(DashboardLoader.inclusiveDayCount(of: range, calendar: calendar), 30,
+                       "The labels' shared day count must read the 30d preset as 30 days.")
+    }
+
+    /// Codex re-review rounds 2–3: `dateClause` serves BOTH the
+    /// dashboard's day-shaped preset bounds AND the NL layer's
+    /// arbitrary rolling windows (`last_24h` etc. in Tools.swift), so
+    /// the semantics are an EXPLICIT flag, not a proximity heuristic.
+    /// With `wholeDayBounds: true` (only `loadSync` sets it) the
+    /// bounds snap to the ms grid — shedding Date's ~100 ns Double
+    /// rounding — and the cutoff is exactly the next day's first
+    /// instant. Without it, every bound passes through exactly,
+    /// INCLUDING ones that happen to sit microseconds off the grid
+    /// (round 2's heuristic widened those by up to 1 ms).
+    func testDateClauseDayBoundsExactAndRollingBoundsUntouched() throws {
+        // --- Day-shaped bounds (UTC, known constants) ---
+        // 2026-05-22 UTC runs [unix 1_779_408_000, 1_779_494_400).
+        let dayStartMacSeconds: Int64 = 1_779_408_000 - Int64(MessageDate.macEpochOffset)
+        let dayEndMacSeconds: Int64 = 1_779_494_400 - Int64(MessageDate.macEpochOffset)
+        let lower = calendar.startOfDay(for: testNow)
+        let upper = DashboardLoader.endOfLocalDay(containing: testNow, calendar: calendar)
+        let (_, dayArgs) = DashboardLoader.dateClause(lower...upper, wholeDayBounds: true)
+        XCTAssertEqual(dayArgs[0] as? Int64, dayStartMacSeconds * 1_000_000_000,
+                       "Day-shaped ns lower bound must be the exact local-midnight instant.")
+        XCTAssertEqual(dayArgs[1] as? Int64, dayEndMacSeconds * 1_000_000_000,
+                       "Day-shaped ns cutoff must be EXACTLY the next day's first instant (exclusive).")
+        XCTAssertEqual(dayArgs[2] as? Int64, dayStartMacSeconds,
+                       "Legacy-seconds lower bound: the midnight second itself stays included.")
+        XCTAssertEqual(dayArgs[3] as? Int64, dayEndMacSeconds,
+                       "Legacy-seconds cutoff: the next midnight second stays excluded.")
+
+        // --- Arbitrary sub-ms rolling bounds (NL shape, default flag) ---
+        let anchor = Date(timeIntervalSince1970: 1_779_451_200.0004) // 12:00:00.000400 UTC
+        let rollEnd = anchor.addingTimeInterval(86_400)
+        let (_, rollArgs) = DashboardLoader.dateClause(anchor...rollEnd)
+        XCTAssertEqual(rollArgs[0] as? Int64,
+                       MessageDate.nanosecondsSinceMacEpoch(from: anchor),
+                       "A genuine sub-ms lower bound must pass through UNSNAPPED.")
+        XCTAssertEqual(rollArgs[1] as? Int64,
+                       MessageDate.nanosecondsSinceMacEpoch(from: rollEnd) + 1,
+                       "A genuine sub-ms upper bound is exact-inclusive (+1 ns half-open), not widened by 1 ms.")
+        let rollLoNS = try XCTUnwrap(rollArgs[0] as? Int64)
+        XCTAssertNotEqual(rollLoNS % 1_000_000, 0,
+                          "Fixture sanity: the anchor really is off the millisecond grid.")
+        // Legacy lower: smallest integer second ≥ the bound — the
+        // 12:00:00 legacy row (earlier than the anchor) stays out.
+        XCTAssertEqual(rollArgs[2] as? Int64, rollLoNS / 1_000_000_000 + 1,
+                       "Legacy lower bound must exclude the integer second preceding a sub-ms anchor.")
+
+        // --- Round 3's exact repro: a rolling bound only MICROSECONDS
+        // off the grid (12:00:00.000005) must still pass through
+        // exactly — the slop-based snapping pulled it to the grid and
+        // admitted rows up to ~1 ms past the requested cutoff.
+        let nearGridEnd = Date(timeIntervalSince1970: 1_779_451_200.000005)
+        let (_, nearArgs) = DashboardLoader.dateClause(anchor.addingTimeInterval(-86_400)...nearGridEnd)
+        XCTAssertEqual(nearArgs[1] as? Int64,
+                       MessageDate.nanosecondsSinceMacEpoch(from: nearGridEnd) + 1,
+                       "A near-grid rolling upper bound must NOT be snapped+widened to the next millisecond.")
     }
 
     /// `.last12Months` gets the same whole-day alignment — identical
@@ -629,6 +687,29 @@ final class DashboardLoaderTests: XCTestCase {
             preconditionFailure("Could not construct local noon for \(year)-\(month)-\(day)")
         }
         return Int64(noon.timeIntervalSince1970 - MessageDate.macEpochOffset) * 1_000_000_000
+    }
+
+    /// Apple-epoch nanoseconds of the given local day's END boundary —
+    /// the first instant of the NEXT day. Exact integer math: the
+    /// boundary's unix time is a whole second, so no Double rounding
+    /// reaches the ns value.
+    private static func localDayBoundaryNanos(year: Int, month: Int, day: Int) -> Int64 {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let comps = DateComponents(year: year, month: month, day: day, hour: 12)
+        guard let noon = cal.date(from: comps),
+              let dayInterval = cal.dateInterval(of: .day, for: noon) else {
+            preconditionFailure("Could not construct local day for \(year)-\(month)-\(day)")
+        }
+        return Int64(dayInterval.end.timeIntervalSince1970 - MessageDate.macEpochOffset)
+            * 1_000_000_000
+    }
+
+    /// Apple-epoch nanoseconds of the FINAL half-millisecond of the
+    /// given local day (0.5 ms before the next day's first instant) —
+    /// a legal chat.db timestamp inside the day's last millisecond.
+    private static func localEndOfDayNanos(year: Int, month: Int, day: Int) -> Int64 {
+        return localDayBoundaryNanos(year: year, month: month, day: day) - 500_000
     }
 
     /// Minimal chat.db schema + message inserts for throwaway group-chat
@@ -1343,10 +1424,25 @@ final class DashboardLoaderTests: XCTestCase {
     ///   - 7005 sent      May 20 18:00 — today, AFTER "now". The upper-
     ///     edge disputed row pre-fix: rolling SQL (≤ 17:00) excluded
     ///     it, the aggregate's whole-today bucket included it.
+    ///   - 7006 received  May 20 23:59:59.9995 — inside today's FINAL
+    ///     millisecond. Codex review of 995c835: the first unification
+    ///     pass used an inclusive SQL bound at `end-of-day − 1 ms`,
+    ///     which dropped this row while the aggregate bucketed it into
+    ///     today; the half-open `< next-day-start` SQL cutoff keeps it.
+    ///   - 7007 received  May 21 00:00:00.000 EXACTLY (ns row) and
+    ///     7008 received  the same instant as a LEGACY seconds row —
+    ///     both belong to tomorrow and must stay OUT of both paths.
+    ///     Codex re-review of fa4c112: Date's ~100 ns Double rounding
+    ///     could land the SQL cutoff just past the boundary and admit
+    ///     them; the nearest-ms/integer-ceil cutoffs pin the boundary
+    ///     exactly in every zone.
     private func makeThirtyDayBoundaryDatabase() throws -> ChatDatabase {
         let dIn = Self.boundaryDayIn
         let dOut = Self.boundaryDayOut
         let today = Self.groupDBDay2
+        let todayLastMS = Self.localEndOfDayNanos(year: 2026, month: 5, day: 20)
+        let boundaryNS = Self.localDayBoundaryNanos(year: 2026, month: 5, day: 20)
+        let boundaryLegacySeconds = boundaryNS / 1_000_000_000
         let hour = Self.groupDBHour
 
         let setupSQL = """
@@ -1367,6 +1463,9 @@ final class DashboardLoaderTests: XCTestCase {
             (7003, 90, 0, 1, dIn + 2 * hour),
             (7004, 90, 0, 2, today),
             (7005, 90, 1, nil, today + 6 * hour),
+            (7006, 90, 0, 1, todayLastMS),
+            (7007, 90, 0, 1, boundaryNS),
+            (7008, 90, 0, 2, boundaryLegacySeconds),
         ]
         return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
     }
@@ -1401,17 +1500,28 @@ final class DashboardLoaderTests: XCTestCase {
         ))
         let derived = aggregate.recomputeForRange(range)
 
-        // Unified truth: window = Apr 21 … May 20 (whole local days).
-        // IN: 7002 + 7005 sent, 7003 + 7004 received. OUT: 7001.
-        XCTAssertEqual(snapshot.overview.total, 4,
-                       "SQL snapshot must count whole days: 7005 (today after 'now') in, 7001 (day 30) out. Pre-fix: 3.")
-        XCTAssertEqual(snapshot.overview.sent, 2, "Pre-fix: 1 (7005 cut by the rolling upper bound).")
-        XCTAssertEqual(snapshot.overview.received, 2)
+        // Fixture sanity: all 8 rows exist (the midnight twins 7007 +
+        // 7008 are real rows that only the WINDOW may exclude).
+        let allTime = try DashboardLoader.loadSync(
+            database: db, contacts: emptyContacts, window: .allTime,
+            now: now, calendar: .current
+        )
+        XCTAssertEqual(allTime.overview.total, 8, "All 8 fixture rows are real messages.")
 
-        XCTAssertEqual(derived.overview.total, 4,
-                       "Aggregate slice must exclude ALL of Apr 20. Pre-fix: 5 (day-truncated rolling lower bound).")
+        // Unified truth: window = Apr 21 … May 20 (whole local days).
+        // IN: 7002 + 7005 sent, 7003 + 7004 + 7006 received.
+        // OUT: 7001 (day 30 back) and 7007/7008 (exactly next midnight,
+        // in both timestamp formats — tomorrow's rows in both paths).
+        XCTAssertEqual(snapshot.overview.total, 5,
+                       "SQL snapshot must count whole days: 7005 (today after 'now') + 7006 (today's final ms) in; 7001 (day 30) and the exact-midnight rows 7007/7008 out. Pre-fix: 3.")
+        XCTAssertEqual(snapshot.overview.sent, 2, "Pre-fix: 1 (7005 cut by the rolling upper bound).")
+        XCTAssertEqual(snapshot.overview.received, 3,
+                       "Pre-fix: 2 — and 2 again after the first unification pass, whose inclusive −1 ms SQL bound still dropped 7006.")
+
+        XCTAssertEqual(derived.overview.total, 5,
+                       "Aggregate slice must exclude ALL of Apr 20. Pre-fix: 6 (day-truncated rolling lower bound).")
         XCTAssertEqual(derived.overview.sent, 2, "Pre-fix: 3.")
-        XCTAssertEqual(derived.overview.received, 2)
+        XCTAssertEqual(derived.overview.received, 3)
 
         // Preload-swap parity — every headline number the swap rebinds.
         XCTAssertEqual(derived.overview.total, snapshot.overview.total,
@@ -1423,7 +1533,7 @@ final class DashboardLoaderTests: XCTestCase {
 
         // Chart consistency: the snapshot's series describes the same
         // window as its headline.
-        XCTAssertEqual(snapshot.timeSeries.reduce(0) { $0 + $1.sent + $1.received }, 4,
+        XCTAssertEqual(snapshot.timeSeries.reduce(0) { $0 + $1.sent + $1.received }, 5,
                        "Chart sum must match the unified headline total.")
 
         // Leaderboard parity (group ranking counts flow through the
@@ -1431,10 +1541,60 @@ final class DashboardLoaderTests: XCTestCase {
         let snapGroup = try XCTUnwrap(snapshot.topGroups.first { $0.displayName == "Window Club" })
         let aggGroup = try XCTUnwrap(derived.topGroups.first { $0.displayName == "Window Club" })
         XCTAssertEqual(snapGroup.sentByYou, 2)
-        XCTAssertEqual(snapGroup.total, 4)
+        XCTAssertEqual(snapGroup.total, 5)
         XCTAssertEqual(aggGroup.sentByYou, snapGroup.sentByYou,
                        "Group sent counts must match across paths.")
         XCTAssertEqual(aggGroup.total, snapGroup.total,
                        "Group totals must match across paths.")
+    }
+
+    /// Codex P2 (review of 995c835): when a DST jump SKIPS midnight,
+    /// the day's first instant is 01:00 (America/Santiago, 2026-09-06
+    /// — Chile's spring-forward Sunday). `startOfDay + 1 day` carried
+    /// that 01:00 into Sep 7, so the preset's upper bound overshot the
+    /// day boundary by an hour: SQL admitted the first hour of Sep 7
+    /// while the aggregate's day-slice ended at today. `endOfLocalDay`
+    /// must stay inside the anchor day in such zones (it now derives
+    /// the boundary from `dateInterval(of: .day)`). Fixed foreign-TZ
+    /// calendar → deterministic in every machine timezone.
+    func testEndOfLocalDayStaysInsideSkippedMidnightDay() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Santiago"))
+
+        let comps = DateComponents(year: 2026, month: 9, day: 6, hour: 15)
+        let afternoon = try XCTUnwrap(cal.date(from: comps))
+        XCTAssertEqual(cal.component(.hour, from: cal.startOfDay(for: afternoon)), 1,
+                       "Fixture sanity: Sep 6 2026 starts at 01:00 in Santiago (midnight skipped).")
+
+        let end = DashboardLoader.endOfLocalDay(containing: afternoon, calendar: cal)
+        XCTAssertTrue(cal.isDate(end, inSameDayAs: afternoon),
+                      "endOfLocalDay must not overshoot into Sep 7 (pre-fix: Sep 7 00:59:59.999).")
+        let dayInterval = try XCTUnwrap(cal.dateInterval(of: .day, for: afternoon))
+        XCTAssertEqual(dayInterval.end.timeIntervalSince(end), 0.001, accuracy: 0.0001,
+                       "Upper bound sits 1 ms inside the true day boundary.")
+
+        // Same guarantee through the preset derivation.
+        let range = try XCTUnwrap(
+            DashboardLoader.dateRange(for: .last30Days, now: afternoon, calendar: cal)
+        )
+        XCTAssertTrue(cal.isDate(range.upperBound, inSameDayAs: afternoon),
+                      "30d preset upper bound must stay inside the skipped-midnight day.")
+        XCTAssertEqual(range.lowerBound, cal.startOfDay(for: range.lowerBound),
+                       "Lower bound stays day-aligned in skipped-midnight zones too.")
+
+        // Label math (codex re-review of fa4c112): the preset ENDING on
+        // the skipped-midnight day still counts 30 inclusive dates…
+        XCTAssertEqual(DashboardLoader.inclusiveDayCount(of: range, calendar: cal), 30,
+                       "30d preset ending on a skipped-midnight day must label as 30 days.")
+        // …and so does a window STARTING on it (Sep 6 → Oct 5 covers 30
+        // civil dates; the two day-starts differ in wall-clock time —
+        // 01:00 vs 00:00 — which made the start-of-day diff read 29).
+        let octComps = DateComponents(year: 2026, month: 10, day: 5, hour: 15)
+        let octAfternoon = try XCTUnwrap(cal.date(from: octComps))
+        let startingLower = cal.startOfDay(for: afternoon)
+        let startingUpper = DashboardLoader.endOfLocalDay(containing: octAfternoon, calendar: cal)
+        let startingRange = startingLower...startingUpper
+        XCTAssertEqual(DashboardLoader.inclusiveDayCount(of: startingRange, calendar: cal), 30,
+                       "A window starting on the skipped-midnight day must count 30 dates, not 29.")
     }
 }
