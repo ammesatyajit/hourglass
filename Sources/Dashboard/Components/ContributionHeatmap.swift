@@ -222,6 +222,38 @@ public struct ContributionGrid: Sendable, Equatable {
         )
     }
 
+    /// Display label for the year starting at `yearStart`. Plain year
+    /// number normally; when the year CROSSES AN ERA BOUNDARY (Japanese
+    /// calendar: Gregorian 2019 runs Heisei 31 → Reiwa 1) the bare
+    /// Jan-1 number would mislabel most of the year, so both halves are
+    /// era-qualified: "Heisei 31 / Reiwa 1". (Codex review round 3,
+    /// 2026-12-08.)
+    public static func yearLabel(
+        startingAt yearStart: Date,
+        calendar: Calendar,
+        locale: Locale = .current
+    ) -> String {
+        guard let interval = calendar.dateInterval(of: .year, for: yearStart) else {
+            return String(calendar.component(.year, from: yearStart))
+        }
+        let lastInstant = interval.end.addingTimeInterval(-1)
+        let startEra = calendar.component(.era, from: interval.start)
+        let endEra = calendar.component(.era, from: lastInstant)
+        if startEra == endEra {
+            return String(calendar.component(.year, from: interval.start))
+        }
+        let f = DateFormatter()
+        f.calendar = calendar
+        // The formatter's OWN time zone wins over the calendar's — left
+        // at the system default it shifts a midnight year-start back
+        // into the previous local day, and across an era boundary that
+        // misnames the era ("30 Heisei" for Heisei 31's first day).
+        f.timeZone = calendar.timeZone
+        f.locale = locale
+        f.setLocalizedDateFormatFromTemplate("Gy")
+        return "\(f.string(from: interval.start)) / \(f.string(from: lastInstant))"
+    }
+
     /// One full calendar year — the year CONTAINING `yearStart` (callers
     /// pass an element of `yearStarts(in:calendar:)`). Era-safe: the date
     /// pins the exact year even where year numbers repeat across eras.
@@ -440,6 +472,31 @@ struct ContributionHeatmap: View {
             }
         }
         .accessibilityLabel("Messaging activity calendar")
+        // The per-day detail is hover-only visually; give VoiceOver the
+        // period's substance instead of a bare title (Codex review
+        // round 3). A full per-day accessibility rotor is a candidate
+        // follow-up with design.
+        .accessibilityValue(accessibilitySummary)
+    }
+
+    /// Spoken summary of the displayed window: total, active days, and
+    /// the busiest day.
+    private var accessibilitySummary: String {
+        var total = 0
+        var activeDays = 0
+        var busiest: ContributionGrid.Cell? = nil
+        for week in grid.weeks {
+            for cell in week.cells {
+                guard let cell, cell.total > 0 else { continue }
+                total += cell.total
+                activeDays += 1
+                if cell.total > (busiest?.total ?? 0) { busiest = cell }
+            }
+        }
+        guard let busiest, total > 0 else { return "No messages in this period" }
+        let busiestDay = Self.tooltipFormatter.string(from: busiest.date)
+        return "\(total) messages across \(activeDays) active day\(activeDays == 1 ? "" : "s"), "
+            + "busiest \(busiestDay) with \(busiest.total)"
     }
 
     private func cellAt(_ p: CGPoint) -> ContributionGrid.Cell? {

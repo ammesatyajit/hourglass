@@ -379,5 +379,27 @@ final class ContributionHeatmapTests: XCTestCase {
             XCTAssertEqual(cells.last?.dayIndex,
                            ContributionGrid.dayIndex(for: interval.end, calendar: cal) - 1)
         }
+
+        // LABELS: the era-TRANSITION year (Gregorian 2019 = Heisei 31 →
+        // Reiwa 1) must not read as a bare Jan-1 "31" — both halves get
+        // era-qualified names. Non-transition years keep the plain number.
+        let locale = Locale(identifier: "en_US_POSIX")
+        let transitionStart = starts[1] // 2019's year start (series begins 2018)
+        let transitionLabel = ContributionGrid.yearLabel(
+            startingAt: transitionStart, calendar: cal, locale: locale
+        )
+        XCTAssertTrue(transitionLabel.contains(" / "),
+                      "Era-transition year must label both halves, got \(transitionLabel)")
+        XCTAssertNotEqual(transitionLabel, "31")
+        XCTAssertTrue(transitionLabel.contains("31") && transitionLabel.contains("1"),
+                      "Both era-years must appear, got \(transitionLabel)")
+
+        let plainLabel = ContributionGrid.yearLabel(
+            startingAt: starts.first!, calendar: cal, locale: locale
+        )
+        XCTAssertEqual(plainLabel, "30", "Non-transition Heisei 30 stays a plain number")
+        XCTAssertEqual(ContributionGrid.yearLabel(
+            startingAt: starts.last!, calendar: cal, locale: locale
+        ), "7", "Non-transition Reiwa 7 stays a plain number")
     }
 }

@@ -260,10 +260,10 @@ struct ContactProfileCard: View {
         }
     }
 
-    /// Era-relative year number for a chip/headline label (era-UNIQUE
-    /// identity stays the start date itself).
+    /// Chip/headline label — era-aware (a year crossing an era boundary
+    /// gets both era-qualified halves; see `ContributionGrid.yearLabel`).
     private func yearLabel(startingAt yearStart: Date) -> String {
-        String(calendar.component(.year, from: yearStart))
+        ContributionGrid.yearLabel(startingAt: yearStart, calendar: calendar)
     }
 
     private func yearHeadline(startingAt yearStart: Date) -> String {
