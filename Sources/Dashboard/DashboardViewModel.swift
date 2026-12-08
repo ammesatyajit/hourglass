@@ -180,6 +180,13 @@ public final class DashboardViewModel {
         // we can derive `stats` synchronously without any SQL. Same
         // applies to brushed ranges. This is what makes window-toggle
         // and brush-drag both feel instant.
+        //
+        // KNOWN LIMITATION (deliberate — codex P2, 2026-12-08): the
+        // aggregate is built once per dashboard lifetime and never
+        // refreshed, so this fast path serves a snapshot frozen at
+        // preload time — messages that arrive afterwards are invisible
+        // to `reload()`. Invalidation / incremental refresh is deferred
+        // to a dedicated change; do not bolt it on here.
         if recomputeFromAggregateIfPossible() {
             return
         }
@@ -332,6 +339,23 @@ public final class DashboardViewModel {
     /// Clamp a preset range to the aggregate's actual data span — a
     /// `last30Days` window on a 5-day-old chat.db should resolve to
     /// the 5 days that exist, not 30 days of empty padding.
+    ///
+    /// **Empty intersection keeps the REQUESTED range** (codex P1,
+    /// 2026-12-08): when the archive's newest message predates the
+    /// preset entirely (or all data is future-dated), there is no
+    /// overlap to clamp to. The old fallback returned the FULL archive
+    /// span here — and since `brushedRange` drives the stats recompute,
+    /// that silently rebadged LIFETIME totals as "Last 30 days".
+    /// Returning the requested range instead slices zero aggregate
+    /// buckets → zero stats, which is the truth for that window. The
+    /// navigator pill for an off-span brush is clipped off the strip
+    /// edge and the strip dims fully ("nothing in this window");
+    /// ESC, a drag, or any preset click recovers.
+    ///
+    /// Note: trimming a NON-empty intersection never changes totals —
+    /// only no-data regions are cut, and the aggregate includes a
+    /// boundary day in full either way — so stats always equal the
+    /// requested interval's stats; the clamp only serves the pill.
     private func clampToAggregateSpan(
         _ range: ClosedRange<Date>,
         aggregate: DashboardAllTimeAggregate
@@ -339,7 +363,7 @@ public final class DashboardViewModel {
         guard let span = spanFromAggregate(aggregate) else { return range }
         let lo = max(range.lowerBound, span.lowerBound)
         let hi = min(range.upperBound, span.upperBound)
-        if lo >= hi { return span }
+        if lo > hi { return range }
         return lo...hi
     }
 

@@ -386,16 +386,50 @@ final class DashboardLoaderTests: XCTestCase {
 
     // MARK: - Date helpers
 
-    /// `dateRange(for:)` must produce a 30-day window ending at `now`.
-    func testDateRangeLast30Days() {
-        let r = DashboardLoader.dateRange(for: .last30Days, now: testNow, calendar: calendar)
-        let range = try? XCTUnwrap(r)
-        XCTAssertNotNil(range)
-        if let range {
-            let days = calendar.dateComponents([.day], from: range.lowerBound, to: range.upperBound).day ?? 0
-            XCTAssertEqual(days, 30, "30-day window must span 30 days.")
-            XCTAssertEqual(range.upperBound, testNow)
-        }
+    /// `dateRange(for: .last30Days)` must cover the last 30 WHOLE days
+    /// of the supplied calendar — today plus the 29 preceding days,
+    /// midnight-aligned at the lower edge and ending inside today at
+    /// the upper edge (codex P2: whole-day semantics, shared with the
+    /// aggregate's day buckets so the preload swap preserves totals).
+    func testDateRangeLast30DaysCoversWholeDays() throws {
+        let range = try XCTUnwrap(
+            DashboardLoader.dateRange(for: .last30Days, now: testNow, calendar: calendar)
+        )
+
+        let todayStart = calendar.startOfDay(for: testNow)
+        XCTAssertEqual(range.lowerBound,
+                       calendar.date(byAdding: .day, value: -29, to: todayStart),
+                       "Lower bound = local midnight 29 days before today (29 prior days + today = 30 day-buckets).")
+        XCTAssertEqual(range.lowerBound, calendar.startOfDay(for: range.lowerBound),
+                       "Lower bound must be day-aligned.")
+        // Upper bound stays INSIDE today: late enough to catch every
+        // realistic message timestamped today (it's past noon-now), but
+        // before the next midnight so the aggregate's day-truncation
+        // doesn't widen the range into tomorrow's bucket.
+        XCTAssertTrue(calendar.isDate(range.upperBound, inSameDayAs: testNow),
+                      "Upper bound must stay within today's local day.")
+        XCTAssertGreaterThan(range.upperBound, testNow,
+                             "Upper bound covers the REST of today (testNow is noon).")
+        let wholeDays = calendar.dateComponents(
+            [.day],
+            from: range.lowerBound,
+            to: calendar.startOfDay(for: range.upperBound)
+        ).day
+        XCTAssertEqual(wholeDays, 29, "Midnight-to-midnight distance = 29 → 30 day-buckets inclusive.")
+    }
+
+    /// `.last12Months` gets the same whole-day alignment — identical
+    /// mismatch mechanism, same two consumers (SQL BETWEEN + aggregate
+    /// day-slice).
+    func testDateRangeLast12MonthsIsDayAligned() throws {
+        let range = try XCTUnwrap(
+            DashboardLoader.dateRange(for: .last12Months, now: testNow, calendar: calendar)
+        )
+        XCTAssertEqual(range.lowerBound, calendar.startOfDay(for: range.lowerBound),
+                       "12m lower bound must be day-aligned.")
+        XCTAssertTrue(calendar.isDate(range.upperBound, inSameDayAs: testNow),
+                      "12m upper bound must stay within today's local day.")
+        XCTAssertGreaterThan(range.upperBound, testNow)
     }
 
     /// `dateRange(for: .allTime)` must be nil (no constraint).
@@ -574,6 +608,15 @@ final class DashboardLoaderTests: XCTestCase {
     private static let groupDBDay1: Int64 = localNoonNanos(year: 2026, month: 5, day: 13)
     private static let groupDBDay2: Int64 = localNoonNanos(year: 2026, month: 5, day: 20)
     private static let groupDBHour: Int64 = 3_600_000_000_000
+
+    /// Anchors for the 30-day-boundary fixture, relative to a "now" on
+    /// `groupDBDay2` (2026-05-20): Apr 21 is exactly 29 days before —
+    /// the OLDEST day inside the unified "last 30 whole local days"
+    /// window — and Apr 20 is the first day OUTSIDE it. Local-noon
+    /// anchors + offsets 0…+6h per the fixture rules above (both April
+    /// days are transition-free in the tz database).
+    private static let boundaryDayIn: Int64 = localNoonNanos(year: 2026, month: 4, day: 21)
+    private static let boundaryDayOut: Int64 = localNoonNanos(year: 2026, month: 4, day: 20)
 
     /// Apple-epoch nanoseconds of local noon on the given calendar day
     /// in the current system timezone — the clock that SQL `'localtime'`
@@ -1282,5 +1325,116 @@ final class DashboardLoaderTests: XCTestCase {
         // merely on each other.
         XCTAssertEqual(derived.topGroups.first?.sentByYou, 5)
         XCTAssertEqual(derived.topGroups.first?.total, 11)
+    }
+
+    // MARK: - 30-day window semantics (codex P2 — whole local days)
+
+    /// Build a throwaway chat.db with messages straddling BOTH edges of
+    /// the "last 30 days" window for a "now" of 17:00 local on
+    /// 2026-05-20 (noon anchor + 5h):
+    ///   - 7001 sent      Apr 20 12:00 — one day beyond the unified
+    ///     boundary. THE disputed row pre-fix: the rolling SQL bound
+    ///     (Apr 20 17:00) excluded it while the aggregate's
+    ///     day-truncation pulled in ALL of Apr 20 — the exact
+    ///     "9 a.m. message exactly 30 days ago" mismatch.
+    ///   - 7002 sent /    Apr 21 13:00/14:00 — on the boundary day
+    ///     7003 received   (29 days back), inside for both paths.
+    ///   - 7004 received  May 20 12:00 — today, before "now".
+    ///   - 7005 sent      May 20 18:00 — today, AFTER "now". The upper-
+    ///     edge disputed row pre-fix: rolling SQL (≤ 17:00) excluded
+    ///     it, the aggregate's whole-today bucket included it.
+    private func makeThirtyDayBoundaryDatabase() throws -> ChatDatabase {
+        let dIn = Self.boundaryDayIn
+        let dOut = Self.boundaryDayOut
+        let today = Self.groupDBDay2
+        let hour = Self.groupDBHour
+
+        let setupSQL = """
+            INSERT INTO handle (ROWID, id) VALUES
+                (1, '+15550001111'), (2, '+15550002222');
+
+            INSERT INTO chat (ROWID, guid, style, display_name) VALUES
+                (90, 'iMessage;+;window1', 43, 'Window Club');
+
+            INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
+                (90, 1), (90, 2);
+            """
+
+        // (rowid, chat, is_from_me, handle, date)
+        let messages: [(Int64, Int64, Int, Int64?, Int64)] = [
+            (7001, 90, 1, nil, dOut),
+            (7002, 90, 1, nil, dIn + hour),
+            (7003, 90, 0, 1, dIn + 2 * hour),
+            (7004, 90, 0, 2, today),
+            (7005, 90, 1, nil, today + 6 * hour),
+        ]
+        return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
+    }
+
+    /// Codex P2 (finding B): "last 30 days" must mean the SAME thing —
+    /// the last 30 whole LOCAL days including today — in the SQL
+    /// snapshot (`loadSync`) and the aggregate slice
+    /// (`recomputeForRange`), so the preload swap ~0.5 s after launch
+    /// is a no-op on every displayed total.
+    ///
+    /// Pre-fix this fails in both directions: the snapshot said
+    /// 3 total / 1 sent (rolling clock bounds cut 7001 AND 7005) while
+    /// the aggregate said 5 total / 3 sent (day-truncation pulled in
+    /// all of Apr 20) — the user watched 3 become 5.
+    func testThirtyDayWindowUnifiedAcrossSnapshotAndAggregate() throws {
+        let db = try makeThirtyDayBoundaryDatabase()
+        // 17:00 local on 2026-05-20 — mid-afternoon, so both window
+        // edges have rows on each side of the old rolling bounds.
+        let now = MessageDate.date(fromRaw: Self.groupDBDay2 + 5 * Self.groupDBHour)
+
+        let snapshot = try DashboardLoader.loadSync(
+            database: db, contacts: emptyContacts, window: .last30Days,
+            now: now, calendar: .current
+        )
+        // Aggregate feedstock buckets days via SQL 'localtime'; pass the
+        // machine-local calendar so both sides agree (production contract).
+        let aggregate = try DashboardLoader.loadAllTimeAggregateSync(
+            database: db, contacts: emptyContacts, calendar: .current
+        )
+        let range = try XCTUnwrap(DashboardLoader.dateRange(
+            for: .last30Days, now: now, calendar: .current
+        ))
+        let derived = aggregate.recomputeForRange(range)
+
+        // Unified truth: window = Apr 21 … May 20 (whole local days).
+        // IN: 7002 + 7005 sent, 7003 + 7004 received. OUT: 7001.
+        XCTAssertEqual(snapshot.overview.total, 4,
+                       "SQL snapshot must count whole days: 7005 (today after 'now') in, 7001 (day 30) out. Pre-fix: 3.")
+        XCTAssertEqual(snapshot.overview.sent, 2, "Pre-fix: 1 (7005 cut by the rolling upper bound).")
+        XCTAssertEqual(snapshot.overview.received, 2)
+
+        XCTAssertEqual(derived.overview.total, 4,
+                       "Aggregate slice must exclude ALL of Apr 20. Pre-fix: 5 (day-truncated rolling lower bound).")
+        XCTAssertEqual(derived.overview.sent, 2, "Pre-fix: 3.")
+        XCTAssertEqual(derived.overview.received, 2)
+
+        // Preload-swap parity — every headline number the swap rebinds.
+        XCTAssertEqual(derived.overview.total, snapshot.overview.total,
+                       "Preload swap must be a no-op on the total.")
+        XCTAssertEqual(derived.overview.sent, snapshot.overview.sent)
+        XCTAssertEqual(derived.overview.received, snapshot.overview.received)
+        XCTAssertEqual(derived.overview.chats, snapshot.overview.chats,
+                       "Chats headline must agree across paths too.")
+
+        // Chart consistency: the snapshot's series describes the same
+        // window as its headline.
+        XCTAssertEqual(snapshot.timeSeries.reduce(0) { $0 + $1.sent + $1.received }, 4,
+                       "Chart sum must match the unified headline total.")
+
+        // Leaderboard parity (group ranking counts flow through the
+        // same date clause / slice).
+        let snapGroup = try XCTUnwrap(snapshot.topGroups.first { $0.displayName == "Window Club" })
+        let aggGroup = try XCTUnwrap(derived.topGroups.first { $0.displayName == "Window Club" })
+        XCTAssertEqual(snapGroup.sentByYou, 2)
+        XCTAssertEqual(snapGroup.total, 4)
+        XCTAssertEqual(aggGroup.sentByYou, snapGroup.sentByYou,
+                       "Group sent counts must match across paths.")
+        XCTAssertEqual(aggGroup.total, snapGroup.total,
+                       "Group totals must match across paths.")
     }
 }

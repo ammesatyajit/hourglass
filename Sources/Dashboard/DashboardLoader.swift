@@ -1015,6 +1015,27 @@ public enum DashboardLoader {
     // MARK: - Date helpers
 
     /// Window → date range. `nil` means no constraint (all-time).
+    ///
+    /// **Whole-local-day semantics** (codex P2, 2026-12-08): a preset
+    /// range covers WHOLE local calendar days ending with the full
+    /// current day — `.last30Days` = today plus the 29 preceding days
+    /// (30 day-buckets), lower bound at local midnight, upper bound at
+    /// the last millisecond of today.
+    ///
+    /// Why not the old rolling bounds (`now − 30d … now`)? The
+    /// in-memory aggregate (`DashboardAllTimeAggregate`) is
+    /// day-bucketed: `recomputeForRange` truncates any bound to its
+    /// whole local day. With rolling bounds the SQL snapshot excluded
+    /// e.g. a 9 a.m. message exactly 30 calendar days back while the
+    /// aggregate counted that message's ENTIRE day — so the headline
+    /// totals visibly changed when the aggregate preload swapped in
+    /// ~0.5 s after launch. Day-aligned bounds make the inclusive SQL
+    /// `BETWEEN` and the aggregate's day-slice select exactly the same
+    /// rows, so the swap is a no-op on totals. (And "last 30 days"
+    /// reads as calendar days to users anyway.)
+    ///
+    /// `.last12Months` gets the same alignment — same function, same
+    /// two consumers, identical mismatch mechanism.
     static func dateRange(
         for window: Window,
         now: Date,
@@ -1024,12 +1045,35 @@ public enum DashboardLoader {
         case .allTime:
             return nil
         case .last30Days:
-            let start = calendar.date(byAdding: .day, value: -30, to: now) ?? now
-            return start...now
+            let todayStart = calendar.startOfDay(for: now)
+            let start = calendar.date(byAdding: .day, value: -29, to: todayStart) ?? todayStart
+            // Re-anchor through startOfDay in case midnight doesn't
+            // exist on the target day (DST spring-forward over 00:00 in
+            // a handful of zones — calendar arithmetic can land at 01:00).
+            return calendar.startOfDay(for: start)...endOfLocalDay(containing: now, calendar: calendar)
         case .last12Months:
-            let start = calendar.date(byAdding: .month, value: -12, to: now) ?? now
-            return start...now
+            let todayStart = calendar.startOfDay(for: now)
+            let start = calendar.date(byAdding: .month, value: -12, to: todayStart) ?? todayStart
+            return calendar.startOfDay(for: start)...endOfLocalDay(containing: now, calendar: calendar)
         }
+    }
+
+    /// Last representable instant (to millisecond precision) of the
+    /// local day containing `date` — the inclusive upper bound for
+    /// whole-day preset ranges.
+    ///
+    /// Not the next midnight itself: `dateClause` renders an inclusive
+    /// `BETWEEN`, and `DashboardAllTimeAggregate.recomputeForRange`
+    /// would widen a midnight upper bound into the whole NEXT day
+    /// (`dayIndex(nextMidnight)` = tomorrow). One millisecond before
+    /// keeps both consumers inside today. Timestamps in the final
+    /// sub-millisecond of a day are beyond any realistic chat.db clock.
+    static func endOfLocalDay(containing date: Date, calendar: Calendar) -> Date {
+        let dayStart = calendar.startOfDay(for: date)
+        guard let nextMidnight = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
+            return dayStart.addingTimeInterval(86_400 - 0.001)
+        }
+        return nextMidnight.addingTimeInterval(-0.001)
     }
 
     /// Build the `m.date` predicate that handles BOTH ns and seconds rows.

@@ -214,6 +214,84 @@ final class DashboardAllTimeAggregateTests: XCTestCase {
         XCTAssertEqual(result.overview.sent, 1)
     }
 
+    // MARK: - Stale-archive preset (codex P1 — empty intersection ≠ lifetime)
+
+    /// Archive whose NEWEST message is >30 days old: the 30-day
+    /// preset's intersection with the aggregate's span is EMPTY, so
+    /// the stats bound for that preset must be ZERO — the truthful
+    /// answer for "the last 30 days" of a dormant archive.
+    ///
+    /// Pre-fix, `DashboardViewModel.clampToAggregateSpan` fell back to
+    /// the ENTIRE archive span on an empty intersection, and since the
+    /// brush drives the stats recompute, the aggregate landing
+    /// silently rebadged LIFETIME totals as "Last 30 days" (this test
+    /// then fails with total == 280 == lifetime, 1 chat, populated
+    /// leaderboards, and a brush rewritten to ~45 days ago).
+    @MainActor
+    func testThirtyDayPresetOnStaleArchiveYieldsZeroStatsNotLifetime() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+
+        // 56 active days ending 45 days ago (local) — nothing within
+        // the last 30 days in any timezone. Day indexes are derived
+        // with the same `.current`-calendar conversion the view model
+        // uses at runtime, so the fixture is TZ-robust by construction.
+        let todayIdx = DashboardAllTimeAggregate.dayIndex(for: Date())
+        let newestIdx = todayIdx - 45
+        let oldestIdx = newestIdx - 55
+        let days = (oldestIdx...newestIdx).map {
+            DailyCount(dayIndex: $0, sent: 3, received: 2)
+        }
+        let aggregate = DashboardAllTimeAggregate(
+            calendar: cal,
+            dailyOverview: days,
+            allTimeChats: 1,
+            allTimeOldest: nil,
+            allTimeNewest: nil,
+            contactSeries: [
+                ContactDailySeries(
+                    key: "name:Alice", displayName: "Alice",
+                    avatarData: nil, days: days
+                ),
+            ],
+            groupSeries: [
+                GroupDailySeries(
+                    chatRowID: 7, displayName: "Team",
+                    chatAvatarData: nil, participantAvatars: [], days: days
+                ),
+            ],
+            chatSeries: [ChatDailySeries(chatRowID: 7, days: days.map(\.dayIndex))]
+        )
+
+        let lifetime = aggregate.recomputeForRange(nil)
+        XCTAssertEqual(lifetime.overview.total, 56 * 5, "Fixture sanity: lifetime is non-zero.")
+
+        let vm = DashboardViewModel()
+        XCTAssertEqual(vm.window, .last30Days, "Cold-launch default preset.")
+        vm._setAggregateForTests(aggregate)
+
+        let stats = try XCTUnwrap(vm.stats, "Aggregate landing must bind stats.")
+        XCTAssertEqual(stats.overview.total, 0,
+                       "Empty preset∩archive intersection must yield ZERO stats, not lifetime (\(lifetime.overview.total)).")
+        XCTAssertEqual(stats.overview.sent, 0)
+        XCTAssertEqual(stats.overview.received, 0)
+        XCTAssertEqual(stats.overview.chats, 0,
+                       "No chat was active inside the requested window.")
+        XCTAssertTrue(stats.timeSeries.isEmpty, "No chart buckets inside the window.")
+        XCTAssertTrue(stats.topContacts.isEmpty, "No leaderboard entries inside the window.")
+        XCTAssertTrue(stats.topGroups.isEmpty)
+        XCTAssertNotEqual(stats.overview.total, lifetime.overview.total,
+                          "The 30d preset must never silently show lifetime totals.")
+
+        // The REQUESTED interval survives as the brush — still anchored
+        // at today, not rewritten to the stale archive's span. (±2 days
+        // of slop: `Date()` is sampled more than once, and the window's
+        // upper bound sits at the end of today.)
+        let brush = try XCTUnwrap(vm.brushedRange)
+        XCTAssertLessThan(abs(brush.upperBound.timeIntervalSinceNow), 2 * 86_400,
+                          "Brush must keep the requested window (ends ~today), not the archive span (~45 days ago).")
+    }
+
     // MARK: - DB-backed aggregate round trip vs static loader
 
     /// Open fixture, build the aggregate, recompute(nil), assert the
@@ -257,14 +335,16 @@ final class DashboardAllTimeAggregateTests: XCTestCase {
         }
     }
 
-    /// A 30-day brush via the aggregate matches the static loader's
-    /// last-30-days output **within a small tolerance**. The aggregate
-    /// quantizes to local-time day boundaries while `loadSync` uses
-    /// half-second-precision `BETWEEN` on the raw mac-absolute-time
-    /// column; for a 30-day window that means up to one day of edge
-    /// messages can be on different sides of the boundary. We assert
-    /// the per-handle / per-group SHAPE matches and the per-tile totals
-    /// are within a small percentage of the SQL version.
+    /// Smoke: a 30-day brush via the aggregate doesn't crash and stays
+    /// within sane bounds. (Historical note: this used to tolerate
+    /// boundary fuzz between the aggregate's day quantization and
+    /// `loadSync`'s rolling `BETWEEN`; since the codex-P2 fix both
+    /// paths share whole-local-day semantics, and the STRICT
+    /// snapshot-vs-aggregate equality lives in
+    /// `DashboardLoaderTests.testThirtyDayWindowUnifiedAcrossSnapshotAndAggregate`,
+    /// which pins exact totals on a boundary-straddling fixture. This
+    /// one can't be strict as-is: it builds the aggregate with a UTC
+    /// calendar while the feedstock buckets via SQL 'localtime'.)
     ///
     /// Note: this test is bypassed in the test runner if the fixture's
     /// `last30Days` window happens to be empty (would assert trivially).
