@@ -60,18 +60,36 @@ public enum MessageDate {
     /// search engines' shared conversion, 2026-12-08). Whole seconds up to
     /// ~9e9 are exactly representable in Double, so splitting into whole +
     /// fractional parts and doing the big multiply in Int64 is exact for
-    /// them, and within 1 ns for arbitrary instants.
+    /// them, and faithful to the stored `Date` (≤ 0.5 ns rounding) for
+    /// arbitrary instants.
     public static func nanosecondsSinceMacEpoch(from date: Date) -> Int64 {
-        let seconds = date.timeIntervalSince1970 - macEpochOffset
-        // Int64 nanoseconds top out at ±~9.22e9 seconds (~year 2293 on the
-        // positive side). Saturate at ±9e9 s so every step below stays
-        // comfortably inside Int64 — same observable behavior as before
-        // for distantPast/distantFuture.
-        if !seconds.isFinite || seconds >= 9.0e9 { return Int64.max }
-        if seconds <= -9.0e9 { return Int64.min }
-        let whole = seconds.rounded(.down)          // exact (|whole| < 2^53)
+        // `Date`'s native representation IS seconds since the Mac epoch
+        // (2001-01-01 00:00:00 UTC == the Foundation reference date). Read
+        // it directly: detouring through `timeIntervalSince1970` and
+        // subtracting the epoch offset re-rounds the value at the 1970
+        // magnitude (~1.7e9 s, 238 ns ulp) and can discard sub-second bits
+        // the Date actually carries — e.g. `800_000_000.0.nextUp` (119 ns
+        // past the whole second) came back AT the whole second (codex P3,
+        // 2026-12-08).
+        let seconds = date.timeIntervalSinceReferenceDate
+        if !seconds.isFinite { return seconds > 0 ? Int64.max : Int64.min }
+        // Saturation uses CHECKED arithmetic at the true Int64 limits
+        // (±~9.223372036e9 s, ~year 2293) instead of the previous blanket
+        // ±9.0e9 s pre-guard, which collapsed ~7 years of representable
+        // instants (e.g. 9.1e9 s) onto Int64.max/min (codex P3,
+        // 2026-12-08). The coarse guard below only excludes magnitudes
+        // `Int64(whole)` itself cannot represent; everything inside it
+        // either converts exactly or trips the overflow checks.
+        if seconds >= 9.2e18 { return Int64.max }
+        if seconds <= -9.2e18 { return Int64.min }
+        let whole = seconds.rounded(.down)          // exact (|whole| < 2^63)
         let frac = seconds - whole                  // in [0, 1), exact
-        return Int64(whole) * 1_000_000_000 + Int64((frac * 1_000_000_000.0).rounded())
+        let fracNS = Int64((frac * 1_000_000_000.0).rounded())
+        let (base, mulOverflow) = Int64(whole).multipliedReportingOverflow(by: 1_000_000_000)
+        if mulOverflow { return whole > 0 ? Int64.max : Int64.min }
+        let (total, addOverflow) = base.addingReportingOverflow(fracNS)
+        if addOverflow { return Int64.max } // fracNS ≥ 0: only the top can overflow
+        return total
     }
 
     /// Convert a `Date` to Mac-absolute-time in **seconds**.

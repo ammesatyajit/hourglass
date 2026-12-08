@@ -171,6 +171,218 @@ final class SearchInvalidDateViewModelTests: XCTestCase {
     }
 }
 
+// MARK: - Review round 2 (codex 2026-12-08 on the bounds fix)
+
+/// Pins the five findings from the first review round of the half-open
+/// date-bounds commit: (1) the Spotlight date suggestions must parse under
+/// every date operator, (2) the NL `in:` ranges must match the keyword
+/// day bounds (no lost final second), (3) handled in SpotlightPanel (mode
+/// gate — view-only), (4+5) `nanosecondsSinceMacEpoch` saturates only at
+/// the true Int64 limits and keeps sub-second bits `Date` carries.
+final class SearchDateReviewRound2Tests: XCTestCase {
+
+    private var cal: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+    private var referenceNow: Date {
+        cal.date(from: DateComponents(year: 2026, month: 4, day: 20, hour: 12))!
+    }
+
+    // MARK: suggestions must survive their own round-trip (finding 1)
+
+    /// Every fixed date suggestion, inserted exactly the way
+    /// `QueryAutocomplete.apply` inserts it (quoted when it contains
+    /// whitespace), must parse under every date operator — picking a
+    /// suggestion the parser then rejects showed the zero-result
+    /// diagnostic banner for the app's OWN suggestion.
+    func testEveryDateSuggestionParsesUnderEveryDateOperator() {
+        for value in QuerySuggestionsProvider.dateSuggestions {
+            let body = value.contains(where: { $0.isWhitespace })
+                ? "\"\(value)\"" : value
+            for prefix in ["on:", "before:", "after:", "last:"] {
+                let q = "pizza \(prefix)\(body)"
+                let p = MessageSearch.parseQuery(
+                    q, contacts: nil, now: referenceNow, calendar: cal
+                )
+                XCTAssertTrue(p.invalidDateTokens.isEmpty,
+                              "suggestion must parse: \(q)")
+                XCTAssertFalse(p.dateConstraintIsEmpty,
+                               "suggestion must constrain, not zero out: \(q)")
+                XCTAssertNotNil(p.dateRange,
+                                "suggestion must produce a range: \(q)")
+            }
+        }
+    }
+
+    /// The spelled-out rolling windows are the same windows as their
+    /// compact forms, and the "last " filler must NOT change the meaning
+    /// of the calendar periods ("last week" stays the previous calendar
+    /// week, it never becomes a rolling 7 days).
+    func testSpelledRollingWindowsMatchCompactForms() throws {
+        let spelled = try XCTUnwrap(DateParser.parse(
+            "last 7 days", now: referenceNow, calendar: cal))
+        let compact = try XCTUnwrap(DateParser.parse(
+            "7d", now: referenceNow, calendar: cal))
+        XCTAssertEqual(spelled, compact)
+
+        let past = try XCTUnwrap(DateParser.parse(
+            "past 2 weeks", now: referenceNow, calendar: cal))
+        let twoW = try XCTUnwrap(DateParser.parse(
+            "2w", now: referenceNow, calendar: cal))
+        XCTAssertEqual(past, twoW)
+
+        guard case .range(let lastWeek) = try XCTUnwrap(DateParser.parse(
+            "last week", now: referenceNow, calendar: cal)) else {
+            return XCTFail("last week should be a range")
+        }
+        XCTAssertEqual(lastWeek.upperBound,
+                       cal.dateInterval(of: .weekOfYear, for: referenceNow)!.start,
+                       "calendar period, ending at this week's first instant — not a rolling window ending now")
+    }
+
+    // MARK: NL ranges in lockstep with the keyword day bounds (finding 2)
+
+    /// `in:"2026-06-14"` (Ask mode) must be the SAME window as
+    /// `on:2026-06-14` (keyword mode): [day start, next day's first
+    /// instant). The engines render `date < upper`, so the old
+    /// 23:59:59 upper dropped a message stamped in the day's final
+    /// second. Both sides use Calendar.current, so the equivalence holds
+    /// in whatever zone the test machine runs.
+    func testNLSingleDateEqualsKeywordOnDayBounds() throws {
+        let nl = try XCTUnwrap(NLAgent.resolveDateArg(
+            ["in": .string("2026-06-14")], now: referenceNow))
+        guard case .range(let keyword) = try XCTUnwrap(DateParser.parse(
+            "2026-06-14", now: referenceNow, calendar: .current)) else {
+            return XCTFail("date should parse to a range")
+        }
+        XCTAssertEqual(nl.lowerBound, keyword.lowerBound)
+        XCTAssertEqual(nl.upperBound, keyword.upperBound)
+        XCTAssertEqual(
+            nl.upperBound,
+            Calendar.current.dateInterval(of: .day, for: nl.lowerBound)!.end,
+            "upper bound is the NEXT day's first instant, not 23:59:59"
+        )
+    }
+
+    /// The PlanJSON calendar windows tile: yesterday ends exactly where
+    /// today begins, last week/month end exactly where the current
+    /// period begins. Under `date < upper` nothing is double-counted and
+    /// no final second is lost.
+    func testPlanJSONCalendarWindowsTileHalfOpen() throws {
+        let now = referenceNow
+        let cal = Calendar(identifier: .gregorian) // what toDateRange uses
+        let yesterday = try XCTUnwrap(PlanJSON.TimeWindow.yesterday.toDateRange(now: now))
+        let today = try XCTUnwrap(PlanJSON.TimeWindow.today.toDateRange(now: now))
+        XCTAssertEqual(yesterday.upperBound, today.lowerBound,
+                       "midnight belongs to exactly one window")
+        XCTAssertEqual(yesterday.upperBound, cal.startOfDay(for: now))
+
+        let lastWeek = try XCTUnwrap(PlanJSON.TimeWindow.lastWeek.toDateRange(now: now))
+        let thisWeek = try XCTUnwrap(PlanJSON.TimeWindow.thisWeek.toDateRange(now: now))
+        XCTAssertEqual(lastWeek.upperBound, thisWeek.lowerBound)
+
+        let lastMonth = try XCTUnwrap(PlanJSON.TimeWindow.lastMonth.toDateRange(now: now))
+        let thisMonth = try XCTUnwrap(PlanJSON.TimeWindow.thisMonth.toDateRange(now: now))
+        XCTAssertEqual(lastMonth.upperBound, thisMonth.lowerBound)
+    }
+
+    /// The dashboard-delegation boundary converts the engines' exclusive
+    /// upper to the dashboard's inclusive contract by backing off one
+    /// millisecond (the dashboard's own grid). Nil passes through; a
+    /// degenerate sub-millisecond window clamps instead of inverting.
+    func testDashboardInclusiveConversion() {
+        XCTAssertNil(MessageSearchTools.dashboardInclusive(nil))
+        let lo = referenceNow
+        let hi = lo.addingTimeInterval(86_400)
+        let converted = MessageSearchTools.dashboardInclusive(lo...hi)!
+        XCTAssertEqual(converted.lowerBound, lo)
+        XCTAssertEqual(converted.upperBound.timeIntervalSince(hi), -0.001,
+                       accuracy: 0.000_1)
+        let tiny = MessageSearchTools.dashboardInclusive(lo...lo.addingTimeInterval(0.000_2))!
+        XCTAssertEqual(tiny.lowerBound, tiny.upperBound)
+        XCTAssertEqual(tiny.lowerBound, lo)
+    }
+
+    /// Codex's literal repro, keyword side: a message stamped in the final
+    /// second of the day (23:59:59 exactly) belongs to `on:` that day; the
+    /// next midnight does not. (The NL path inherits this through the
+    /// bounds equivalence above.)
+    func testFinalSecondOfDayBelongsToOnDay() async throws {
+        let dayStart = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 1_750_000_000))
+        let interval = Calendar.current.dateInterval(of: .day, for: dayStart)!
+        let lastSecond = interval.end.addingTimeInterval(-1) // 23:59:59 exactly
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar.current
+        fmt.dateFormat = "yyyy-MM-dd"
+        let dayToken = fmt.string(from: dayStart)
+
+        let url = try makeDiagnosticsFixtureDB(rows: [
+            (1, MessageDate.nanosecondsSinceMacEpoch(from: lastSecond), "pizza final second"),
+            (2, MessageDate.nanosecondsSinceMacEpoch(from: interval.end), "pizza next midnight"),
+        ])
+        let vm = await MainActor.run { SearchViewModel() }
+        try await MainActor.run { vm.attachDatabaseForTesting(try ChatDatabase(url: url)) }
+        await MainActor.run { vm.query = "pizza on:\(dayToken)" }
+        await vm.search()
+        let ids = await MainActor.run { vm.results.map(\.message.id) }
+        XCTAssertEqual(ids, [1],
+                       "23:59:59 is inside the day; the next midnight is the next day")
+    }
+
+    // MARK: nanosecond conversion limits and precision (findings 4+5)
+
+    func testNanosecondConversionExactUpToTrueInt64Limits() {
+        // 9.1e9 s (~year 2289) is representable in ns — must NOT saturate.
+        XCTAssertEqual(
+            MessageDate.nanosecondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: 9_100_000_000)),
+            9_100_000_000 * 1_000_000_000
+        )
+        XCTAssertEqual(
+            MessageDate.nanosecondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: -9_100_000_000)),
+            -9_100_000_000 * 1_000_000_000
+        )
+        // One second past the representable edge overflows the checked
+        // multiply and saturates — on the correct side.
+        XCTAssertEqual(
+            MessageDate.nanosecondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: 9_223_372_037)),
+            Int64.max
+        )
+        XCTAssertEqual(
+            MessageDate.nanosecondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: -9_223_372_037)),
+            Int64.min
+        )
+        XCTAssertEqual(MessageDate.nanosecondsSinceMacEpoch(from: .distantFuture), Int64.max)
+        XCTAssertEqual(MessageDate.nanosecondsSinceMacEpoch(from: .distantPast), Int64.min)
+    }
+
+    /// `Date` natively stores seconds since the reference date (== the Mac
+    /// epoch). Converting through the Unix epoch re-rounded at the 1970
+    /// magnitude and collapsed `800_000_000.0.nextUp` (119 ns past the
+    /// whole second) back onto the whole second.
+    func testNanosecondConversionKeepsSubSecondBitsDateCarries() {
+        let whole = 800_000_000.0
+        let bumped = whole.nextUp
+        let expected = Int64(whole) * 1_000_000_000
+            + Int64(((bumped - whole) * 1_000_000_000).rounded())
+        let got = MessageDate.nanosecondsSinceMacEpoch(
+            from: Date(timeIntervalSinceReferenceDate: bumped))
+        XCTAssertEqual(got, expected)
+        XCTAssertGreaterThan(
+            got,
+            MessageDate.nanosecondsSinceMacEpoch(
+                from: Date(timeIntervalSinceReferenceDate: whole)),
+            "distinct Dates one ulp apart must stay distinct in ns"
+        )
+    }
+}
+
 /// Minimal chat.db fixture (same shape as the pagination one; private copy
 /// so this file stays self-contained). Top-level + synchronous on purpose —
 /// see SearchPaginationTests.swift for the @MainActor/GRDB rationale.

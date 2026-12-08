@@ -402,8 +402,13 @@ struct SpotlightPanel: View {
             // just showed an empty list and the user had no idea why
             // their query produced nothing. Only render when there are
             // no results AND the search isn't currently in flight (we
-            // don't want to flash an error while a new search is loading).
-            if let errorMsg = viewModel.errorMessage,
+            // don't want to flash an error while a new search is loading)
+            // AND we're in Keyword mode — the message belongs to the
+            // keyword view model's last search, so after flipping to Ask
+            // it would sit, stale, above an unrelated (possibly
+            // successful) NL answer (codex P3, 2026-12-08).
+            if mode == .keyword,
+               let errorMsg = viewModel.errorMessage,
                viewModel.results.isEmpty,
                !viewModel.isSearching {
                 errorBanner(message: errorMsg)

@@ -25,6 +25,12 @@
 //                              N is a positive integer.
 //                              d=days, h=hours, m=minutes, w=weeks,
 //                              mo=months, y=years. Default unit = days.
+//      last N days / past N weeks …
+//                              spelled-out rolling windows; the "last "/
+//                              "past " filler is stripped and the rest
+//                              goes through the same delta grammar. The
+//                              Spotlight date suggestions emit these
+//                              verbatim ("last 7 days", "last 30 days").
 //
 //    Multi-day natural ranges (resolve to a period range):
 //      last week               the previous calendar week
@@ -100,6 +106,23 @@ public enum DateParser {
         // MARK: relative deltas (e.g. "7d", "24h", "2w", "3mo", "1y")
         if let range = parseRelativeDelta(lower, now: now, calendar: cal) {
             return .range(range)
+        }
+
+        // "last 7 days" / "past 2 weeks" — the Spotlight date suggestions
+        // insert the former VERBATIM (`last:"last 7 days"`), and people
+        // type both. The delta grammar wants a leading number, so the
+        // suggestion's own output was rejected and — post the
+        // invalid-date-token fix — surfaced the zero-result diagnostic
+        // (codex P2 #1, 2026-12-08). Strip the filler word and retry.
+        // "last week/month/year" never reach the delta parser (no digit)
+        // and keep their CALENDAR-period meaning in the switch below;
+        // these forms are ROLLING windows ending now, matching `last:7d`.
+        for filler in ["last ", "past "] where lower.hasPrefix(filler) {
+            let rest = String(lower.dropFirst(filler.count))
+                .trimmingCharacters(in: .whitespaces)
+            if let range = parseRelativeDelta(rest, now: now, calendar: cal) {
+                return .range(range)
+            }
         }
 
         // MARK: Natural phrases

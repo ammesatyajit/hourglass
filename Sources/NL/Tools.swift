@@ -719,17 +719,40 @@ public struct MessageSearchTools: NLAgentTools {
     // — every query is parameterized through the loader's prepared
     // statements.
 
+    /// Convert an engine-convention date range (EXCLUSIVE upper bound —
+    /// the next period's first instant; DateExpression.swift) to the
+    /// INCLUSIVE contract `DashboardLoader.dateClause` keeps for the
+    /// dashboard's own callers (its SQL cutoff is `upper + 1 ns`).
+    /// Handing it the exclusive upper unconverted would count a row
+    /// stamped exactly at the end instant — which belongs to the NEXT
+    /// period. Exact inversion through a `Date`-typed API is impossible
+    /// (`Date`'s ~119 ns ulp at modern instants can't represent "one
+    /// nanosecond before midnight"), so back off ONE MILLISECOND — the
+    /// dashboard's own grid (its wholeDayBounds path snaps to ms). Cost:
+    /// an NL aggregate can miss rows inside the window's final
+    /// millisecond; the previous inclusive producers (`… − 1 s`) missed
+    /// the final SECOND of every window.
+    static func dashboardInclusive(_ range: ClosedRange<Date>?) -> ClosedRange<Date>? {
+        guard let range else { return nil }
+        let upper = range.upperBound.addingTimeInterval(-0.001)
+        guard upper > range.lowerBound else {
+            return range.lowerBound...range.lowerBound
+        }
+        return range.lowerBound...upper
+    }
+
     public func topContacts(
         in dateRange: ClosedRange<Date>?,
         limit: Int
     ) async throws -> [DashboardStats.ContactStat] {
         let contacts = instr.contacts
         let chatDB = self.chatDB
+        let dashRange = Self.dashboardInclusive(dateRange)
         return try await Task.detached(priority: .userInitiated) {
             try chatDB.dbQueue.read { db in
                 try DashboardLoader.loadTopContacts(
                     db: db,
-                    dateRange: dateRange,
+                    dateRange: dashRange,
                     contacts: contacts,
                     limit: max(1, limit)
                 )
@@ -749,6 +772,7 @@ public struct MessageSearchTools: NLAgentTools {
         }
         let contacts = instr.contacts
         let chatDB = self.chatDB
+        let dashRange = Self.dashboardInclusive(dateRange)
         return try await Task.detached(priority: .userInitiated) {
             try chatDB.dbQueue.read { db in
                 // Resolve the chat's participant handles → the same bucket
@@ -762,7 +786,7 @@ public struct MessageSearchTools: NLAgentTools {
                 guard !memberKeys.isEmpty else { return [] }
                 return try DashboardLoader.loadTopContacts(
                     db: db,
-                    dateRange: dateRange,
+                    dateRange: dashRange,
                     contacts: contacts,
                     limit: max(1, limit),
                     restrictToContactKeys: memberKeys
@@ -802,11 +826,12 @@ public struct MessageSearchTools: NLAgentTools {
     ) async throws -> [DashboardStats.GroupStat] {
         let contacts = instr.contacts
         let chatDB = self.chatDB
+        let dashRange = Self.dashboardInclusive(dateRange)
         return try await Task.detached(priority: .userInitiated) {
             try chatDB.dbQueue.read { db in
                 try DashboardLoader.loadTopGroups(
                     db: db,
-                    dateRange: dateRange,
+                    dateRange: dashRange,
                     contacts: contacts,
                     limit: max(1, limit)
                 )
@@ -829,7 +854,10 @@ public struct MessageSearchTools: NLAgentTools {
                 }
             }.value
         }
-        let range = dateRange!
+        // `dateClause` keeps the dashboard's INCLUSIVE upper-bound contract
+        // (cutoff = upper + 1 ns); our range carries the engines' EXCLUSIVE
+        // end instant — convert at this boundary (see `dashboardInclusive`).
+        let range = Self.dashboardInclusive(dateRange)!
         return try await Task.detached(priority: .userInitiated) { () throws -> DashboardStats.OverviewCounters in
             try chatDB.dbQueue.read { db in
                 let (dateSQL, dateArgs) = DashboardLoader.dateClause(range)
@@ -1252,10 +1280,15 @@ public struct MessageSearchTools: NLAgentTools {
             let hiNS = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
             let loS = MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
             let hiS = MessageDate.secondsSinceMacEpoch(from: range.upperBound)
+            // Half-open `[lo, hi)` like every other date predicate — the
+            // NL range producers put the EXCLUSIVE end instant in
+            // `upperBound` (DateExpression.swift convention), so inclusive
+            // BETWEEN here would hand the next period its first instant
+            // (codex P2 #2 follow-through, 2026-12-08).
             dateClause = """
                 AND (
-                    (m.date > 1000000000000 AND m.date BETWEEN ? AND ?)
-                 OR (m.date <= 1000000000000 AND m.date BETWEEN ? AND ?)
+                    (m.date > 1000000000000 AND m.date >= ? AND m.date < ?)
+                 OR (m.date <= 1000000000000 AND m.date >= ? AND m.date < ?)
                 )
                 """
             whereArgs.append(loNS)
@@ -1395,10 +1428,12 @@ public struct MessageSearchTools: NLAgentTools {
             let hiNS = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
             let loS = MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
             let hiS = MessageDate.secondsSinceMacEpoch(from: range.upperBound)
+            // Half-open `[lo, hi)` — same reasoning as
+            // `readMessagesInChats` above (DateExpression.swift convention).
             dateClause = """
                 AND (
-                    (m.date > 1000000000000 AND m.date BETWEEN ? AND ?)
-                 OR (m.date <= 1000000000000 AND m.date BETWEEN ? AND ?)
+                    (m.date > 1000000000000 AND m.date >= ? AND m.date < ?)
+                 OR (m.date <= 1000000000000 AND m.date >= ? AND m.date < ?)
                 )
                 """
             dateArgs = [loNS, hiNS, loS, hiS]

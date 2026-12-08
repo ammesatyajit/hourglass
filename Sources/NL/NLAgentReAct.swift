@@ -1592,13 +1592,16 @@ public extension NLAgent {
         }
         // Explicit range: "YYYY-MM-DD..YYYY-MM-DD" (optionally with times).
         // Date-only bounds anchor to the LOCAL calendar day (low → 00:00,
-        // high → 23:59:59) so the window matches the `on:`/`before:`/`after:`
-        // operators (Calendar.current) and the UI. INCLUSIVE end (B2): a
-        // date-only upper resolved to its day's 00:00 would silently DROP the
-        // whole final day — "2026-05-01..2026-05-31" once excluded all of
-        // May 31. `resolveBound(asHigh:)` extends a date-only upper to the
-        // last second of that local day; a timestamped bound ("...T14:00:00Z")
-        // carries its own zone and passes straight through.
+        // high → the NEXT day's 00:00) so the window matches the
+        // `on:`/`before:`/`after:` operators (Calendar.current) and the UI.
+        // The upper bound is EXCLUSIVE — the engines render `date < upper`
+        // (DateExpression.swift) — so a date-only upper extended to the next
+        // midnight includes the WHOLE final day (B2: resolved to its own
+        // 00:00 it once dropped all of May 31 from "2026-05-01..2026-05-31";
+        // resolved to 23:59:59 it dropped the final second under `<` —
+        // codex P2 #2, 2026-12-08). A timestamped bound ("...T14:00:00Z")
+        // carries its own zone, passes straight through, and is likewise
+        // exclusive — the named instant itself is out.
         let parts = trimmed.components(separatedBy: "..")
         if parts.count == 2 {
             let loStr = parts[0].trimmingCharacters(in: .whitespaces)
@@ -1610,7 +1613,7 @@ public extension NLAgent {
             }
         }
         // Bare SINGLE date "YYYY-MM-DD" → that whole LOCAL calendar day
-        // [00:00..23:59:59]. Anchored at Calendar.current (not UTC) so
+        // [00:00, next day's 00:00). Anchored at Calendar.current (not UTC) so
         // "on june 14" means the user's June 14, matching the operators/UI.
         // Without this path a single date fell through to nil (NO date filter)
         // → counted ALL messages (observed B2 bug: in:"2026-06-14" → 544,105
@@ -1639,21 +1642,30 @@ public extension NLAgent {
         return Calendar.current.date(from: comps)
     }
 
-    /// Last instant (00:00 of the NEXT local day, minus one second) of the
-    /// LOCAL calendar day named by a date-only string. DST-safe: derived by
-    /// adding one calendar day then subtracting a second, so a 23- or 25-hour
-    /// day resolves correctly instead of a naive +86399s.
+    /// EXCLUSIVE end (the NEXT local day's first instant) of the LOCAL
+    /// calendar day named by a date-only string. Every range this file
+    /// produces follows the engines' half-open convention — the consumers
+    /// render `date < upper` (DateExpression.swift header) — so the next
+    /// midnight includes ALL of the named day, through 23:59:59.999…
+    /// The previous "last second of the day" form (next midnight − 1 s)
+    /// was built for the engines' old inclusive BETWEEN; under `<` it
+    /// dropped a row stamped exactly 23:59:59 — and under BETWEEN it had
+    /// always silently dropped the final second's sub-second tail (codex
+    /// P2 #2, 2026-12-08). DST-safe via `dateInterval(of: .day)` — its
+    /// `end` is the next day's genuine first instant even when a DST jump
+    /// skips midnight (day-addition overshoots by an hour in those zones).
     static func localDayEnd(_ dateOnly: String) -> Date? {
         guard let start = localDayStart(dateOnly),
-              let next = Calendar.current.date(byAdding: .day, value: 1, to: start) else {
+              let interval = Calendar.current.dateInterval(of: .day, for: start) else {
             return nil
         }
-        return next.addingTimeInterval(-1)
+        return interval.end
     }
 
     /// Resolve one boundary of a date range. A date-only string anchors to the
-    /// LOCAL calendar-day boundary — start for a low bound, end-of-day for a
-    /// high bound. A timestamped string carries its own zone and is parsed
+    /// LOCAL calendar-day boundary — the day's first instant for a low bound,
+    /// the NEXT day's first instant (exclusive, see `localDayEnd`) for a high
+    /// bound. A timestamped string carries its own zone and is parsed
     /// verbatim by `parseISODate`.
     private static func resolveBound(_ s: String, asHigh: Bool) -> Date? {
         let isDateOnly = s.count == 10 && !s.contains("T") && !s.contains(":")

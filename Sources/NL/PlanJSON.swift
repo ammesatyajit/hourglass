@@ -70,6 +70,16 @@ public struct PlanJSON: Codable, Sendable, Equatable {
         /// Convert this abstract window to a concrete date range anchored
         /// at `now`. Returns nil for `all_time` (the SQL search engine
         /// interprets a nil range as "no date filter").
+        ///
+        /// The upper bound is EXCLUSIVE by the engines' convention
+        /// (`date < upper` — see DateExpression.swift): a calendar window
+        /// ends at the NEXT period's first instant, so e.g. `yesterday`
+        /// covers through 23:59:59.999… The previous `period start − 1 s`
+        /// uppers were built for inclusive BETWEEN and lost the final
+        /// second under `<` (codex P2 #2, 2026-12-08). `ClosedRange` is
+        /// just the carrier. The inclusive-contract DashboardLoader paths
+        /// convert at the delegation boundary (`Tools.swift`,
+        /// `dashboardInclusive(_:)`).
         public func toDateRange(now: Date) -> ClosedRange<Date>? {
             let cal = Calendar(identifier: .gregorian)
             switch self {
@@ -88,21 +98,21 @@ public struct PlanJSON: Codable, Sendable, Equatable {
             case .yesterday:
                 let startToday = cal.startOfDay(for: now)
                 guard let startY = cal.date(byAdding: .day, value: -1, to: startToday) else { return nil }
-                return startY...startToday.addingTimeInterval(-1)
+                return startY...startToday
             case .thisWeek:
                 guard let wk = cal.dateInterval(of: .weekOfYear, for: now) else { return nil }
                 return wk.start...now
             case .lastWeek:
                 guard let wk = cal.dateInterval(of: .weekOfYear, for: now),
                       let prev = cal.date(byAdding: .weekOfYear, value: -1, to: wk.start) else { return nil }
-                return prev...wk.start.addingTimeInterval(-1)
+                return prev...wk.start
             case .thisMonth:
                 guard let mo = cal.dateInterval(of: .month, for: now) else { return nil }
                 return mo.start...now
             case .lastMonth:
                 guard let mo = cal.dateInterval(of: .month, for: now),
                       let prev = cal.date(byAdding: .month, value: -1, to: mo.start) else { return nil }
-                return prev...mo.start.addingTimeInterval(-1)
+                return prev...mo.start
             }
         }
 

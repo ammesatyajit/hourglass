@@ -449,12 +449,15 @@ final class NLAgentReActTests: XCTestCase {
         )
         XCTAssertNotNil(range)
         // Date-only bounds anchor to the LOCAL calendar day (Calendar.current),
-        // not UTC: low → 00:00 Jan 1, high → 23:59:59 Dec 31. This matches the
-        // `on:`/`before:`/`after:` operators and the UI.
+        // not UTC: low → 00:00 Jan 1, high → the EXCLUSIVE end of Dec 31 (the
+        // next day's first instant — the engines render `date < upper`, so
+        // this keeps every instant of Dec 31 including 23:59:59.x, which the
+        // old `−1 s` inclusive form lost; codex P2 #2, 2026-12-08). This
+        // matches the `on:`/`before:`/`after:` operators and the UI.
         let cal = Calendar.current
         let jan1 = cal.date(from: DateComponents(year: 2026, month: 1, day: 1))!
         let dec31Start = cal.date(from: DateComponents(year: 2026, month: 12, day: 31))!
-        let dec31End = cal.date(byAdding: .day, value: 1, to: dec31Start)!.addingTimeInterval(-1)
+        let dec31End = cal.dateInterval(of: .day, for: dec31Start)!.end
         XCTAssertEqual(range!.lowerBound, jan1)
         XCTAssertEqual(range!.upperBound, dec31End)
     }
@@ -469,7 +472,10 @@ final class NLAgentReActTests: XCTestCase {
         XCTAssertNotNil(range)
         let cal = Calendar.current
         let start = cal.date(from: DateComponents(year: 2026, month: 6, day: 14))!
-        let end = cal.date(byAdding: .day, value: 1, to: start)!.addingTimeInterval(-1)
+        // Upper bound = the NEXT local day's first instant, EXCLUSIVE under
+        // the engines' `date < upper` — identical to the keyword engine's
+        // `on:2026-06-14` day range (DateParser.dayRange).
+        let end = cal.dateInterval(of: .day, for: start)!.end
         XCTAssertEqual(range!.lowerBound, start)
         XCTAssertEqual(range!.upperBound, end)
         // On any non-UTC machine the local anchor differs from the UTC anchor
