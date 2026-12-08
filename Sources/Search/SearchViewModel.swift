@@ -181,10 +181,15 @@ public final class SearchViewModel {
     /// the same capped cost as a live search — everything is reachable
     /// without any single scan ambushing the UI.
     public func loadOlderResults() async {
-        // Re-sync with the on-disk database BEFORE capturing any engine:
-        // a restore between pages must not let page N+1 read the old,
-        // unlinked handle.
-        reopenIfDisplaced()
+        // Re-sync with the on-disk database BEFORE anything else. The
+        // loaded pages belong to the handle that produced them; if the
+        // file was replaced, they cannot be EXTENDED — the keyset boundary
+        // and the ROWID dedupe below would splice two databases into one
+        // list. Restart the query from page one on the fresh handle.
+        if reopenIfDisplaced() {
+            await search()
+            return
+        }
         guard canLoadOlder, !isLoadingOlder, !isSearching,
               let cursor = olderPageCursor,
               let instrEngine else { return }
@@ -199,17 +204,34 @@ public final class SearchViewModel {
         let range = dateRange
 
         // Never reuse page one's engine decision (Codex review of the
-        // source-fingerprint fix): the mirror can go stale BETWEEN pages
-        // (in-place restore), and a reused `usingIndex` would join old
-        // mirror bodies to current chat membership without consulting the
-        // verifier. Re-run the same freshness + identity gate `search()`
-        // uses; engine parity makes an INSTR continuation content-identical
-        // for the remaining pages.
+        // source-fingerprint fix): the mirror can go stale BETWEEN pages,
+        // and a reused `usingIndex` would join old mirror bodies to current
+        // chat membership without consulting the verifier. Re-run the same
+        // freshness + identity gate `search()` uses. `behind`/`missing` are
+        // benign (new rows arrived; same database) — engine parity makes an
+        // INSTR continuation content-identical there. `stale` means the
+        // SOURCE CONTENT changed in place (restore without a file swap):
+        // the loaded pages describe a database that no longer exists, so
+        // restart from page one rather than extend them.
         let useFTS: Bool
         if let store = indexStore, let chatDB = database {
             switch (try? store.freshness(against: chatDB)) ?? .missing {
-            case .ready:                    useFTS = true
-            case .behind, .missing, .stale: useFTS = false
+            case .ready:
+                useFTS = true
+            case .stale:
+                if usingIndex {
+                    // Mirror-sourced pages over a source that changed in
+                    // place: restart. (INSTR-sourced pages stay extendable
+                    // — they are consistent with this handle regardless of
+                    // mirror health, and a stale mirror can take minutes
+                    // to rebuild; restarting every page would break the
+                    // infinite scroll for that whole window.)
+                    await search()
+                    return
+                }
+                useFTS = false
+            case .behind, .missing:
+                useFTS = false
             }
         } else {
             useFTS = false
@@ -324,6 +346,15 @@ public final class SearchViewModel {
             return false
         }
         nlBarLogger.notice("reopenIfDisplaced: chat.db replaced on disk — reopening handle + engines")
+        // Invalidate ALL in-flight work against the old handle: a search
+        // mid-hydration on the dead database must neither publish its
+        // results (generation bump) nor keep burning CPU (cancel). Loaded
+        // pages are old-handle data too — disarm the infinite scroll so
+        // pagination can't splice replacement rows onto them (the next
+        // search() repopulates from the fresh handle).
+        searchGeneration += 1
+        activeSearchTask?.cancel()
+        canLoadOlder = false
         self.instrEngine = MessageSearch(database: fresh, contacts: resolvedContacts)
         if let store = indexStore {
             self.ftsEngine = FTSSearcher(store: store, chatDB: fresh, contacts: resolvedContacts)
@@ -683,6 +714,12 @@ public final class SearchViewModel {
     public func search() async {
         debounceTask?.cancel()
         activeSearchTask?.cancel()
+        // Reopen BEFORE binding any engine: a restored/renamed chat.db
+        // leaves the open handle reading the old unlinked file, and the
+        // `guard let instrEngine` below captures whichever engine exists
+        // at this line — binding first would run the whole search
+        // (including the INSTR fallback) against the dead handle.
+        reopenIfDisplaced()
         guard let instrEngine else { return }
 
         searchGeneration += 1
@@ -715,11 +752,6 @@ public final class SearchViewModel {
         // carries the EXISTING error banner naming the bad value, rather
         // than looking like "no matches". Date parsing needs no contacts.
         let invalidDateTokens = MessageSearch.parseQuery(phrase).invalidDateTokens
-        // A restored/renamed chat.db leaves the open handle reading the old
-        // unlinked file; reopen first so the engines and the identity check
-        // below see the database actually on disk.
-        reopenIfDisplaced()
-
         // Decide which engine to use. Cheap (microsecond) freshness check.
         let useFTS: Bool
         if let store = indexStore, let chatDB = database {

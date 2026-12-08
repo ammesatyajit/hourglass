@@ -300,13 +300,43 @@ public struct FTSSearcher: Sendable {
         if let candidateLimit { args.append(candidateLimit) }
 
         let indexPath = store.url.path
+        var mirrorTrusted = true
         let rows: [Row] = try chatDB.dbQueue.writeWithoutTransaction { db in
             try db.execute(
                 sql: "ATTACH DATABASE ? AS idx",
                 arguments: [indexPath]
             )
             defer { try? db.execute(sql: "DETACH DATABASE idx") }
-            return try Row.fetchAll(db, sql: selectSQL, arguments: StatementArguments(args))
+            // Identity gate INSIDE the same transaction as the SELECT:
+            // SQLite gives one snapshot across main + attached schemas, so
+            // the verdict is about exactly the rows served — a replacement
+            // landing after the view model's freshness check (or between
+            // any two statements here) cannot splice old mirror bodies
+            // onto new chat membership. ATTACH/DETACH must stay OUTSIDE
+            // the transaction (SQLite forbids them inside one).
+            var fetched: [Row] = []
+            try db.inTransaction(.deferred) {
+                guard try IndexStore.verifyAttachedSourceIdentity(db) else {
+                    mirrorTrusted = false
+                    return .commit
+                }
+                fetched = try Row.fetchAll(
+                    db, sql: selectSQL, arguments: StatementArguments(args)
+                )
+                return .commit
+            }
+            return fetched
+        }
+        if !mirrorTrusted {
+            // The mirror does not match this connection's source snapshot
+            // (mid-rebuild, or the source changed under us). Serve from the
+            // source directly — same results contract, no mirror rows.
+            let fallback = MessageSearch(database: chatDB, contacts: contacts)
+            return try fallback.search(
+                phrase: phrase, person: person, dateRange: dateRange,
+                limit: limit, now: now, caseSensitive: caseSensitive,
+                order: order
+            )
         }
 
         // Materialize Result rows. Same body refinement + person check the
@@ -574,7 +604,22 @@ public struct FTSSearcher: Sendable {
         return try chatDB.dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "ATTACH DATABASE ? AS idx", arguments: [indexPath])
             defer { try? db.execute(sql: "DETACH DATABASE idx") }
-            return try Int.fetchOne(db, sql: sql, arguments: StatementArguments(args)) ?? 0
+            // Same in-transaction identity gate as `search` — a count that
+            // joins mirror rows to source chats across a replacement would
+            // be just as wrong as served rows. `nil` = "fall back to the
+            // materialized path", which re-runs the gate or INSTR.
+            var count: Int?
+            try db.inTransaction(.deferred) {
+                guard try IndexStore.verifyAttachedSourceIdentity(db) else {
+                    count = nil
+                    return .commit
+                }
+                count = try Int.fetchOne(
+                    db, sql: sql, arguments: StatementArguments(args)
+                ) ?? 0
+                return .commit
+            }
+            return count
         }
     }
 

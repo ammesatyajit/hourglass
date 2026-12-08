@@ -70,22 +70,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Lazy NL search agent. Built only when AI Search is first used so
     /// ordinary app startup does not initialize even the small router.
     private var _nlAgent: NLAgent?
+    /// The chat.db handle `_nlAgent`'s tools were built over. The cache is
+    /// valid only while this IS the view model's current handle — the
+    /// handle can be swapped by ANY caller of `reopenIfDisplaced()` (the
+    /// keyword search runs it per keystroke), not just by this getter, so
+    /// a mere "was it displaced just now?" check is not enough (Codex
+    /// round 2 #2: keyword search reopens first, then the getter's
+    /// displacement check passes while the cached tools still own the
+    /// unlinked handle).
+    private weak var _nlAgentDatabase: ChatDatabase?
+
+    /// Drop the cached NL agent + VM when the shared chat.db handle they
+    /// were built over is no longer the view model's current handle.
+    /// Also runs the displacement reopen itself so a cold Ask path reopens
+    /// even when keyword search hasn't run.
+    private func invalidateNLAgentIfHandleChanged() {
+        viewModel.reopenIfDisplaced()
+        guard _nlAgent != nil else { return }
+        if _nlAgentDatabase !== viewModel.database {
+            nlBarLogger.notice("NL cache: chat.db handle changed — dropping cached agent/VM")
+            _nlAgent = nil
+            _nlSearchViewModel = nil
+            _nlAgentDatabase = nil
+        }
+    }
+
     var nlAgent: NLAgent? {
         // Need the chat.db handle from the existing search view model.
         // If FDA is denied / setup failed, return nil — the NL bar then
         // shows a setup-needed state via its runtimeNotReadyReason path.
+        invalidateNLAgentIfHandleChanged()
         if let cached = _nlAgent {
-            // The cached agent's tools hold engine references bound to a
-            // specific chat.db handle. If the file was replaced on disk
-            // (restore from backup), rebuild the agent over the reopened
-            // handle instead of letting it serve the unlinked database.
-            if viewModel.reopenIfDisplaced() {
-                nlBarLogger.notice("nlAgent getter: chat.db replaced — rebuilding agent over fresh handle")
-                _nlAgent = nil
-            } else {
-                nlBarLogger.debug("nlAgent getter: returning cached agent")
-                return cached
-            }
+            nlBarLogger.debug("nlAgent getter: returning cached agent")
+            return cached
         }
         // If the init-time open failed (FDA wasn't ready then, but is
         // now — common race when the user grants FDA between rebuilds),
@@ -108,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         nlBarLogger.info("nlAgent getter: BUILT agent (runtime=\(String(describing: type(of: runtime)), privacy: .public))")
         let agent = NLAgent(runtime: runtime, tools: tools)
         _nlAgent = agent
+        _nlAgentDatabase = chatDB
         return agent
     }
 
@@ -141,6 +159,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// agent setup happens.
     private var _nlSearchViewModel: NLSearchViewModel?
     var nlSearchViewModel: NLSearchViewModel? {
+        // Same rebind check as `nlAgent`: callers reach the cached VM
+        // WITHOUT going through the agent getter, so the handle check must
+        // run here too or Ask submissions keep using tools bound to a
+        // replaced database.
+        invalidateNLAgentIfHandleChanged()
         if let cached = _nlSearchViewModel {
             nlBarLogger.debug("nlSearchViewModel getter: returning cached VM")
             return cached

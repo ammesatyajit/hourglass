@@ -58,7 +58,7 @@ public final class ChatDatabase: @unchecked Sendable {
     /// SQLite keeps reading the ORIGINAL file even after something renames
     /// a different database over its path; comparing against a fresh stat
     /// detects that displacement (`isDisplaced`).
-    private let openedIdentity: (device: Int, inode: Int)?
+    private let openedIdentity: (device: UInt64, inode: UInt64)?
 
     /// Default location of the user's chat.db.
     public static var defaultURL: URL {
@@ -122,13 +122,20 @@ public final class ChatDatabase: @unchecked Sendable {
 
     // MARK: - File displacement
 
-    /// (device, inode) of `url` right now, or nil if it can't be statted.
-    private static func fileIdentity(atPath path: String) -> (device: Int, inode: Int)? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let inode = attrs[.systemFileNumber] as? Int
-        else { return nil }
-        let device = (attrs[.deviceIdentifier] as? NSNumber)?.intValue ?? 0
-        return (device, inode)
+    /// (device, inode) of the file at `path` right now, or nil if it can't
+    /// be statted. POSIX `stat`, deliberately NOT
+    /// `FileManager.attributesOfItem`: `stat` follows symlinks (a chat.db
+    /// reached through a link must be identified by its TARGET — replacing
+    /// the target behind an unchanged link is still a replacement), and it
+    /// reliably reports `st_dev` where Foundation's `.deviceIdentifier`
+    /// can come back nil.
+    private static func fileIdentity(atPath path: String) -> (device: UInt64, inode: UInt64)? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        // dev_t is a SIGNED 32-bit value on Darwin — bit-pattern convert
+        // rather than range-convert so an exotic negative device ID can't
+        // trap.
+        return (UInt64(bitPattern: Int64(st.st_dev)), st.st_ino)
     }
 
     /// True when the file now at `url` is not the file this handle has

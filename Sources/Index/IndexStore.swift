@@ -110,6 +110,13 @@ public final class IndexStore: @unchecked Sendable {
         /// sync tick. `nil` when the fingerprint was vacuous.
         let verifiedLow: SourceIdentityFingerprint.Point?
         let verifiedHigh: SourceIdentityFingerprint.Point?
+        /// Lowest mirrored ROWID at verification time. A warm positive is
+        /// additionally re-validated against the source's lowest
+        /// INGEST-ELIGIBLE ROWID: endpoint GUIDs survive a restore that
+        /// adds rows BELOW the anchor, but those rows are unreachable by
+        /// the ROWID-keyed catch-up, so the warm gate must notice them
+        /// (Codex round 2 #5).
+        let mirrorMinROWID: Int64?
     }
 
     /// Default location of the index file. Lives in Application Support so it
@@ -422,12 +429,20 @@ extension IndexStore {
     public func freshness(against chatDB: ChatDatabase) throws -> Freshness {
         let last = try lastIndexedROWID()
         if last == 0 { return .missing }
-        let live = try chatDB.maxMessageRowID()
-        if try !verifySourceIdentity(
-            source: chatDB.dbQueue, liveMax: live, lastIndexed: last
-        ) {
-            return .stale
+        // MAX(ROWID) and the identity probes share ONE read transaction:
+        // read separately, a rollback landing between them yields a verdict
+        // about a max that no longer exists (Codex round 2 #4 — transient
+        // `.ready` at checkpoint 206 / live max 205).
+        var live: Int64 = 0
+        let verified = try chatDB.dbQueue.read { db -> Bool in
+            live = try Int64.fetchOne(
+                db, sql: "SELECT MAX(ROWID) FROM message"
+            ) ?? 0
+            return try verifySourceIdentity(
+                sourceConnection: db, liveMax: live, lastIndexed: last
+            )
         }
+        if !verified { return .stale }
         if last >= live { return .ready }
         return .behind(rowsToCatchUp: live - last)
     }
@@ -625,19 +640,27 @@ extension IndexStore {
             if let cached, cached.lastIndexed == lastIndexed {
                 if cached.verdict, liveMax >= cached.liveMax {
                     // Re-validate the cached positive at BOTH verified
-                    // points: the source must still hold the anchor and
-                    // checkpoint GUIDs it was verified with. Two point
-                    // lookups. A vacuous fingerprint has nothing to
-                    // re-validate (and nothing a replacement could
-                    // contradict). On any miss or mismatch, fall through
-                    // to the full probe set — a legitimately deleted row
+                    // points — the source must still hold the anchor and
+                    // checkpoint GUIDs it was verified with — AND at the
+                    // low BOUNDARY: a restore that adds rows below the
+                    // mirror's lowest ROWID leaves both endpoint samples
+                    // intact while making those rows unreachable forever.
+                    // Three point lookups. A vacuous fingerprint has no
+                    // GUIDs to re-validate, but the boundary check still
+                    // applies. On any miss or mismatch, fall through to
+                    // the full probe set — a legitimately deleted row
                     // walks to its surviving neighbor there instead of
                     // invalidating.
-                    if cached.verifiedLow == nil, cached.verifiedHigh == nil {
-                        return true
-                    }
                     var revalidated = true
-                    if let low = cached.verifiedLow,
+                    if let mirrorMin = cached.mirrorMinROWID,
+                       let sourceMin = try Int64.fetchOne(db, sql: """
+                           SELECT ROWID FROM message WHERE date IS NOT NULL
+                           ORDER BY ROWID ASC LIMIT 1
+                           """),
+                       sourceMin < mirrorMin {
+                        revalidated = false
+                    }
+                    if revalidated, let low = cached.verifiedLow,
                        try sourceGUID(at: low.rowid) != low.guid {
                         revalidated = false
                     }
@@ -653,21 +676,65 @@ extension IndexStore {
         }
 
         let fingerprint = try sourceIdentityFingerprint()
-        let outcome = try computeSourceIdentityVerdict(
+        let mirrorMin = try dbQueue.read { mirror in
+            try Int64.fetchOne(mirror, sql: "SELECT MIN(rowid) FROM message_meta")
+        }
+        let outcome = try Self.sourceIdentityVerdict(
             fingerprint: fingerprint,
-            sourceConnection: db,
+            mirrorMinROWID: mirrorMin,
             lastIndexed: lastIndexed,
-            liveMax: liveMax
+            liveMax: liveMax,
+            sourceHighestEligible: { boundary in
+                try Self.point(db, sql: """
+                    SELECT ROWID, guid FROM message
+                    WHERE ROWID <= ? AND guid IS NOT NULL AND date IS NOT NULL
+                    ORDER BY ROWID DESC LIMIT 1
+                    """, arguments: [boundary])
+            },
+            sourceLowestEligible: {
+                try Self.point(db, sql: """
+                    SELECT ROWID, guid FROM message
+                    WHERE guid IS NOT NULL AND date IS NOT NULL
+                    ORDER BY ROWID ASC LIMIT 1
+                    """, arguments: [])
+            },
+            sourceMinIngestibleROWID: {
+                try Int64.fetchOne(db, sql: """
+                    SELECT ROWID FROM message WHERE date IS NOT NULL
+                    ORDER BY ROWID ASC LIMIT 1
+                    """)
+            },
+            mirrorGUID: { rowid in
+                try self.dbQueue.read { mirror in
+                    try String.fetchOne(
+                        mirror,
+                        sql: "SELECT guid FROM message_meta WHERE rowid = ?",
+                        arguments: [rowid]
+                    )
+                }
+            }
         )
         verificationLock.lock()
         verificationCache = VerificationSnapshot(
             lastIndexed: lastIndexed, liveMax: liveMax,
             verdict: outcome.verdict,
             verifiedLow: outcome.verifiedLow,
-            verifiedHigh: outcome.verifiedHigh
+            verifiedHigh: outcome.verifiedHigh,
+            mirrorMinROWID: mirrorMin
         )
         verificationLock.unlock()
         return outcome.verdict
+    }
+
+    /// One (ROWID, guid) row from `sql`, or nil.
+    private static func point(
+        _ db: Database, sql: String, arguments: StatementArguments
+    ) throws -> SourceIdentityFingerprint.Point? {
+        guard let row = try Row.fetchOne(db, sql: sql, arguments: arguments),
+              let rowid: Int64 = row["ROWID"],
+              let guid: String = row["guid"]
+        else { return nil }
+        return .init(rowid: rowid, guid: guid)
     }
 
     /// Drop the cached verdict. Called around mirror wipes so a rebuild
@@ -679,7 +746,7 @@ extension IndexStore {
         verificationLock.unlock()
     }
 
-    private struct VerdictOutcome {
+    struct VerdictOutcome {
         let verdict: Bool
         /// The source rows a positive verdict matched (nil on negative
         /// verdicts or a vacuous fingerprint). Cached for the cheap
@@ -690,12 +757,31 @@ extension IndexStore {
         static let stale = VerdictOutcome(verdict: false, verifiedLow: nil, verifiedHigh: nil)
     }
 
-    private func computeSourceIdentityVerdict(
+    /// Connection-agnostic verdict core, shared by the store-level verifier
+    /// (separate mirror and source connections) and the query-time attached
+    /// verifier (ONE connection with the mirror ATTACHed). The logic must
+    /// be identical in both or the two gates would disagree about the same
+    /// state; parameterizing the lookups is what keeps it single-sourced.
+    ///
+    /// Probe eligibility rules:
+    ///   - GUID probes require `guid IS NOT NULL AND date IS NOT NULL` —
+    ///     the ingest's `PendingRow` requires a date, so a dateless GUID
+    ///     row has no mirror row and probing it would demand the
+    ///     impossible (rebuild loop).
+    ///   - The BOUNDARY check (`sourceMinIngestibleROWID` vs the mirror's
+    ///     lowest ROWID) requires only a date — ingest accepts GUID-less
+    ///     dated rows, so a restored GUID-less prefix row is real indexable
+    ///     content the mirror is missing.
+    static func sourceIdentityVerdict(
         fingerprint: SourceIdentityFingerprint,
-        sourceConnection db: Database,
+        mirrorMinROWID: Int64?,
         lastIndexed: Int64,
-        liveMax: Int64
-    ) throws -> VerdictOutcome {
+        liveMax: Int64,
+        sourceHighestEligible: (Int64) throws -> SourceIdentityFingerprint.Point?,
+        sourceLowestEligible: () throws -> SourceIdentityFingerprint.Point?,
+        sourceMinIngestibleROWID: () throws -> Int64?,
+        mirrorGUID: (Int64) throws -> String?
+    ) rethrows -> VerdictOutcome {
         // ROLLBACK: the source's max ROWID fell below what the mirror
         // ingested. Even when the surviving overlap matches (an older copy
         // of the SAME database), the mirror holds rows the source no longer
@@ -707,30 +793,21 @@ extension IndexStore {
         if liveMax < lastIndexed { return .stale }
         if let high = fingerprint.high, liveMax < high.rowid { return .stale }
 
+        // RESTORED PREFIX: indexable source rows BELOW the mirror's lowest
+        // row can only appear via restore/replacement (ROWIDs allocate
+        // upward), and the ROWID-keyed catch-up can never reach them —
+        // without a rebuild they would stay silently unsearchable forever.
+        // Checked before the vacuous shortcut for the same reason as
+        // rollback, and with ingest (date-only) eligibility.
+        if let mirrorMin = mirrorMinROWID,
+           let sourceMin = try sourceMinIngestibleROWID(),
+           sourceMin < mirrorMin {
+            return .stale
+        }
+
         // Nothing mirrored (or nothing attributable) → nothing to contradict.
         guard fingerprint.low != nil || fingerprint.high != nil else {
             return VerdictOutcome(verdict: true, verifiedLow: nil, verifiedHigh: nil)
-        }
-
-        // Probe eligibility matches ingest eligibility (`PendingRow`
-        // requires a non-NULL date): a GUID-bearing row the builder would
-        // skip must not be probed, or the verifier would demand a mirror
-        // row that can never exist and force rebuilds forever.
-        func sourceProbe(_ sql: String, _ arguments: StatementArguments) throws -> SourceIdentityFingerprint.Point? {
-            guard let row = try Row.fetchOne(db, sql: sql, arguments: arguments),
-                  let rowid: Int64 = row["ROWID"],
-                  let guid: String = row["guid"]
-            else { return nil }
-            return .init(rowid: rowid, guid: guid)
-        }
-        func mirrorGUID(at rowid: Int64) throws -> String? {
-            try dbQueue.read { mirror in
-                try String.fetchOne(
-                    mirror,
-                    sql: "SELECT guid FROM message_meta WHERE rowid = ?",
-                    arguments: [rowid]
-                )
-            }
         }
 
         var verifiedHigh: SourceIdentityFingerprint.Point?
@@ -740,16 +817,12 @@ extension IndexStore {
             // — one lookup, direct compare. If the source kept NOTHING at
             // or below the mirror's checkpoint, every mirrored row is
             // unaccounted for → stale.
-            guard let probe = try sourceProbe("""
-                SELECT ROWID, guid FROM message
-                WHERE ROWID <= ? AND guid IS NOT NULL AND date IS NOT NULL
-                ORDER BY ROWID DESC LIMIT 1
-                """, [high.rowid])
+            guard let probe = try sourceHighestEligible(high.rowid)
             else { return .stale }
             if probe.rowid == high.rowid {
                 guard probe.guid == high.guid else { return .stale }
             } else {
-                guard let mirrored = try mirrorGUID(at: probe.rowid),
+                guard let mirrored = try mirrorGUID(probe.rowid),
                       mirrored == probe.guid else { return .stale }
             }
             verifiedHigh = probe
@@ -757,27 +830,21 @@ extension IndexStore {
 
         var verifiedLow: SourceIdentityFingerprint.Point?
         if let low = fingerprint.low {
-            // The source's GLOBALLY lowest eligible row. Three cases:
-            //   - below the mirror's anchor: the source holds rows the
-            //     mirror never ingested and the ROWID-keyed catch-up never
-            //     will (a restore added back a previously-pruned prefix,
-            //     or this is a different database) → stale, rebuild picks
-            //     them up;
+            // The source's GLOBALLY lowest GUID-eligible row. Three cases:
+            //   - below the mirror's GUID anchor: a GUID row where the
+            //     mirror has none (its own minimality says so) →
+            //     divergence → stale;
             //   - at the anchor: GUIDs must match;
             //   - above the anchor: retention pruning moved it upward —
             //     fine, as long as the mirror agrees on whatever survived.
-            guard let probe = try sourceProbe("""
-                SELECT ROWID, guid FROM message
-                WHERE guid IS NOT NULL AND date IS NOT NULL
-                ORDER BY ROWID ASC LIMIT 1
-                """, [])
+            guard let probe = try sourceLowestEligible()
             else { return .stale }
             if probe.rowid < low.rowid {
                 return .stale
             } else if probe.rowid == low.rowid {
                 guard probe.guid == low.guid else { return .stale }
             } else if probe.rowid <= lastIndexed {
-                guard let mirrored = try mirrorGUID(at: probe.rowid),
+                guard let mirrored = try mirrorGUID(probe.rowid),
                       mirrored == probe.guid else { return .stale }
             }
             // probe.rowid > lastIndexed: the source's oldest surviving row
@@ -790,5 +857,80 @@ extension IndexStore {
         return VerdictOutcome(
             verdict: true, verifiedLow: verifiedLow, verifiedHigh: verifiedHigh
         )
+    }
+
+    /// Query-time identity gate over ONE connection where the mirror is
+    /// ATTACHed (schema `idx`) alongside the live chat.db (`main`). Run it
+    /// inside the SAME transaction as the result SELECT that follows: the
+    /// verdict and the served rows are then bound to a single snapshot of
+    /// both databases, which makes every cross-snapshot race (ready verdict
+    /// → replace → SELECT; rollback between MAX read and probes)
+    /// structurally impossible rather than merely narrow. No caching here —
+    /// about six point lookups per query, microseconds against an index the
+    /// query is about to scan anyway. The cached store-level gate remains
+    /// the cheap pre-filter deciding whether to ATTEMPT the mirror path.
+    ///
+    /// Returns false for "do not serve from this mirror" — including a
+    /// zero/absent checkpoint (missing or mid-wipe index).
+    public static func verifyAttachedSourceIdentity(
+        _ db: Database,
+        schema: String = "idx"
+    ) throws -> Bool {
+        let lastIndexed = try Int64.fetchOne(db, sql: """
+            SELECT CAST(value AS INTEGER) FROM \(schema).index_state WHERE key = ?
+            """, arguments: [StateKey.lastIndexedROWID.rawValue]) ?? 0
+        if lastIndexed == 0 { return false }
+        let liveMax = try Int64.fetchOne(
+            db, sql: "SELECT MAX(ROWID) FROM main.message"
+        ) ?? 0
+
+        let fingerprint = SourceIdentityFingerprint(
+            low: try point(db, sql: """
+                SELECT rowid AS ROWID, guid FROM \(schema).message_meta
+                WHERE guid IS NOT NULL ORDER BY rowid ASC LIMIT 1
+                """, arguments: []),
+            high: try point(db, sql: """
+                SELECT rowid AS ROWID, guid FROM \(schema).message_meta
+                WHERE guid IS NOT NULL ORDER BY rowid DESC LIMIT 1
+                """, arguments: [])
+        )
+        let mirrorMin = try Int64.fetchOne(
+            db, sql: "SELECT MIN(rowid) FROM \(schema).message_meta"
+        )
+
+        let outcome = try sourceIdentityVerdict(
+            fingerprint: fingerprint,
+            mirrorMinROWID: mirrorMin,
+            lastIndexed: lastIndexed,
+            liveMax: liveMax,
+            sourceHighestEligible: { boundary in
+                try point(db, sql: """
+                    SELECT ROWID, guid FROM main.message
+                    WHERE ROWID <= ? AND guid IS NOT NULL AND date IS NOT NULL
+                    ORDER BY ROWID DESC LIMIT 1
+                    """, arguments: [boundary])
+            },
+            sourceLowestEligible: {
+                try point(db, sql: """
+                    SELECT ROWID, guid FROM main.message
+                    WHERE guid IS NOT NULL AND date IS NOT NULL
+                    ORDER BY ROWID ASC LIMIT 1
+                    """, arguments: [])
+            },
+            sourceMinIngestibleROWID: {
+                try Int64.fetchOne(db, sql: """
+                    SELECT ROWID FROM main.message WHERE date IS NOT NULL
+                    ORDER BY ROWID ASC LIMIT 1
+                    """)
+            },
+            mirrorGUID: { rowid in
+                try String.fetchOne(
+                    db,
+                    sql: "SELECT guid FROM \(schema).message_meta WHERE rowid = ?",
+                    arguments: [rowid]
+                )
+            }
+        )
+        return outcome.verdict
     }
 }

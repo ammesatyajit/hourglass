@@ -176,14 +176,21 @@ public enum IndexBuilder {
             batch.reserveCapacity(batchSize)
             while let row = try cursor.next() {
                 guard let pr = PendingRow(from: row) else { continue }
-                batch.append(pr)
-                if batch.count >= batchSize {
+                // Flush at ROWID boundaries only: one message emits one row
+                // PER CHAT it joins, and the checkpoint commits WITH the
+                // batch — splitting a message's join rows across batches
+                // would let a crash-recovery resume strictly above a
+                // half-ingested message, freezing it on whichever join
+                // landed in the committed batch (a clean build keeps the
+                // LAST join).
+                if batch.count >= batchSize, batch.last?.rowid != pr.rowid {
                     let (n, maxR) = try writeBatch(batch, store: store, advanceCheckpoint: true)
                     indexed += n
                     maxROWIDSeen = max(maxROWIDSeen, maxR)
                     batch.removeAll(keepingCapacity: true)
                     progress?(IndexProgress(indexed: indexed, total: total))
                 }
+                batch.append(pr)
             }
             if !batch.isEmpty {
                 let (n, maxR) = try writeBatch(batch, store: store, advanceCheckpoint: true)
@@ -313,14 +320,17 @@ public enum IndexBuilder {
             batch.reserveCapacity(batchSize)
             while let row = try cursor.next() {
                 guard let pr = PendingRow(from: row) else { continue }
-                batch.append(pr)
-                if batch.count >= batchSize {
+                // ROWID-boundary flush — same reasoning as buildFullIndex:
+                // never split one message's per-chat join rows across
+                // checkpointed batches.
+                if batch.count >= batchSize, batch.last?.rowid != pr.rowid {
                     let (n, maxR) = try writeBatch(batch, store: store, advanceCheckpoint: true)
                     indexed += n
                     maxROWIDSeen = max(maxROWIDSeen, maxR)
                     batch.removeAll(keepingCapacity: true)
                     progress?(IndexProgress(indexed: indexed, total: toCatchUp))
                 }
+                batch.append(pr)
             }
             if !batch.isEmpty {
                 let (n, maxR) = try writeBatch(batch, store: store, advanceCheckpoint: true)

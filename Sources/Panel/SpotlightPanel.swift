@@ -121,6 +121,16 @@ struct SpotlightPanel: View {
     /// Run the NL agent against the current Ask-mode query. Mirrors
     /// `NLSearchBar`'s submit handler — same path, same agent.
     private func runAskQuery() {
+        // Re-resolve the shared VM on EVERY submit: the app delegate
+        // rebuilds it when the chat.db handle changes (restore from
+        // backup), and this view's @State copy would otherwise keep
+        // submitting to an agent whose tools read the dead handle. Same
+        // instance comes back when nothing changed; when it did change,
+        // carry the typed query over to the replacement VM.
+        if let current = nlSearchViewModelProvider(), current !== nlViewModel {
+            current.query = nlViewModel?.query ?? current.query
+            nlViewModel = current
+        }
         guard let nl = nlViewModel else { return }
         let q = nl.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }

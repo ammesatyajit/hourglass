@@ -2247,6 +2247,194 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         )
     }
 
+    /// Codex round-3 P1 (round 2 #4): the per-QUERY gate. Even when a
+    /// caller has already decided to serve from the mirror (a freshness
+    /// verdict raced an in-place content swap), `FTSSearcher.search` must
+    /// verify identity INSIDE the same transaction as its result SELECT —
+    /// one snapshot across main + attached schemas — and fall back to the
+    /// source when the mirror can't be vouched for. Without it, old mirror
+    /// bodies join the NEW source's chat membership: the exact audit
+    /// symptom (old text under the wrong chat).
+    func testFTSQueryGateRefusesAnInPlaceContentSwap() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        try insertSourceChat(source, chatID: 2, displayName: "Bravo")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha secret plan \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        let fts = FTSSearcher(store: store, chatDB: chatDB, contacts: emptyContacts)
+        XCTAssertEqual(
+            try fts.search(phrase: "alpha secret").count, 6,
+            "baseline: the fresh mirror serves"
+        )
+
+        // In-place swap: same file, same inode — no displacement hint, no
+        // file-level signal. All old rows vanish; new rows reuse the same
+        // ROWIDs under DIFFERENT GUIDs and DIFFERENT chat membership.
+        try source.write { db in
+            try db.execute(sql: "DELETE FROM message")
+            try db.execute(sql: "DELETE FROM chat_message_join")
+            for index in 0..<6 {
+                try db.execute(sql: """
+                    INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id, associated_message_type)
+                    VALUES (?, ?, ?, ?, 0, 101, 0)
+                """, arguments: [
+                    Int64(index + 1), "swapped-\(index + 1)",
+                    "entirely different words \(index)",
+                    MessageDate.nanosecondsSinceMacEpoch(
+                        from: Date(timeIntervalSince1970: 1_700_500_000 + Double(index * 60))
+                    ),
+                ])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join(chat_id, message_id) VALUES (2, ?)",
+                    arguments: [Int64(index + 1)]
+                )
+            }
+        }
+
+        // Worst case: skip every store-level gate and hit the FTS path
+        // directly, as a raced caller would.
+        let served = try fts.search(phrase: "alpha secret")
+        XCTAssertTrue(
+            served.isEmpty,
+            """
+            in-txn gate must refuse the mirror and fall back to the source \
+            (which no longer contains the phrase); served instead: \
+            \(served.map { "\($0.message.body) @chat \($0.message.chatRowID)" })
+            """
+        )
+        // And a phrase the NEW source does contain must come back via the
+        // fallback — correct bodies, correct chats.
+        let fallback = try fts.search(phrase: "entirely different")
+        XCTAssertEqual(fallback.count, 6)
+        XCTAssertTrue(fallback.allSatisfy { $0.message.chatRowID == 2 })
+    }
+
+    /// Codex round-3 (round 2 #5a): the WARM verdict must notice rows
+    /// restored BELOW the mirror's anchor — both cached endpoint GUIDs
+    /// survive that restore, so the warm gate needs the boundary check
+    /// too, not just the endpoint re-probes.
+    func testWarmVerdictCatchesARestoredPrefix() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 4..<12 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        let chatDB = try ChatDatabase(url: sourceURL)
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready, "warm the cache")
+
+        // In-place restore of the pruned prefix: same file, max unchanged,
+        // both verified endpoints untouched.
+        for index in 0..<4 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        XCTAssertEqual(
+            try store.freshness(against: chatDB), .stale,
+            "the warm verdict must re-check the low boundary"
+        )
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 12)
+    }
+
+    /// Codex round-3 (round 2 #5b): ingest accepts a DATED row with a NULL
+    /// GUID, so the restored-prefix boundary check must use date-only
+    /// eligibility — a GUID-less prefix row is real indexable content the
+    /// mirror is missing, invisible to every GUID probe.
+    func testRestoredGUIDlessDatedPrefixRowInvalidates() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 4..<12 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 8)
+
+        // One restored prefix row: no GUID, but dated — the builder WOULD
+        // ingest it, so verification must demand it.
+        try source.write { db in
+            try db.execute(sql: """
+                INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id, associated_message_type)
+                VALUES (4, NULL, 'guidless restored row', ?, 0, 101, 0)
+            """, arguments: [
+                MessageDate.nanosecondsSinceMacEpoch(
+                    from: Date(timeIntervalSince1970: 1_699_999_000)
+                ),
+            ])
+            try db.execute(
+                sql: "INSERT INTO chat_message_join(chat_id, message_id) VALUES (1, 4)"
+            )
+        }
+        XCTAssertEqual(
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .stale,
+            "a dated GUID-less prefix row is indexable content the mirror lacks"
+        )
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.indexedRowCount(), 9,
+            "the rebuild must pick the restored row up"
+        )
+    }
+
+    /// Codex round-3 (round 2 #6): displacement must be judged by the stat
+    /// TARGET — replacing the database behind an unchanged symlink is
+    /// still a replacement.
+    func testChatDatabaseDetectsReplacementBehindASymlink() throws {
+        let (directory, realURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: realURL)
+        try appendSourceRow(
+            source, rowID: 1, chatID: 1, body: "alpha", minuteOffset: 0,
+            isFromMe: false, handleID: 101
+        )
+        let linkURL = directory.appending(path: "link-chat.db")
+        try FileManager.default.createSymbolicLink(
+            at: linkURL, withDestinationURL: realURL
+        )
+
+        let handle = try ChatDatabase(url: linkURL)
+        XCTAssertFalse(handle.isDisplaced())
+
+        removeSourceFile(at: realURL)
+        _ = try makeSourceChatDB(at: realURL)
+        XCTAssertTrue(
+            handle.isDisplaced(),
+            "the link is unchanged but its target is a different file"
+        )
+    }
+
     /// Codex round-2 P1: a rename-over replacement leaves an already-open
     /// chat.db handle reading the unlinked OLD file; the app must be able
     /// to detect the displacement so it can reopen (SearchViewModel does
