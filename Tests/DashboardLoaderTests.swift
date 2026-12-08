@@ -23,6 +23,7 @@
 //
 
 import XCTest
+import GRDB
 @testable import Hourglass
 
 final class DashboardLoaderTests: XCTestCase {
@@ -397,5 +398,201 @@ final class DashboardLoaderTests: XCTestCase {
     /// `dateRange(for: .allTime)` must be nil (no constraint).
     func testDateRangeAllTimeIsUnbounded() {
         XCTAssertNil(DashboardLoader.dateRange(for: .allTime, now: testNow, calendar: calendar))
+    }
+
+    // MARK: - Split-group merging (iMessage re-home)
+
+    /// iMessage re-homes a group (iMessage ↔ SMS/RCS) into a NEW chat row
+    /// with the same display_name. `mergeSplitGroupRows` must fold named
+    /// twins into one entry (summed counts, busiest ROWID canonical) and
+    /// leave unnamed rows alone.
+    func testMergeSplitGroupRowsPureFunction() throws {
+        let rows: [DashboardLoader.SplitGroupRow] = [
+            .init(rowID: 142, displayName: "Hao did this chat start", sent: 100, total: 36_500),
+            .init(rowID: 1419, displayName: "Hao did this chat start", sent: 200, total: 52_600),
+            .init(rowID: 1455, displayName: "Hao did this chat start", sent: 1, total: 991),
+            .init(rowID: 7, displayName: nil, sent: 50, total: 60),
+            .init(rowID: 8, displayName: "", sent: 10, total: 20),
+            .init(rowID: 9, displayName: "   ", sent: 5, total: 10),
+            .init(rowID: 3, displayName: "Other", sent: 1, total: 2),
+        ]
+        let merged = DashboardLoader.mergeSplitGroupRows(rows)
+
+        XCTAssertEqual(merged.count, 5,
+                       "3 named twins fold into 1; nil/empty/whitespace names stay per-ROWID.")
+
+        let hao = try XCTUnwrap(merged.first { $0.displayName == "Hao did this chat start" })
+        XCTAssertEqual(hao.sent, 301, "Sent must sum across all split rows.")
+        XCTAssertEqual(hao.total, 90_091, "Total must sum across all split rows.")
+        XCTAssertEqual(hao.canonicalRowID, 1419,
+                       "The row with the highest own total is canonical (1419: 52.6k).")
+        XCTAssertEqual(hao.memberRowIDs, [142, 1419, 1455])
+
+        // Unnamed rows preserved untouched, one per ROWID.
+        let unnamedIDs = Set(merged.filter {
+            ($0.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.map(\.canonicalRowID))
+        XCTAssertEqual(unnamedIDs, [7, 8, 9])
+    }
+
+    /// Build a throwaway chat.db with a re-homed named group (two chat
+    /// rows, same display_name) plus two unnamed groups, for end-to-end
+    /// checks of `loadTopGroups` and `loadGroupSeries`.
+    ///
+    /// Shape:
+    ///   - chat 10 "Trip Planning" (iMessage era): 2 sent + 3 received,
+    ///     all on day D1
+    ///   - chat 11 "Trip Planning" (SMS era):      3 sent + 4 received,
+    ///     1 sent + 2 received on D1, 2 sent + 2 received on D2 (= D1+7d)
+    ///     → higher total (7 > 5) → canonical ROWID
+    ///   - chats 20/21: unnamed groups, 1 sent each → must stay separate
+    private func makeSplitGroupDatabase() throws -> ChatDatabase {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hourglass-split-group-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("chat.db")
+
+        // Base timestamp in Mac-absolute NANOseconds (modern rows): same
+        // family as the shared fixture's RECENT rows. Hour offsets keep
+        // same-day rows on one local day in any fixed-offset timezone;
+        // the +7d block is a different day everywhere.
+        let d1: Int64 = 800_366_400_000_000_000
+        let hour: Int64 = 3_600_000_000_000
+        let d2 = d1 + 7 * 24 * hour
+
+        let dq = try DatabaseQueue(path: url.path)
+        try dq.write { db in
+            try db.execute(sql: """
+                CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT NOT NULL);
+                CREATE TABLE chat (
+                    ROWID INTEGER PRIMARY KEY, guid TEXT, style INTEGER,
+                    display_name TEXT, properties BLOB
+                );
+                CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+                CREATE TABLE message (
+                    ROWID INTEGER PRIMARY KEY,
+                    handle_id INTEGER,
+                    is_from_me INTEGER NOT NULL DEFAULT 0,
+                    date INTEGER,
+                    associated_message_type INTEGER DEFAULT 0
+                );
+                CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+                CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT);
+                """)
+
+            try db.execute(sql: """
+                INSERT INTO handle (ROWID, id) VALUES (1, '+15550001111');
+                INSERT INTO handle (ROWID, id) VALUES (2, '+15550002222');
+
+                INSERT INTO chat (ROWID, guid, style, display_name) VALUES
+                    (10, 'iMessage;+;trip1', 43, 'Trip Planning'),
+                    (11, 'SMS;+;trip2',      43, 'Trip Planning'),
+                    (20, 'iMessage;+;anon1', 43, NULL),
+                    (21, 'iMessage;+;anon2', 43, '');
+
+                INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
+                    (10, 1), (11, 1), (11, 2), (20, 1), (21, 1);
+                """)
+
+            // (rowid, chat, is_from_me, handle, date)
+            let messages: [(Int64, Int64, Int, Int64?, Int64)] = [
+                // chat 10 — 2 sent + 3 received, all day D1
+                (1001, 10, 1, nil, d1),
+                (1002, 10, 1, nil, d1 + hour),
+                (1003, 10, 0, 1, d1 + 2 * hour),
+                (1004, 10, 0, 1, d1 + 3 * hour),
+                (1005, 10, 0, 1, d1 + 4 * hour),
+                // chat 11 — 1 sent + 2 received on D1
+                (1011, 11, 1, nil, d1 + 5 * hour),
+                (1012, 11, 0, 1, d1 + 6 * hour),
+                (1013, 11, 0, 2, d1 + 7 * hour),
+                // chat 11 — 2 sent + 2 received on D2
+                (1014, 11, 1, nil, d2),
+                (1015, 11, 1, nil, d2 + hour),
+                (1016, 11, 0, 1, d2 + 2 * hour),
+                (1017, 11, 0, 2, d2 + 3 * hour),
+                // unnamed groups — 1 sent each (must pass HAVING sent > 0)
+                (1020, 20, 1, nil, d1),
+                (1021, 21, 1, nil, d1),
+            ]
+            for (rowID, chatID, isFromMe, handleID, date) in messages {
+                try db.execute(
+                    sql: """
+                        INSERT INTO message (ROWID, handle_id, is_from_me, date)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                    arguments: [rowID, handleID, isFromMe, date]
+                )
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)",
+                    arguments: [chatID, rowID]
+                )
+            }
+        }
+        try dq.close()
+        return try ChatDatabase(url: url)
+    }
+
+    /// End-to-end: `loadTopGroups` must show ONE "Trip Planning" row with
+    /// summed counts, keyed to the busier chat row, while the two unnamed
+    /// groups stay separate.
+    func testTopGroupsMergeReHomedSplitRows() throws {
+        let db = try makeSplitGroupDatabase()
+        let stats = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopGroups(
+                db: sqlDb,
+                dateRange: nil,
+                contacts: emptyContacts,
+                limit: 50
+            )
+        }
+
+        XCTAssertEqual(stats.count, 3,
+                       "Two 'Trip Planning' rows merge; two unnamed groups stay separate.")
+
+        let trip = try XCTUnwrap(stats.first { $0.displayName == "Trip Planning" })
+        XCTAssertEqual(trip.sentByYou, 5, "2 (chat 10) + 3 (chat 11) sent.")
+        XCTAssertEqual(trip.total, 12, "5 (chat 10) + 7 (chat 11) messages.")
+        XCTAssertEqual(trip.chatRowID, 11,
+                       "Canonical ROWID = the split row with the higher total (7 > 5).")
+        XCTAssertEqual(Set(trip.participantHandles), ["+15550001111", "+15550002222"],
+                       "Participants/share handles come from the canonical chat row.")
+        XCTAssertEqual(stats.first?.displayName, "Trip Planning",
+                       "Merged group (sent 5) must outrank the unnamed singles (sent 1).")
+
+        let unnamedIDs = Set(stats.filter { $0.displayName != "Trip Planning" }.map(\.chatRowID))
+        XCTAssertEqual(unnamedIDs, [20, 21],
+                       "Unnamed groups must NOT merge, even with identical members.")
+    }
+
+    /// End-to-end: `loadGroupSeries` (the all-time-aggregate feedstock)
+    /// must fold the re-homed rows into ONE series with day-wise summed
+    /// counts — otherwise the steady-state recompute would resurrect the
+    /// duplicate right after the SQL snapshot merged it.
+    func testGroupSeriesMergeReHomedSplitRows() throws {
+        let db = try makeSplitGroupDatabase()
+        // `loadGroupSeries` buckets days via SQL 'localtime'; pass the
+        // machine-local calendar so both sides agree (same contract as
+        // the production caller).
+        let series = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadGroupSeries(
+                db: sqlDb,
+                contacts: emptyContacts,
+                calendar: .current
+            )
+        }
+
+        XCTAssertEqual(series.count, 3, "One merged named series + two unnamed.")
+
+        let trip = try XCTUnwrap(series.first { $0.displayName == "Trip Planning" })
+        XCTAssertEqual(trip.chatRowID, 11, "Canonical ROWID = busier split row.")
+        XCTAssertEqual(trip.days.count, 2, "D1 (both rows) + D2 (chat 11 only).")
+        // D1: chat 10 (2 sent + 3 recv) + chat 11 (1 sent + 2 recv) — the
+        // same local day must be SUMMED across member rows, not duplicated.
+        XCTAssertEqual(trip.days[0].sent, 3)
+        XCTAssertEqual(trip.days[0].received, 5)
+        // D2: chat 11 only.
+        XCTAssertEqual(trip.days[1].sent, 2)
+        XCTAssertEqual(trip.days[1].received, 2)
     }
 }

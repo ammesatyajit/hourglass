@@ -491,8 +491,73 @@ public enum DashboardLoader {
 
     // MARK: - Top groups
 
+    /// One pre-merge `chat` row aggregate — the raw shape `loadTopGroups`
+    /// and `loadGroupSeries` feed into `mergeSplitGroupRows`.
+    struct SplitGroupRow: Equatable {
+        let rowID: Int64
+        let displayName: String?  // raw chat.display_name (nil/"" = unnamed)
+        let sent: Int
+        let total: Int
+    }
+
+    /// One logical group after re-home merging.
+    struct MergedGroupRow: Equatable {
+        /// ROWID of the busiest member row (highest own `total`). All
+        /// per-ROWID lookups — participants, group photo, share handles —
+        /// key off this.
+        var canonicalRowID: Int64
+        /// The canonical member's OWN total (not the merged sum) — kept so
+        /// a later member can win the canonical slot.
+        var canonicalTotal: Int
+        var displayName: String?
+        var sent: Int             // summed across member rows
+        var total: Int            // summed across member rows
+        var memberRowIDs: [Int64] // every chat ROWID folded into this group
+    }
+
+    /// iMessage re-homes a group chat (iMessage ↔ SMS/RCS, e.g. when a
+    /// member goes green-bubble) by creating a NEW `chat` row with the
+    /// same `display_name` — one logical group can span 2-3 ROWIDs, so a
+    /// per-ROWID GROUP BY shows the same named chat twice. Merge rows
+    /// whose trimmed display_name is non-empty and identical; unnamed
+    /// groups are NOT merged (their identity stays per-ROWID — two
+    /// distinct unnamed chats can legitimately share members).
+    ///
+    /// Pure function; input order is preserved (first-seen position wins
+    /// for a merged group), so callers re-sort afterwards.
+    static func mergeSplitGroupRows(_ rows: [SplitGroupRow]) -> [MergedGroupRow] {
+        var out: [MergedGroupRow] = []
+        out.reserveCapacity(rows.count)
+        var indexByName: [String: Int] = [:]
+        for row in rows {
+            let trimmed = row.displayName?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmed.isEmpty, let idx = indexByName[trimmed] {
+                out[idx].sent += row.sent
+                out[idx].total += row.total
+                out[idx].memberRowIDs.append(row.rowID)
+                if row.total > out[idx].canonicalTotal {
+                    out[idx].canonicalRowID = row.rowID
+                    out[idx].canonicalTotal = row.total
+                }
+                continue
+            }
+            if !trimmed.isEmpty { indexByName[trimmed] = out.count }
+            out.append(MergedGroupRow(
+                canonicalRowID: row.rowID,
+                canonicalTotal: row.total,
+                displayName: row.displayName,
+                sent: row.sent,
+                total: row.total,
+                memberRowIDs: [row.rowID]
+            ))
+        }
+        return out
+    }
+
     /// "Group chats you text the most" — ranked by your-sent count in the
-    /// window. Limited to `chat.style = 43`.
+    /// window. Limited to `chat.style = 43`. Split rows from iMessage
+    /// re-homing are merged by display name (see `mergeSplitGroupRows`).
     static func loadTopGroups(
         db: Database,
         dateRange: ClosedRange<Date>?,
@@ -505,6 +570,11 @@ public enum DashboardLoader {
         // We aggregate count metrics per chat. The chat label (members for
         // unnamed groups) needs a second join, so we keep this query lean
         // and resolve labels in Swift.
+        //
+        // Over-fetch beyond the caller's limit: split rows merge in Swift
+        // below, so the raw top-N can both shrink (two rows fold into one)
+        // and miss a low-ranked splinter that belongs to a top entry.
+        let fetchLimit = max(limit * 3, 150)
         let sql = """
             SELECT
                 ch.ROWID AS chat_rowid,
@@ -524,17 +594,39 @@ public enum DashboardLoader {
             """
 
         var args: [DatabaseValueConvertible] = dateArgs
-        args.append(limit)
+        args.append(fetchLimit)
 
         let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+
+        var flat: [SplitGroupRow] = []
+        flat.reserveCapacity(rows.count)
+        for row in rows {
+            guard let rowID: Int64 = row["chat_rowid"] else { continue }
+            flat.append(SplitGroupRow(
+                rowID: rowID,
+                displayName: row["display_name"],
+                sent: row["sent"] ?? 0,
+                total: row["total"] ?? 0
+            ))
+        }
+
+        // Merge split rows, re-rank on the merged counts, THEN cut to the
+        // caller's limit.
+        let merged = mergeSplitGroupRows(flat)
+            .sorted { lhs, rhs in
+                if lhs.sent != rhs.sent { return lhs.sent > rhs.sent }
+                return lhs.total > rhs.total
+            }
+            .prefix(limit)
 
         // Resolve labels AND participants for groups. The participant list
         // serves two roles now:
         //   1. Display-name fallback when `chat.display_name` is empty.
         //   2. Avatar feedstock for the stacked-composite fallback when the
         //      group has no custom photo.
-        // One query, both uses — saves a roundtrip per group.
-        let candidateRowIDs = rows.compactMap { $0["chat_rowid"] as Int64? }
+        // One query, both uses — saves a roundtrip per group. Only the
+        // canonical ROWID of each merged group is looked up.
+        let candidateRowIDs = merged.map(\.canonicalRowID)
         let participants = try loadGroupParticipants(
             db: db,
             chatRowIDs: candidateRowIDs,
@@ -550,12 +642,12 @@ public enum DashboardLoader {
         )
 
         var stats: [DashboardStats.GroupStat] = []
-        stats.reserveCapacity(rows.count)
-        for row in rows {
-            guard let rowID: Int64 = row["chat_rowid"] else { continue }
-            let displayName: String? = row["display_name"]
-            let sent: Int = row["sent"] ?? 0
-            let total: Int = row["total"] ?? 0
+        stats.reserveCapacity(merged.count)
+        for group in merged {
+            let rowID = group.canonicalRowID
+            let displayName = group.displayName
+            let sent = group.sent
+            let total = group.total
 
             let participantInfo = participants[rowID] ?? []
             let names = participantInfo.map(\.name)
@@ -1088,8 +1180,33 @@ public enum DashboardLoader {
             }
         }
 
-        // Resolve participants + photos once for every group rowID.
-        let chatRowIDs = Array(byRowID.keys)
+        // Merge split rows from iMessage re-homing (same display_name,
+        // new ROWID) BEFORE shaping output, so the aggregate's
+        // steady-state recompute never resurrects the duplicate the
+        // SQL-snapshot path (`loadTopGroups`) just merged. Sorted by
+        // ROWID first so the merge (and canonical tie-breaks) are
+        // deterministic across dictionary iteration orders.
+        let flat: [SplitGroupRow] = byRowID
+            .sorted { $0.key < $1.key }
+            .map { (rowID, acc) in
+                var sent = 0
+                var total = 0
+                for (_, v) in acc.byDay {
+                    sent += Int(v.sent)
+                    total += Int(v.sent) + Int(v.received)
+                }
+                return SplitGroupRow(
+                    rowID: rowID,
+                    displayName: acc.displayName,
+                    sent: sent,
+                    total: total
+                )
+            }
+        let mergedGroups = mergeSplitGroupRows(flat)
+
+        // Resolve participants + photos once per logical group — only the
+        // canonical ROWID is looked up (it's what shares/photos key off).
+        let chatRowIDs = mergedGroups.map(\.canonicalRowID)
         let participants = try loadGroupParticipants(
             db: db,
             chatRowIDs: chatRowIDs,
@@ -1101,12 +1218,13 @@ public enum DashboardLoader {
         )
 
         var out: [GroupDailySeries] = []
-        out.reserveCapacity(byRowID.count)
-        for (rowID, acc) in byRowID {
+        out.reserveCapacity(mergedGroups.count)
+        for group in mergedGroups {
+            let rowID = group.canonicalRowID
             let info = participants[rowID] ?? []
             let names = info.map(\.name)
             let label: String
-            if let dn = acc.displayName, !dn.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let dn = group.displayName, !dn.trimmingCharacters(in: .whitespaces).isEmpty {
                 label = dn
             } else if names.isEmpty {
                 label = "Group chat"
@@ -1123,7 +1241,19 @@ public enum DashboardLoader {
             } else {
                 participantAvatars = info.prefix(3).map(\.avatarData)
             }
-            let days = acc.byDay
+            // Day-wise sum across every member row of the merged group.
+            var mergedByDay: [Int32: (sent: Int32, received: Int32)] = [:]
+            for member in group.memberRowIDs {
+                guard let acc = byRowID[member] else { continue }
+                for (day, v) in acc.byDay {
+                    if let existing = mergedByDay[day] {
+                        mergedByDay[day] = (existing.sent &+ v.sent, existing.received &+ v.received)
+                    } else {
+                        mergedByDay[day] = v
+                    }
+                }
+            }
+            let days = mergedByDay
                 .map { DailyCount(dayIndex: $0.key, sent: $0.value.sent, received: $0.value.received) }
                 .sorted { $0.dayIndex < $1.dayIndex }
             out.append(GroupDailySeries(
