@@ -65,6 +65,10 @@ struct ScrollableTopListPanel: View {
     /// internal `VStack(spacing: Space.sm)`. If TopList ever switches
     /// to a different spacing, update this to keep the math right.
     var rowSpacing: CGFloat = Space.sm
+    /// Forwarded to `TopList` — row-anchored popover seam (the Overview
+    /// profile card). See `TopList.popoverSelection` for the contract.
+    var popoverSelection: Binding<String?>? = nil
+    var popoverContent: ((TopListEntry) -> AnyView)? = nil
 
     var body: some View {
         StatPanel(
@@ -131,7 +135,9 @@ struct ScrollableTopListPanel: View {
                 onSelect: onSelect,
                 actionTooltip: actionTooltip,
                 shareMessage: shareMessage,
-                shareCardSpec: shareCardSpec
+                shareCardSpec: shareCardSpec,
+                popoverSelection: popoverSelection,
+                popoverContent: popoverContent
             )
             // Inner padding so the rightmost edge of the rows doesn't
             // touch the scroll indicator track.

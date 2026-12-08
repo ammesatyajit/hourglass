@@ -88,6 +88,17 @@ struct TopList: View {
     /// the trailing control shares a rendered Beli-style card image (built
     /// lazily on click) WITH the text — instead of text alone.
     var shareCardSpec: ((_ rank: Int, _ entry: TopListEntry) -> LeaderboardShareCard.Spec)? = nil
+    /// Row-anchored popover seam (the Overview profile card). When BOTH
+    /// values are supplied, the row whose `entry.id` matches the selection
+    /// presents `popoverContent(entry)` as a native transient popover
+    /// anchored to that row — so it dismisses on any click outside the
+    /// panel, on Esc, and on scroll, for free. When either is nil (every
+    /// other caller) rows render exactly as before: the `.popover`
+    /// modifier is not even attached, so nothing is added to row
+    /// rendering. `AnyView` is fine here — the closure only runs for the
+    /// one presented row, never during list rendering.
+    var popoverSelection: Binding<String?>? = nil
+    var popoverContent: ((TopListEntry) -> AnyView)? = nil
 
     /// Max value across the list — used to scale every bar relative to the top.
     private var maxPrimary: Int {
@@ -109,17 +120,22 @@ struct TopList: View {
             VStack(spacing: Space.sm) {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
                     if onSelect != nil || shareMessage != nil {
-                        InteractiveTopListRow(
-                            rank: idx + 1,
-                            entry: entry,
-                            maxPrimary: maxPrimary,
-                            secondaryLeftLabel: secondaryLeftLabel,
-                            secondaryRightLabel: secondaryRightLabel,
-                            tooltip: actionTooltip,
-                            onSelect: onSelect,
-                            shareMessage: shareMessage?(idx + 1, entry),
-                            shareCardSpec: shareCardSpec?(idx + 1, entry)
-                        )
+                        if popoverSelection != nil, let popoverContent {
+                            interactiveRow(idx: idx, entry: entry)
+                                // Anchor on the row's trailing edge — the
+                                // people panel is the LEFT column, so the
+                                // card opens over the free space to the
+                                // right; AppKit flips/clamps it on small
+                                // screens automatically.
+                                .popover(
+                                    isPresented: popoverPresented(for: entry.id),
+                                    arrowEdge: .trailing
+                                ) {
+                                    popoverContent(entry)
+                                }
+                        } else {
+                            interactiveRow(idx: idx, entry: entry)
+                        }
                     } else {
                         TopListRowContent(
                             rank: idx + 1,
@@ -134,6 +150,41 @@ struct TopList: View {
                 }
             }
         }
+    }
+
+    /// The hoverable/clickable row — shared by the plain and
+    /// popover-anchored branches above.
+    private func interactiveRow(idx: Int, entry: TopListEntry) -> some View {
+        InteractiveTopListRow(
+            rank: idx + 1,
+            entry: entry,
+            maxPrimary: maxPrimary,
+            secondaryLeftLabel: secondaryLeftLabel,
+            secondaryRightLabel: secondaryRightLabel,
+            tooltip: actionTooltip,
+            onSelect: onSelect,
+            shareMessage: shareMessage?(idx + 1, entry),
+            shareCardSpec: shareCardSpec?(idx + 1, entry)
+        )
+    }
+
+    /// Per-row presentation binding for the popover seam. The set(false)
+    /// path only clears the selection if it still points at THIS row:
+    /// when the user clicks straight from row A onto row B, B's selection
+    /// is already in place by the time A's popover reports its dismissal,
+    /// and clearing unconditionally would cancel B's presentation.
+    private func popoverPresented(for id: String) -> Binding<Bool> {
+        guard let popoverSelection else { return .constant(false) }
+        return Binding(
+            get: { popoverSelection.wrappedValue == id },
+            set: { presented in
+                if presented {
+                    popoverSelection.wrappedValue = id
+                } else if popoverSelection.wrappedValue == id {
+                    popoverSelection.wrappedValue = nil
+                }
+            }
+        )
     }
 
     /// Convenience — re-render a single static row through `TopListRowContent`.

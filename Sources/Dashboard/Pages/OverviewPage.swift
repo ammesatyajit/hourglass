@@ -34,6 +34,13 @@ struct OverviewPage: View {
     /// Summon the Spotlight panel with no pre-populated query (header pill).
     let onSearchTap: () -> Void
 
+    /// Profile popover: the `ContactStat.key` of the person row the user
+    /// clicked (also the aggregate series key). The matching leaderboard
+    /// row presents a `ContactProfileCard` as a row-anchored POPOVER —
+    /// native transient behavior gives us dismissal on any click outside
+    /// the card, Esc, and scroll. Nil = nothing presented.
+    @State private var profilePersonKey: String? = nil
+
     var body: some View {
         DashboardScrollPage(
             title: "Overview",
@@ -53,6 +60,49 @@ struct OverviewPage: View {
                 content
             }
         )
+        // Stale-selection guard: a stats refresh (window change, brush,
+        // live re-rank) can drop the selected person from `topContacts`.
+        // The vanished row takes its popover down with it, but the key
+        // would linger — and the popover would spontaneously re-present
+        // if that person later re-entered the list. Clear it eagerly.
+        .onChange(of: topContactKeys) { _, keys in
+            if let key = profilePersonKey, !keys.contains(key) {
+                profilePersonKey = nil
+            }
+        }
+    }
+
+    private var topContactKeys: [String] {
+        viewModel.stats?.topContacts.map(\.key) ?? []
+    }
+
+    /// The profile card a person row presents as its popover. Name/avatar
+    /// come from the LIVE leaderboard entry (not a snapshot), so a stats
+    /// refresh mid-presentation re-renders current data.
+    private func profileCard(for entry: TopListEntry) -> ContactProfileCard {
+        var avatar: Data? = nil
+        if case .person(let bytes) = entry.avatar { avatar = bytes }
+        return ContactProfileCard(
+            displayName: entry.displayName,
+            avatarData: avatar,
+            days: contactDays(forKey: entry.id),
+            calendar: viewModel.allTimeAggregate?.calendar ?? .current,
+            isLoading: viewModel.allTimeAggregate == nil,
+            onSearch: {
+                profilePersonKey = nil
+                runSearch(SearchQueryBuilder.oneOnOne(name: entry.displayName))
+            },
+            onClose: { profilePersonKey = nil }
+        )
+    }
+
+    /// The person's full per-day 1:1 series, keyed the same way the
+    /// leaderboard is (resolved display name, raw handle for unknowns).
+    /// Empty while the all-time aggregate is still preloading.
+    private func contactDays(forKey key: String) -> [DailyCount] {
+        viewModel.allTimeAggregate?
+            .contactSeries.first(where: { $0.key == key })?
+            .days ?? []
     }
 
     // MARK: - Content
@@ -163,9 +213,12 @@ struct OverviewPage: View {
             secondaryRightLabel: "Received",
             emptyMessage: "No 1:1 chats in this window.",
             onSelect: { entry in
-                runSearch(SearchQueryBuilder.oneOnOne(name: entry.displayName))
+                // Open the texting profile anchored to the clicked row.
+                // The old jump-to-search action lives on as the card's
+                // "Search messages" button, so no capability is lost.
+                profilePersonKey = entry.id
             },
-            actionTooltip: "Search every chat with this person",
+            actionTooltip: "View texting profile",
             shareMessage: { rank, _ in
                 LeaderboardShareCopy.message(
                     rank: rank,
@@ -192,7 +245,9 @@ struct OverviewPage: View {
                     recipient: shareRecipient(for: entry)
                 )
             },
-            visibleRowCount: 8
+            visibleRowCount: 8,
+            popoverSelection: $profilePersonKey,
+            popoverContent: { entry in AnyView(profileCard(for: entry)) }
         )
     }
 

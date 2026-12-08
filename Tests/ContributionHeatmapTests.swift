@@ -1,0 +1,297 @@
+//
+//  ContributionHeatmapTests.swift
+//  HourglassTests
+//
+//  Pure-transform coverage for the contribution-heatmap grid
+//  (`ContributionGrid` / `IntensityThresholds`):
+//    - counts → week-column layout (leading/trailing padding, 53 columns)
+//    - year boundaries (Dec 31 in, Jan 1 of next year out)
+//    - leap day (2024-02-29 present; absent in non-leap years)
+//    - first-weekday handling (Sunday-first vs Monday-first calendars)
+//    - quartile intensity levels (incl. degenerate single-day series)
+//    - rolling last-365 window shape
+//    - dayIndex parity with DashboardAllTimeAggregate's conversions
+//
+//  TZ policy (matches the repo's fixture convention): deterministic tests
+//  inject a FIXED UTC Gregorian calendar; the one `Calendar.current` test
+//  anchors at LOCAL NOON and asserts same-local-day round trips only — no
+//  assertion in this file depends on the machine's timezone.
+//
+
+import XCTest
+@testable import Hourglass
+
+final class ContributionHeatmapTests: XCTestCase {
+
+    // MARK: - Fixtures
+
+    /// Deterministic calendar: Gregorian, UTC, Sunday-first, POSIX month
+    /// symbols — every shape assertion below is machine-TZ independent.
+    private func utcCalendar(firstWeekday: Int = 1) -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.locale = Locale(identifier: "en_US_POSIX")
+        cal.firstWeekday = firstWeekday
+        return cal
+    }
+
+    private func day(_ year: Int, _ month: Int, _ dayOfMonth: Int, in cal: Calendar) -> Date {
+        var c = DateComponents()
+        c.year = year; c.month = month; c.day = dayOfMonth; c.hour = 12
+        return cal.date(from: c)!
+    }
+
+    private func count(_ year: Int, _ month: Int, _ dayOfMonth: Int,
+                       sent: Int32, received: Int32, in cal: Calendar) -> DailyCount {
+        DailyCount(
+            dayIndex: ContributionGrid.dayIndex(for: day(year, month, dayOfMonth, in: cal), calendar: cal),
+            sent: sent,
+            received: received
+        )
+    }
+
+    private func allCells(_ grid: ContributionGrid) -> [ContributionGrid.Cell] {
+        grid.weeks.flatMap { $0.cells.compactMap { $0 } }
+    }
+
+    private func cell(on date: Date, in grid: ContributionGrid, calendar: Calendar) -> ContributionGrid.Cell? {
+        let idx = ContributionGrid.dayIndex(for: date, calendar: calendar)
+        return allCells(grid).first { $0.dayIndex == idx }
+    }
+
+    // MARK: - Layout: year shape, padding, weekday rows
+
+    /// 2025 (365 days), Sunday-first: Jan 1 is a Wednesday → 3 leading pads,
+    /// 53 week columns, Dec 31 (Wednesday) leaves 3 trailing pads.
+    func testYear2025ShapeSundayFirst() {
+        let cal = utcCalendar(firstWeekday: 1)
+        let grid = ContributionGrid.build(days: [], year: 2025, calendar: cal)
+
+        XCTAssertEqual(grid.weeks.count, 53)
+        XCTAssertTrue(grid.weeks.allSatisfy { $0.cells.count == 7 }, "Every column has exactly 7 slots")
+        XCTAssertEqual(allCells(grid).count, 365)
+
+        // Leading pad: rows 0–2 empty, row 3 (Wednesday) = Jan 1.
+        let first = grid.weeks[0].cells
+        XCTAssertNil(first[0]); XCTAssertNil(first[1]); XCTAssertNil(first[2])
+        XCTAssertEqual(first[3]?.date, cal.startOfDay(for: day(2025, 1, 1, in: cal)))
+
+        // Trailing pad: last real cell is Dec 31 on row 3; rows 4–6 empty.
+        let last = grid.weeks[52].cells
+        XCTAssertEqual(last[3]?.date, cal.startOfDay(for: day(2025, 12, 31, in: cal)))
+        XCTAssertNil(last[4]); XCTAssertNil(last[5]); XCTAssertNil(last[6])
+
+        // Cells are consecutive day indexes (no gaps, no duplicates).
+        let indexes = allCells(grid).map(\.dayIndex)
+        XCTAssertEqual(indexes, Array(indexes.first!...(indexes.first! + 364)))
+    }
+
+    /// Same year, Monday-first calendar: Jan 1 (Wednesday) is now row 2.
+    func testFirstWeekdayMondayShiftsRows() {
+        let cal = utcCalendar(firstWeekday: 2)
+        let grid = ContributionGrid.build(days: [], year: 2025, calendar: cal)
+
+        let first = grid.weeks[0].cells
+        XCTAssertNil(first[0]); XCTAssertNil(first[1])
+        XCTAssertEqual(first[2]?.date, cal.startOfDay(for: day(2025, 1, 1, in: cal)))
+
+        // Weekday gutter follows the first weekday: row 0 = Monday.
+        XCTAssertEqual(grid.weekdaySymbols[0], cal.shortWeekdaySymbols[1]) // "Mon"
+        XCTAssertEqual(ContributionGrid.weekdayRowSymbols(utcCalendar(firstWeekday: 1))[0],
+                       cal.shortWeekdaySymbols[0]) // Sunday-first → "Sun"
+    }
+
+    /// Leap year 2024: 366 cells, Feb 29 present; absent from 2025.
+    func testLeapDay() {
+        let cal = utcCalendar()
+        let feb29 = count(2024, 2, 29, sent: 3, received: 4, in: cal)
+        let grid2024 = ContributionGrid.build(days: [feb29], year: 2024, calendar: cal)
+
+        XCTAssertEqual(allCells(grid2024).count, 366)
+        let leapCell = cell(on: day(2024, 2, 29, in: cal), in: grid2024, calendar: cal)
+        XCTAssertEqual(leapCell?.sent, 3)
+        XCTAssertEqual(leapCell?.received, 4)
+        XCTAssertEqual(leapCell?.total, 7)
+
+        let grid2025 = ContributionGrid.build(days: [feb29], year: 2025, calendar: cal)
+        XCTAssertEqual(allCells(grid2025).count, 365)
+        XCTAssertFalse(allCells(grid2025).contains { $0.dayIndex == feb29.dayIndex })
+    }
+
+    /// Year boundary: Dec 31 belongs to its year; Jan 1 of the next year
+    /// does not leak in, and counts outside the year never shape levels'
+    /// placement inside it.
+    func testYearBoundary() {
+        let cal = utcCalendar()
+        let dec31 = count(2024, 12, 31, sent: 5, received: 0, in: cal)
+        let jan1 = count(2025, 1, 1, sent: 7, received: 0, in: cal)
+        let grid = ContributionGrid.build(days: [dec31, jan1], year: 2024, calendar: cal)
+
+        XCTAssertNotNil(cell(on: day(2024, 12, 31, in: cal), in: grid, calendar: cal))
+        XCTAssertFalse(allCells(grid).contains { $0.dayIndex == jan1.dayIndex })
+        XCTAssertEqual(cell(on: day(2024, 12, 31, in: cal), in: grid, calendar: cal)?.total, 5)
+        XCTAssertEqual(grid.maxTotal, 5, "maxTotal is window-scoped — Jan 1's 7 is outside")
+    }
+
+    /// Month labels hang on the week containing each month's 1st: 12 labels
+    /// across a full year, in calendar order.
+    func testMonthLabels() {
+        let cal = utcCalendar()
+        let grid = ContributionGrid.build(days: [], year: 2025, calendar: cal)
+        let labels = grid.weeks.compactMap(\.monthLabel)
+        XCTAssertEqual(labels, ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])
+        XCTAssertEqual(grid.weeks[0].monthLabel, "Jan")
+    }
+
+    // MARK: - Intensity levels
+
+    /// Nearest-rank quartiles over nonzero totals: [1…8] → q25=2, q50=4, q75=6.
+    func testQuartileLevels() {
+        let cal = utcCalendar()
+        let days = (1...8).map { i in
+            count(2025, 3, i, sent: Int32(i), received: 0, in: cal)
+        }
+        let t = IntensityThresholds.quartiles(of: days)
+        XCTAssertEqual(t, IntensityThresholds(q25: 2, q50: 4, q75: 6))
+
+        XCTAssertEqual(t.level(forTotal: 0), 0)
+        XCTAssertEqual(t.level(forTotal: 1), 1)
+        XCTAssertEqual(t.level(forTotal: 2), 2)
+        XCTAssertEqual(t.level(forTotal: 3), 2)
+        XCTAssertEqual(t.level(forTotal: 4), 3)
+        XCTAssertEqual(t.level(forTotal: 5), 3)
+        XCTAssertEqual(t.level(forTotal: 6), 4)
+        XCTAssertEqual(t.level(forTotal: 400), 4)
+
+        // And the built grid carries those levels on the right cells.
+        let grid = ContributionGrid.build(days: days, year: 2025, calendar: cal)
+        XCTAssertEqual(cell(on: day(2025, 3, 1, in: cal), in: grid, calendar: cal)?.level, 1)
+        XCTAssertEqual(cell(on: day(2025, 3, 8, in: cal), in: grid, calendar: cal)?.level, 4)
+        XCTAssertEqual(cell(on: day(2025, 3, 20, in: cal), in: grid, calendar: cal)?.level, 0)
+    }
+
+    /// A person's single active day is their own maximum → full intensity,
+    /// never the palest bucket.
+    func testDegenerateSingleDayIsMaxIntensity() {
+        let cal = utcCalendar()
+        let days = [count(2025, 6, 10, sent: 2, received: 1, in: cal)]
+        let grid = ContributionGrid.build(days: days, year: 2025, calendar: cal)
+        XCTAssertEqual(cell(on: day(2025, 6, 10, in: cal), in: grid, calendar: cal)?.level, 4)
+    }
+
+    /// Thresholds are caller-suppliable (the profile card computes them once
+    /// over ALL-TIME data so colors stay stable across year flips).
+    func testInjectedThresholdsOverrideWindowQuartiles() {
+        let cal = utcCalendar()
+        // In-window data would make 10 the max (level 4)…
+        let days = [count(2025, 2, 2, sent: 10, received: 0, in: cal)]
+        // …but all-time thresholds say 10 is below this person's q25.
+        let allTime = IntensityThresholds(q25: 50, q50: 100, q75: 200)
+        let grid = ContributionGrid.build(days: days, year: 2025, calendar: cal, thresholds: allTime)
+        XCTAssertEqual(cell(on: day(2025, 2, 2, in: cal), in: grid, calendar: cal)?.level, 1)
+    }
+
+    // MARK: - Rolling last-365 window
+
+    func testRolling365Window() {
+        let cal = utcCalendar()
+        let end = day(2026, 5, 20, in: cal)
+        let endIdx = ContributionGrid.dayIndex(for: end, calendar: cal)
+        let days = [
+            DailyCount(dayIndex: endIdx, sent: 1, received: 1),
+            DailyCount(dayIndex: endIdx - 364, sent: 2, received: 0),  // first day IN
+            DailyCount(dayIndex: endIdx - 365, sent: 9, received: 9),  // one day OUT
+        ]
+        let grid = ContributionGrid.build(days: days, last365EndingAt: end, calendar: cal)
+
+        let cells = allCells(grid)
+        XCTAssertEqual(cells.count, 365)
+        XCTAssertEqual(cells.first?.dayIndex, endIdx - 364)
+        XCTAssertEqual(cells.last?.dayIndex, endIdx)
+        XCTAssertEqual(cells.first?.total, 2)
+        XCTAssertEqual(cells.last?.total, 2)
+        XCTAssertFalse(cells.contains { $0.dayIndex == endIdx - 365 })
+
+        // First column is week-aligned: pads (if any) then the first cell
+        // sits on its true weekday row.
+        let firstWeek = grid.weeks[0].cells
+        let firstCellRow = firstWeek.firstIndex(where: { $0 != nil })!
+        XCTAssertEqual(
+            firstCellRow,
+            ContributionGrid.row(for: cells.first!.date, calendar: cal)
+        )
+        // Trailing pads only after the end date.
+        let lastWeek = grid.weeks.last!.cells
+        if let lastCellRow = lastWeek.lastIndex(where: { $0 != nil }) {
+            XCTAssertEqual(lastWeek[lastCellRow]?.dayIndex, endIdx)
+        } else {
+            XCTFail("Last week has no cells")
+        }
+    }
+
+    // MARK: - dayIndex conversions
+
+    /// The component's conversions must agree with
+    /// `DashboardAllTimeAggregate`'s instance conversions — same anchor
+    /// (2001-01-01 local midnight), same calendar math.
+    func testDayIndexParityWithAggregate() {
+        let cal = utcCalendar()
+        let aggregate = DashboardAllTimeAggregate(
+            calendar: cal,
+            dailyOverview: [],
+            allTimeChats: 0,
+            allTimeOldest: nil,
+            allTimeNewest: nil,
+            contactSeries: [],
+            groupSeries: []
+        )
+        for date in [
+            day(2001, 1, 1, in: cal),
+            day(2016, 2, 29, in: cal),
+            day(2024, 12, 31, in: cal),
+            day(2026, 5, 22, in: cal),
+        ] {
+            let mine = ContributionGrid.dayIndex(for: date, calendar: cal)
+            XCTAssertEqual(mine, aggregate.dayIndex(for: date), "dayIndex diverged for \(date)")
+            XCTAssertEqual(
+                ContributionGrid.date(forDayIndex: mine, calendar: cal),
+                aggregate.date(forDayIndex: mine),
+                "date(forDayIndex:) diverged for \(date)"
+            )
+        }
+    }
+
+    /// TZ-robust Calendar.current round trip, anchored at LOCAL NOON per the
+    /// repo's fixture convention: the grid cell for a local-noon instant
+    /// lands on the same LOCAL calendar day in every machine timezone.
+    func testLocalCalendarRoundTripAtLocalNoon() {
+        let cal = Calendar.current
+        var c = DateComponents()
+        c.year = 2026; c.month = 5; c.day = 22; c.hour = 12
+        let localNoon = cal.date(from: c)!
+
+        let idx = ContributionGrid.dayIndex(for: localNoon, calendar: cal)
+        let back = ContributionGrid.date(forDayIndex: idx, calendar: cal)
+        XCTAssertTrue(cal.isDate(back, inSameDayAs: localNoon),
+                      "dayIndex must round-trip to the instant's local day")
+
+        let days = [DailyCount(dayIndex: idx, sent: 4, received: 6)]
+        let grid = ContributionGrid.build(days: days, year: 2026, calendar: cal)
+        let found = allCells(grid).first { $0.dayIndex == idx }
+        XCTAssertEqual(found?.total, 10)
+        XCTAssertTrue(cal.isDate(found!.date, inSameDayAs: localNoon))
+    }
+
+    // MARK: - Years helper
+
+    func testYearsSpansSeriesInclusive() {
+        let cal = utcCalendar()
+        let days = [
+            count(2022, 11, 5, sent: 1, received: 0, in: cal),
+            count(2025, 2, 1, sent: 1, received: 0, in: cal),
+        ]
+        XCTAssertEqual(ContributionGrid.years(in: days, calendar: cal), [2022, 2023, 2024, 2025])
+        XCTAssertEqual(ContributionGrid.years(in: [], calendar: cal), [])
+    }
+}
