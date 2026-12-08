@@ -43,26 +43,38 @@ struct ContactProfileCard: View {
     let calendar: Calendar
     /// True while the all-time aggregate is still preloading.
     var isLoading: Bool = false
-    /// Shown when `days` is empty and `isLoading` is false. The page
-    /// overrides this when the aggregate preload FAILED (history
-    /// unavailable ≠ no history — don't claim the latter).
-    var emptyNote: String = "No 1:1 history for this person."
+    /// True when the aggregate preload FAILED — a terminal state. Drives
+    /// BOTH the header subtitle and the body note, so the card never says
+    /// "no messages" about a person whose history simply couldn't load.
+    var historyUnavailable: Bool = false
     var onSearch: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
     /// Proof seam — force-select a year + hovered day for static renders.
     var initialYear: Int? = nil
     var forcedTooltipDayIndex: Int32? = nil
 
-    @State private var selectedYear: Int? = nil
+    /// Year navigation selection — identified by the year's START DATE
+    /// (era-safe; see `ContributionGrid.yearStarts`).
+    @State private var selectedYearStart: Date? = nil
 
     /// All-time thresholds — computed ONCE so every year chip renders on
     /// the same color scale (see ContributionHeatmap header).
     private var thresholds: IntensityThresholds { .quartiles(of: days) }
 
-    private var years: [Int] { ContributionGrid.years(in: days, calendar: calendar) }
+    private var yearStarts: [Date] { ContributionGrid.yearStarts(in: days, calendar: calendar) }
 
-    private var activeYear: Int? {
-        selectedYear ?? initialYear ?? years.last
+    /// The proof seam's numeric year, resolved to a start date in the
+    /// calendar's current era.
+    private var initialYearStart: Date? {
+        guard let initialYear,
+              let bounds = ContributionGrid.dayIndexBounds(ofYear: initialYear, calendar: calendar) else {
+            return nil
+        }
+        return ContributionGrid.date(forDayIndex: bounds.lo, calendar: calendar)
+    }
+
+    private var activeYearStart: Date? {
+        selectedYearStart ?? initialYearStart ?? yearStarts.last
     }
 
     var body: some View {
@@ -117,7 +129,9 @@ struct ContactProfileCard: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 18))
-                        .foregroundStyle(.tertiary)
+                        // `.secondary` — the tertiary glyph measured
+                        // ~2.3:1 on the dark card (Codex review round 2).
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
                 .help("Close")
@@ -133,7 +147,8 @@ struct ContactProfileCard: View {
 
     private var subtitleLine: String {
         guard let first = days.first, let last = days.last else {
-            return isLoading ? "Loading history…" : "No 1:1 messages"
+            if isLoading { return "Loading history…" }
+            return historyUnavailable ? "Message history unavailable" : "No 1:1 messages"
         }
         let lo = ContributionGrid.date(forDayIndex: first.dayIndex, calendar: calendar)
         let hi = ContributionGrid.date(forDayIndex: last.dayIndex, calendar: calendar)
@@ -218,16 +233,17 @@ struct ContactProfileCard: View {
 
     private var heatmapSection: some View {
         VStack(alignment: .leading, spacing: Space.md) {
-            if let year = activeYear {
+            if let yearStart = activeYearStart {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(yearHeadline(year))
+                    Text(yearHeadline(startingAt: yearStart))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                    Spacer()
+                        .fixedSize()
+                    Spacer(minLength: Space.md)
                     yearChips
                 }
                 ContributionHeatmap(
-                    grid: .build(days: days, year: year, calendar: calendar, thresholds: thresholds),
+                    grid: .build(days: days, yearStartingAt: yearStart, calendar: calendar, thresholds: thresholds),
                     forcedTooltipDayIndex: forcedTooltipDayIndex
                 )
                 .padding(Space.md)
@@ -244,35 +260,69 @@ struct ContactProfileCard: View {
         }
     }
 
-    private func yearHeadline(_ year: Int) -> String {
-        // Same year bounds as the grid itself — via the calendar's own
-        // year interval, never a hand-built month-12/day-31 end date
-        // (wrong in non-Gregorian calendars; see dayIndexBounds).
-        guard let bounds = ContributionGrid.dayIndexBounds(ofYear: year, calendar: calendar) else {
-            return String(year)
-        }
-        var count = 0
-        for d in days where d.dayIndex >= bounds.lo && d.dayIndex <= bounds.hi {
-            count += Int(d.sent) + Int(d.received)
-        }
-        return "\(count.formatted()) messages in \(String(year))"
+    /// Era-relative year number for a chip/headline label (era-UNIQUE
+    /// identity stays the start date itself).
+    private func yearLabel(startingAt yearStart: Date) -> String {
+        String(calendar.component(.year, from: yearStart))
     }
 
+    private func yearHeadline(startingAt yearStart: Date) -> String {
+        // Same year bounds as the grid itself — the calendar's own year
+        // interval around the chip's start date, never a hand-built
+        // month-12/day-31 end (wrong in non-Gregorian calendars) and
+        // never a bare era-relative year number (ambiguous in Japanese).
+        guard let interval = calendar.dateInterval(of: .year, for: yearStart) else {
+            return yearLabel(startingAt: yearStart)
+        }
+        let lo = ContributionGrid.dayIndex(for: interval.start, calendar: calendar)
+        let hi = ContributionGrid.dayIndex(for: interval.end, calendar: calendar) - 1
+        var count = 0
+        for d in days where d.dayIndex >= lo && d.dayIndex <= hi {
+            count += Int(d.sent) + Int(d.received)
+        }
+        return "\(count.formatted()) messages in \(yearLabel(startingAt: yearStart))"
+    }
+
+    /// Chip strip. A plain row while it fits the card (the common case —
+    /// and the only shape `ImageRenderer` proofs can draw; ScrollView
+    /// content comes out blank offscreen). Histories spanning more years
+    /// than the card is wide get a horizontal SCROLL instead of the
+    /// previous wrap, which split four-digit labels mid-number (Codex
+    /// review round 2); anchored at the trailing end so the newest
+    /// (default-selected) year starts in view.
     private var yearChips: some View {
+        ViewThatFits(in: .horizontal) {
+            chipRow
+            ScrollView(.horizontal) {
+                chipRow
+            }
+            .scrollIndicators(.hidden)
+            .defaultScrollAnchor(.trailing)
+        }
+    }
+
+    private var chipRow: some View {
         HStack(spacing: Space.xs) {
-            ForEach(years, id: \.self) { year in
-                let selected = year == activeYear
+            ForEach(yearStarts, id: \.self) { yearStart in
+                let selected = yearStart == activeYearStart
                 Button {
-                    selectedYear = year
+                    selectedYearStart = yearStart
                 } label: {
-                    Text(String(year))
+                    Text(yearLabel(startingAt: yearStart))
                         .font(.caption.weight(selected ? .semibold : .regular).monospacedDigit())
+                        // White-on-accent measured 3.2:1; darkening the
+                        // selected fill clears 4.5:1 while keeping the
+                        // accent identity.
                         .foregroundStyle(selected ? Color.white : Color.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                         .padding(.horizontal, Space.sm + 2)
                         .padding(.vertical, 4)
                         .background(
                             Capsule().fill(
-                                selected ? Color.accentColor : Color.primary.opacity(0.06)
+                                selected
+                                    ? Color.accentColor.mix(with: .black, by: 0.3)
+                                    : Color.primary.opacity(0.06)
                             )
                         )
                 }
@@ -292,8 +342,10 @@ struct ContactProfileCard: View {
                     .foregroundStyle(.secondary)
             } else {
                 Image(systemName: "tray")
-                    .foregroundStyle(.tertiary)
-                Text(emptyNote)
+                    .foregroundStyle(.secondary)
+                Text(historyUnavailable
+                     ? "Couldn't load message history."
+                     : "No 1:1 history for this person.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }

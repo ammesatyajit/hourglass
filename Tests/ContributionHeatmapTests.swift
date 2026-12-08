@@ -319,13 +319,65 @@ final class ContributionHeatmapTests: XCTestCase {
 
     // MARK: - Years helper
 
-    func testYearsSpansSeriesInclusive() {
+    /// `yearStarts` spans the series inclusively (gap years included) and
+    /// every element is its year's own first day.
+    func testYearStartsSpanSeriesInclusive() {
         let cal = utcCalendar()
         let days = [
             count(2022, 11, 5, sent: 1, received: 0, in: cal),
             count(2025, 2, 1, sent: 1, received: 0, in: cal),
         ]
-        XCTAssertEqual(ContributionGrid.years(in: days, calendar: cal), [2022, 2023, 2024, 2025])
-        XCTAssertEqual(ContributionGrid.years(in: [], calendar: cal), [])
+        let starts = ContributionGrid.yearStarts(in: days, calendar: cal)
+        XCTAssertEqual(starts.map { cal.component(.year, from: $0) }, [2022, 2023, 2024, 2025])
+        for start in starts {
+            XCTAssertEqual(cal.dateInterval(of: .year, for: start)?.start, start,
+                           "Each chip identity must be its year's first instant")
+        }
+        XCTAssertEqual(ContributionGrid.yearStarts(in: [], calendar: cal), [])
+    }
+
+    /// Era safety (Japanese calendar): Heisei 30 (2018) and Reiwa 7 (2025)
+    /// both exist in one series — identity by DATE keeps them distinct
+    /// (the bare year numbers would collide/misresolve across eras), and
+    /// the date-keyed builder lands each count in its own year's grid.
+    /// (Codex review round 2, 2026-12-08.)
+    func testYearStartsAreEraSafeInJapaneseCalendar() {
+        var cal = Calendar(identifier: .japanese)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.locale = Locale(identifier: "en_US_POSIX")
+
+        // Gregorian instants, independent of the Japanese year numbering.
+        var g = Calendar(identifier: .gregorian)
+        g.timeZone = TimeZone(identifier: "UTC")!
+        g.locale = Locale(identifier: "en_US_POSIX")
+        let june2018 = g.date(from: DateComponents(year: 2018, month: 6, day: 10, hour: 12))!
+        let june2025 = g.date(from: DateComponents(year: 2025, month: 6, day: 10, hour: 12))!
+
+        let days = [
+            DailyCount(dayIndex: ContributionGrid.dayIndex(for: june2018, calendar: cal), sent: 3, received: 0),
+            DailyCount(dayIndex: ContributionGrid.dayIndex(for: june2025, calendar: cal), sent: 0, received: 5),
+        ]
+
+        let starts = ContributionGrid.yearStarts(in: days, calendar: cal)
+        XCTAssertEqual(starts.count, 8, "2018…2025 inclusive — spanning the Heisei→Reiwa era change")
+        XCTAssertEqual(starts, starts.sorted(), "Ascending")
+        XCTAssertEqual(Set(starts).count, starts.count, "Distinct identities across eras")
+
+        // The first and last chips contain their respective messages.
+        let first = ContributionGrid.build(days: days, yearStartingAt: starts.first!, calendar: cal)
+        let last = ContributionGrid.build(days: days, yearStartingAt: starts.last!, calendar: cal)
+        XCTAssertEqual(first.maxTotal, 3, "Heisei 30 grid must carry the 2018 messages")
+        XCTAssertEqual(last.maxTotal, 5, "Reiwa 7 grid must carry the 2025 messages")
+
+        // Era-safe round trip: each chip's grid covers its own interval.
+        for start in starts {
+            let interval = cal.dateInterval(of: .year, for: start)!
+            let grid = ContributionGrid.build(days: days, yearStartingAt: start, calendar: cal)
+            let cells = allCells(grid)
+            XCTAssertEqual(cells.first?.dayIndex,
+                           ContributionGrid.dayIndex(for: interval.start, calendar: cal))
+            XCTAssertEqual(cells.last?.dayIndex,
+                           ContributionGrid.dayIndex(for: interval.end, calendar: cal) - 1)
+        }
     }
 }

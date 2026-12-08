@@ -98,9 +98,7 @@ struct OverviewPage: View {
             days: contactDays(forKey: entry.id),
             calendar: viewModel.allTimeAggregate?.calendar ?? .current,
             isLoading: viewModel.allTimeAggregate == nil && !aggregateFailed,
-            emptyNote: aggregateFailed
-                ? "Couldn't load message history."
-                : "No 1:1 history for this person.",
+            historyUnavailable: aggregateFailed,
             onSearch: {
                 profilePersonKey = nil
                 runSearch(SearchQueryBuilder.oneOnOne(name: searchName))

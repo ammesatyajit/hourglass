@@ -143,14 +143,32 @@ public struct ContributionGrid: Sendable, Equatable {
             ?? anchor(in: calendar)
     }
 
-    /// Every calendar year spanned by the series (inclusive, even gap years
-    /// — an empty chip renders an honest all-empty grid). Ascending.
-    public static func years(in days: [DailyCount], calendar: Calendar) -> [Int] {
+    /// The START DATE of every calendar year spanned by the series
+    /// (inclusive, even gap years — an empty chip renders an honest
+    /// all-empty grid). Ascending.
+    ///
+    /// Identity is the DATE, not the bare year NUMBER: in era-based
+    /// calendars (Japanese) `component(.year)` is era-relative — Heisei 30
+    /// and Reiwa 30 are both "30" — so reconstructing a grid from the
+    /// number alone can land in the wrong era and render an empty year.
+    /// (Codex review round 2, 2026-12-08.)
+    public static func yearStarts(in days: [DailyCount], calendar: Calendar) -> [Date] {
         guard let first = days.first, let last = days.last else { return [] }
-        let lo = calendar.component(.year, from: date(forDayIndex: first.dayIndex, calendar: calendar))
-        let hi = calendar.component(.year, from: date(forDayIndex: last.dayIndex, calendar: calendar))
-        guard lo <= hi else { return [lo] }
-        return Array(lo...hi)
+        let firstDate = date(forDayIndex: first.dayIndex, calendar: calendar)
+        let lastDate = date(forDayIndex: last.dayIndex, calendar: calendar)
+        guard var cursor = calendar.dateInterval(of: .year, for: firstDate)?.start else {
+            return []
+        }
+        var out: [Date] = []
+        while cursor <= lastDate {
+            out.append(cursor)
+            // `interval.end` is the NEXT year's first instant; the guard
+            // keeps a degenerate calendar from looping forever.
+            guard let interval = calendar.dateInterval(of: .year, for: cursor),
+                  interval.end > cursor else { break }
+            cursor = interval.end
+        }
+        return out
     }
 
     // MARK: Builders
@@ -180,7 +198,11 @@ public struct ContributionGrid: Sendable, Equatable {
         )
     }
 
-    /// One full calendar year (e.g. Jan 1 … Dec 31 in Gregorian).
+    /// One full calendar year (e.g. Jan 1 … Dec 31 in Gregorian),
+    /// identified by its year NUMBER in the calendar's current era.
+    /// Prefer `build(days:yearStartingAt:…)` with a date from
+    /// `yearStarts(in:calendar:)` when navigating a series — it is
+    /// era-unambiguous. This numeric form backs tests/previews.
     public static func build(
         days: [DailyCount],
         year: Int,
@@ -195,6 +217,28 @@ public struct ContributionGrid: Sendable, Equatable {
             days: days,
             loIdx: bounds.lo,
             hiIdx: bounds.hi,
+            calendar: calendar,
+            thresholds: thresholds ?? .quartiles(of: days)
+        )
+    }
+
+    /// One full calendar year — the year CONTAINING `yearStart` (callers
+    /// pass an element of `yearStarts(in:calendar:)`). Era-safe: the date
+    /// pins the exact year even where year numbers repeat across eras.
+    public static func build(
+        days: [DailyCount],
+        yearStartingAt yearStart: Date,
+        calendar: Calendar,
+        thresholds: IntensityThresholds? = nil
+    ) -> ContributionGrid {
+        guard let interval = calendar.dateInterval(of: .year, for: yearStart) else {
+            return ContributionGrid(weeks: [], thresholds: thresholds ?? .quartiles(of: days),
+                                    weekdaySymbols: weekdayRowSymbols(calendar), maxTotal: 0)
+        }
+        return build(
+            days: days,
+            loIdx: dayIndex(for: interval.start, calendar: calendar),
+            hiIdx: dayIndex(for: interval.end, calendar: calendar) - 1,
             calendar: calendar,
             thresholds: thresholds ?? .quartiles(of: days)
         )
