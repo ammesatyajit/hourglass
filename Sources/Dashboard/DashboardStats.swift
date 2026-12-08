@@ -63,26 +63,70 @@ public struct DashboardStats: Sendable {
     /// handle isn't in AddressBook at all; callers render an initials
     /// monogram via `AvatarView`.
     public struct ContactStat: Sendable, Equatable, Identifiable {
-        /// Stable key — resolved display name for known contacts; raw handle
-        /// for unknowns. Used by SwiftUI for ForEach identity.
+        /// Stable key — `person:<Contact.personKey>` for resolved contacts
+        /// (PERSON identity, not display name: two distinct people can
+        /// share a name — codex audit P1 #6); `handle:<normalized>` for
+        /// unknowns. Used by SwiftUI for ForEach identity.
         public let key: String
         public let displayName: String
         public let sent: Int
         public let received: Int
         public let total: Int
         public let avatarData: Data?
+        /// The person's OWN reachable addresses (normalized, sorted —
+        /// phones sort before emails). For resolved contacts this is the
+        /// contact's full handle set; for unknown handles it's the single
+        /// normalized handle. Shares MUST pre-address from this list only
+        /// — never from a name-based reverse lookup, which can pick a
+        /// same-named stranger's number.
+        public let handles: [String]
+        /// Short handle-derived hint ("…0100", an email address) set ONLY
+        /// when another row in the same final leaderboard shares this
+        /// row's display name. Nil in the common no-collision case. See
+        /// `DashboardLoader.applyContactDisambiguators`.
+        public let disambiguator: String?
 
         public var id: String { key }
 
+        /// What the leaderboard row shows: the display name, suffixed
+        /// with the hint only when a same-name collision is on screen.
+        /// Search handoffs and share cards should keep using the pure
+        /// `displayName`.
+        public var displayLabel: String {
+            guard let disambiguator, !disambiguator.isEmpty else { return displayName }
+            return "\(displayName) (\(disambiguator))"
+        }
+
+        /// Best single address for a "Message <name>" share preselect —
+        /// drawn from THIS person's own handles only. Phones win over
+        /// emails (more likely the live iMessage address).
+        public var preferredShareHandle: String? {
+            handles.first { $0.hasPrefix("+") || $0.first?.isNumber == true }
+                ?? handles.first
+        }
+
         public init(key: String, displayName: String,
                     sent: Int, received: Int, total: Int,
-                    avatarData: Data? = nil) {
+                    avatarData: Data? = nil,
+                    handles: [String] = [],
+                    disambiguator: String? = nil) {
             self.key = key
             self.displayName = displayName
             self.sent = sent
             self.received = received
             self.total = total
             self.avatarData = avatarData
+            self.handles = handles
+            self.disambiguator = disambiguator
+        }
+
+        /// Copy with a collision hint attached (the type is immutable).
+        public func withDisambiguator(_ hint: String?) -> ContactStat {
+            ContactStat(key: key, displayName: displayName,
+                        sent: sent, received: received, total: total,
+                        avatarData: avatarData,
+                        handles: handles,
+                        disambiguator: hint)
         }
     }
 

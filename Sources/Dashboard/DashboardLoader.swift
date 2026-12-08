@@ -362,8 +362,20 @@ public enum DashboardLoader {
     // MARK: - Top contacts
 
     /// "People you text the most" — 1:1 chats only, sent + received pooled.
-    /// Merges multiple handles per contact via the resolved name (same idea
-    /// as `top_contacts.py`).
+    /// Merges multiple handles per PERSON via the resolved contact's
+    /// identity (`Contact.personKey`), NOT the display name: two distinct
+    /// contacts can share a name, and a name key conflated them into one
+    /// row — and let the share preselect pick the wrong person's number
+    /// (codex audit P1 #6).
+    ///
+    /// The bucket key for a resolved contact.
+    /// `person:` + the contact's stable per-person key. Centralized so
+    /// every keyer (snapshot, aggregate series, NL member filters,
+    /// nostalgia lookups) emits the exact same string.
+    static func contactKey(for contact: Contact) -> String {
+        "person:\(contact.personKey)"
+    }
+
     /// The per-person bucket identity for a raw handle string, matching how
     /// `loadTopContacts` collapses handles into one-person buckets (resolved
     /// contacts merge across their handles; unknown handles stay per-handle).
@@ -371,15 +383,79 @@ public enum DashboardLoader {
     /// — e.g. "top contacts restricted to a chat's members" — stays in
     /// lockstep with the loader's bucketing instead of duplicating (and
     /// drifting from) the key logic.
+    ///
+    /// `handles` is the person's own reachable-address list (normalized,
+    /// sorted — phones sort before emails because "+" < letters): the
+    /// resolved contact's full handle set, or the single normalized
+    /// handle for unknowns. It rides along into `ContactStat.handles` so
+    /// share preselects never reverse-map through a display name.
     static func contactIdentity(
         forHandle raw: String,
         contacts: ResolvedContacts
-    ) -> (key: String, displayName: String, avatarData: Data?) {
+    ) -> (key: String, displayName: String, avatarData: Data?, handles: [String]) {
         let handle = Handle(raw: raw)
         if let resolved = contacts.byHandle[handle], !resolved.displayName.isEmpty {
-            return ("name:\(resolved.displayName)", resolved.displayName, resolved.avatarData)
+            return (
+                contactKey(for: resolved),
+                resolved.displayName,
+                resolved.avatarData,
+                resolved.handles.map(\.normalized).sorted()
+            )
         }
-        return ("handle:\(handle.normalized)", raw, nil)
+        return ("handle:\(handle.normalized)", raw, nil, [handle.normalized])
+    }
+
+    /// Attach display hints to rows whose display name collides with
+    /// another row in the SAME final leaderboard — now that buckets key
+    /// on person identity, two different people named "Alex Lee" are two
+    /// rows, and the UI must tell them apart. Pure; both ranking paths
+    /// (SQL snapshot and aggregate recompute) run it after their final
+    /// cut so the labels agree when the aggregate swaps in.
+    ///
+    /// Policy: the common case (no collision on screen) gets NO suffix.
+    /// Colliding rows get a short handle-derived hint — "…0100" from the
+    /// person's first phone, else their first (email) handle. If two
+    /// colliding rows produce the SAME short hint (two phones ending in
+    /// the same four digits), everyone in that name group escalates to
+    /// their full first handle, which is unique per person (handle sets
+    /// are disjoint across resolved contacts, and handle-keyed rows ARE
+    /// their handle).
+    static func applyContactDisambiguators(
+        _ stats: [DashboardStats.ContactStat]
+    ) -> [DashboardStats.ContactStat] {
+        var indexesByName: [String: [Int]] = [:]
+        for (i, stat) in stats.enumerated() {
+            indexesByName[stat.displayName, default: []].append(i)
+        }
+        guard indexesByName.values.contains(where: { $0.count > 1 }) else {
+            return stats
+        }
+        var out = stats
+        for (_, indexes) in indexesByName where indexes.count > 1 {
+            var shortHints: [Int: String] = [:]
+            for i in indexes {
+                shortHints[i] = shortHandleHint(forHandles: out[i].handles)
+            }
+            let hintsCollide = Dictionary(grouping: indexes) { shortHints[$0] ?? "" }
+                .contains { !$0.key.isEmpty && $0.value.count > 1 }
+            for i in indexes {
+                let hint = hintsCollide ? out[i].handles.first : shortHints[i]
+                guard let hint, !hint.isEmpty else { continue }
+                out[i] = out[i].withDisambiguator(hint)
+            }
+        }
+        return out
+    }
+
+    /// "…0100" for a phone-first handle list; the first handle verbatim
+    /// (an email) otherwise. Nil when the row has no handles to hint with.
+    private static func shortHandleHint(forHandles handles: [String]) -> String? {
+        if let phone = handles.first(where: { $0.hasPrefix("+") || $0.first?.isNumber == true }) {
+            let digits = phone.filter(\.isNumber)
+            guard !digits.isEmpty else { return phone }
+            return "…\(String(digits.suffix(4)))"
+        }
+        return handles.first
     }
 
     static func loadTopContacts(
@@ -434,12 +510,14 @@ public enum DashboardLoader {
 
         let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(dateArgs))
 
-        // Merge handles that resolve to the same display name (one person,
-        // many handles). For unknown handles we still aggregate per handle.
+        // Merge handles that resolve to the same PERSON (one contact,
+        // many handles — keyed on `Contact.personKey`, never the display
+        // name, so two different people who share a name stay two
+        // buckets). For unknown handles we still aggregate per handle.
         //
         // Avatar handling: the FIRST handle in a merged bucket that has an
         // AddressBook photo wins. Multiple handles → same contact → one
-        // `Contact` → one `avatarData`. Resolved-name buckets take their
+        // `Contact` → one `avatarData`. Person-key buckets take their
         // avatar from the resolved Contact; handle-key buckets stay nil
         // (raw handles never have a photo).
         struct Bucket {
@@ -448,6 +526,7 @@ public enum DashboardLoader {
             var received: Int = 0
             var total: Int = 0
             var avatarData: Data? = nil
+            var handles: [String] = []
         }
         var merged: [String: Bucket] = [:]
 
@@ -457,9 +536,9 @@ public enum DashboardLoader {
             let received: Int = row["received"] ?? 0
             let total: Int = row["total"] ?? 0
 
-            let (key, displayName, avatarData) = contactIdentity(forHandle: raw, contacts: contacts)
+            let (key, displayName, avatarData, handles) = contactIdentity(forHandle: raw, contacts: contacts)
 
-            var bucket = merged[key] ?? Bucket(name: displayName)
+            var bucket = merged[key] ?? Bucket(name: displayName, handles: handles)
             bucket.sent += sent
             bucket.received += received
             bucket.total += total
@@ -487,16 +566,26 @@ public enum DashboardLoader {
                     sent: b.sent,
                     received: b.received,
                     total: b.total,
-                    avatarData: b.avatarData
+                    avatarData: b.avatarData,
+                    handles: b.handles
                 )
             }
             .sorted { lhs, rhs in
                 if lhs.total != rhs.total { return lhs.total > rhs.total }
-                return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                // Two PEOPLE can share a display name now — fall through
+                // to the key so equal-total same-name rows order the same
+                // way here and in the aggregate recompute (Swift sort is
+                // not stable; without this the parity between the SQL
+                // snapshot and the preloaded aggregate could flip rows).
+                let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+                if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+                return lhs.key < rhs.key
             }
             .prefix(limit)
 
-        return Array(ranked)
+        // Collision hints go on AFTER the final cut: a suffix appears only
+        // when both same-named people are actually on screen together.
+        return applyContactDisambiguators(Array(ranked))
     }
 
     // MARK: - Top groups
@@ -1477,6 +1566,7 @@ public enum DashboardLoader {
         struct Acc {
             var displayName: String
             var avatarData: Data?
+            var handles: [String]
             // dayIndex -> (sent, received). We use a small dict here
             // because the same handle CAN have two rows for the same
             // day if it resolves through the COALESCE in two chats
@@ -1484,6 +1574,17 @@ public enum DashboardLoader {
             // partner — but defensive against pathological DBs).
             var byDay: [Int32: (sent: Int32, received: Int32)]
         }
+
+        // THE key scheme is `contactIdentity`'s — person identity for
+        // resolved contacts, normalized handle for unknowns. Keying this
+        // series any other way (the old `name:` display-name key) makes
+        // the preloaded aggregate disagree with the SQL snapshot — and
+        // conflates two different people who share a name (codex P1 #6).
+        // Memoized per raw handle: this query emits one row per
+        // (handle, day) — ~250k on the real DB — and the identity is
+        // constant per handle.
+        var identityByRawHandle:
+            [String: (key: String, displayName: String, avatarData: Data?, handles: [String])] = [:]
 
         var merged: [String: Acc] = [:]
         for row in rows {
@@ -1493,20 +1594,16 @@ public enum DashboardLoader {
             let sent: Int64 = row["sent"] ?? 0
             let received: Int64 = row["received"] ?? 0
 
-            let handle = Handle(raw: raw)
-            let resolvedContact = contacts.byHandle[handle]
-            let key: String
-            let displayName: String
-            let avatarData: Data?
-            if let resolved = resolvedContact, !resolved.displayName.isEmpty {
-                key = "name:\(resolved.displayName)"
-                displayName = resolved.displayName
-                avatarData = resolved.avatarData
+            let identity: (key: String, displayName: String, avatarData: Data?, handles: [String])
+            if let cached = identityByRawHandle[raw] {
+                identity = cached
             } else {
-                key = "handle:\(handle.normalized)"
-                displayName = raw
-                avatarData = nil
+                identity = contactIdentity(forHandle: raw, contacts: contacts)
+                identityByRawHandle[raw] = identity
             }
+            let key = identity.key
+            let displayName = identity.displayName
+            let avatarData = identity.avatarData
 
             let comps = calendar.dateComponents([.day], from: anchor, to: bucketDate)
             let dayIndex = Int32(comps.day ?? 0)
@@ -1527,6 +1624,7 @@ public enum DashboardLoader {
                 merged[key] = Acc(
                     displayName: displayName,
                     avatarData: avatarData,
+                    handles: identity.handles,
                     byDay: [dayIndex: (s, r)]
                 )
             }
@@ -1543,6 +1641,7 @@ public enum DashboardLoader {
                 key: key,
                 displayName: acc.displayName,
                 avatarData: acc.avatarData,
+                handles: acc.handles,
                 days: days
             ))
         }

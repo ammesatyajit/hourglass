@@ -66,20 +66,35 @@ public struct DailyCount: Sendable, Equatable {
 /// Per-contact daily timeline. Pre-resolved at preload time so recompute
 /// is purely a slice-and-sum.
 public struct ContactDailySeries: Sendable {
-    /// The key the loader uses for ranking — resolved display name when
-    /// the handle is in AddressBook, raw handle otherwise. Matches
-    /// `DashboardStats.ContactStat.key`.
+    /// The key the loader uses for ranking — `person:<Contact.personKey>`
+    /// for resolved contacts (PERSON identity, not display name — two
+    /// distinct people can share a name, codex P1 #6),
+    /// `handle:<normalized>` otherwise. Matches
+    /// `DashboardStats.ContactStat.key`; produced by
+    /// `DashboardLoader.contactIdentity`.
     public let key: String
     public let displayName: String
     public let avatarData: Data?
+    /// The person's own normalized handles (sorted), carried through so
+    /// range recomputes can emit share-addressable `ContactStat`s
+    /// without a DB trip — the share preselect must never reverse-map
+    /// through the display name (it can pick a same-named stranger).
+    public let handles: [String]
     /// Days that contain at least one message for this contact. Sorted
     /// by `dayIndex` ascending.
     public let days: [DailyCount]
 
-    public init(key: String, displayName: String, avatarData: Data?, days: [DailyCount]) {
+    public init(
+        key: String,
+        displayName: String,
+        avatarData: Data?,
+        handles: [String] = [],
+        days: [DailyCount]
+    ) {
         self.key = key
         self.displayName = displayName
         self.avatarData = avatarData
+        self.handles = handles
         self.days = days
     }
 }
@@ -351,16 +366,29 @@ public struct DashboardAllTimeAggregate: Sendable {
                 sent: s,
                 received: r,
                 total: t,
-                avatarData: series.avatarData
+                avatarData: series.avatarData,
+                handles: series.handles
             ))
         }
         contactStats.sort { (lhs, rhs) in
             if lhs.total != rhs.total { return lhs.total > rhs.total }
-            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+            // Same tie-break chain as `loadTopContacts`: name, then key.
+            // Two PEOPLE can share a display name (person-identity keying,
+            // codex P1 #6), and Swift's sort is not stable — without the
+            // key tie-break, equal-total same-name rows could order
+            // differently here vs the SQL snapshot and appear to swap
+            // when the aggregate takes over.
+            let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+            return lhs.key < rhs.key
         }
         if contactStats.count > topContactLimit {
             contactStats = Array(contactStats.prefix(topContactLimit))
         }
+        // Same-name collision hints, applied after the final cut with the
+        // same shared policy as the snapshot path — labels must agree
+        // when the aggregate replaces the SQL snapshot ~0.5s after open.
+        contactStats = DashboardLoader.applyContactDisambiguators(contactStats)
 
         // 5) Top groups — same shape but rank by `sentByYou`.
         var groupStats: [DashboardStats.GroupStat] = []

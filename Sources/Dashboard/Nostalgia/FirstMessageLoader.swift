@@ -73,11 +73,20 @@ public struct FirstMessageLoader: Sendable {
         var rankedByKey: [String: Ranked] = [:]
         for r in pool {
             rankedByKey[r.key] = r
-            // Find the resolved Contact whose displayName == this series key.
-            // (Series keys are display names for resolved contacts; raw-handle
-            //  keys won't match a contact and are simply skipped — they're not
-            //  "your people" with a name to celebrate.)
-            if let contact = contacts.allContacts.first(where: { $0.displayName == r.key }) {
+            // Find the resolved Contact whose PERSON KEY matches this series
+            // key. (Series keys are `person:<Contact.personKey>` for resolved
+            // contacts — see `DashboardLoader.contactIdentity`; `handle:` keys
+            // won't match a contact and are simply skipped — they're not
+            // "your people" with a name to celebrate.)
+            //
+            // NOTE: the previous comparison here was `$0.displayName == r.key`
+            // — it predated the prefixed key scheme and could never match a
+            // `name:`-prefixed key, leaving this loader's pool resolution
+            // dead. Matching on the shared key helper both revives it and
+            // keeps two same-named contacts separate (codex P1 #6).
+            if let contact = contacts.allContacts.first(where: {
+                DashboardLoader.contactKey(for: $0) == r.key
+            }) {
                 for h in contact.handles {
                     keyByNormalizedHandle[h.normalized] = r.key
                 }

@@ -212,7 +212,11 @@ struct OverviewPage: View {
             entries: stats.topContacts.map { stat in
                 TopListEntry(
                     id: stat.key,
-                    displayName: stat.displayName,
+                    // `displayLabel` carries a short handle hint ONLY when
+                    // two same-named people are both on this leaderboard
+                    // (person-identity keying, codex P1 #6); otherwise
+                    // it's the plain display name.
+                    displayName: stat.displayLabel,
                     primary: stat.total,
                     secondaryPair: .init(left: stat.sent, right: stat.received),
                     secondaryLabel: nil,
@@ -227,6 +231,9 @@ struct OverviewPage: View {
                 // Open the texting profile anchored to the clicked row.
                 // The old jump-to-search action lives on as the card's
                 // "Search messages" button, so no capability is lost.
+                // (The card resolves its search by stat KEY → pure
+                // display name, so the hinted row label never leaks
+                // into the search query.)
                 profilePersonKey = entry.id
             },
             actionTooltip: "View texting profile",
@@ -246,14 +253,17 @@ struct OverviewPage: View {
                 } ?? "\(entry.primary.formatted()) messages"
                 var photo: Data?
                 if case .person(let bytes) = entry.avatar { photo = bytes }
+                let stat = stats.topContacts.first { $0.key == entry.id }
                 return LeaderboardShareCard.Spec(
                     kind: .person,
                     rank: rank,
-                    displayName: entry.displayName,
+                    // Pure name on the card — the recipient is already the
+                    // unambiguous person; the hint is an on-screen-only aid.
+                    displayName: stat?.displayName ?? entry.displayName,
                     detail: detail,
                     timeframe: shareTimeframe,
                     avatarData: photo,
-                    recipient: shareRecipient(for: entry)
+                    recipient: shareRecipient(for: stat)
                 )
             },
             visibleRowCount: 8,
@@ -442,27 +452,20 @@ struct OverviewPage: View {
     }
 
     /// Best Messages handle for a person row, so the share picker can lead
-    /// with "Message <name>". Handle-keyed rows carry their own address in
-    /// the entry id; name-keyed rows reverse-map through ResolvedContacts.
-    /// Phone numbers win over emails (more likely to be the live iMessage
-    /// address); nil (no reachable handle, or a group) drops the entry.
-    private func shareRecipient(for entry: TopListEntry) -> LeaderboardShareCard.Recipient? {
-        var photo: Data?
-        if case .person(let bytes) = entry.avatar { photo = bytes }
-        if entry.id.hasPrefix("handle:") {
-            let handle = String(entry.id.dropFirst("handle:".count))
-            return handle.isEmpty
-                ? nil
-                : .init(name: entry.displayName, handles: [handle], avatarData: photo)
-        }
-        guard let contacts = viewModel.contacts else { return nil }
-        let handles = contacts.byHandle
-            .filter { $0.value.displayName == entry.displayName }
-            .map(\.key.normalized)
-            .sorted()
-        let phone = handles.first { $0.hasPrefix("+") || $0.first?.isNumber == true }
-        guard let best = phone ?? handles.first else { return nil }
-        return .init(name: entry.displayName, handles: [best], avatarData: photo)
+    /// with "Message <name>". Drawn from the SELECTED person's own
+    /// `ContactStat.handles` only — never from a display-name reverse map
+    /// through ResolvedContacts, which conflated two different people who
+    /// share a name and could preselect the wrong one's number (codex
+    /// audit P1 #6). Phone numbers win over emails (more likely to be the
+    /// live iMessage address); nil (no stat / no reachable handle) drops
+    /// the entry.
+    private func shareRecipient(
+        for stat: DashboardStats.ContactStat?
+    ) -> LeaderboardShareCard.Recipient? {
+        guard let stat,
+              let best = stat.preferredShareHandle,
+              !best.isEmpty else { return nil }
+        return .init(name: stat.displayName, handles: [best], avatarData: stat.avatarData)
     }
 
     private var shareTimeframe: String {

@@ -279,6 +279,22 @@ public final class NostalgiaViewModel {
     private func refilter() {
         let hidden = hiddenFromNostalgia
 
+        // The persisted hidden set is a historical MIX of bare display
+        // names (most hide buttons), legacy `name:<displayName>` series
+        // keys (pre-2026-12 keying), and current `person:<personKey>` /
+        // `handle:<normalized>` keys (dismissDormant). Key-filtered
+        // surfaces must honor ALL spellings, or re-keying the contact
+        // series would resurface people hidden under the old scheme.
+        // Matching the display name too is deliberately conservative: it
+        // can suppress BOTH same-named people when one was hidden by
+        // name — hiding too much is the safe direction for surfaces that
+        // exist to avoid resurfacing someone.
+        func isHiddenPerson(key: String, name: String) -> Bool {
+            hidden.contains(key)
+                || hidden.contains(name)
+                || hidden.contains("name:\(name)")
+        }
+
         // --- Per-chat timelines (primary surface) ---
         // Drop a whole 1:1 story when its partner is hidden; within any story,
         // drop moments about a hidden person (a hidden member's join/leave/peak
@@ -305,11 +321,11 @@ public final class NostalgiaViewModel {
         rekindleReminders = allRekindle.filter { !hidden.contains($0.name) }
 
         // --- Legacy generic surfaces ---
-        dormantFriends = allDormant.filter { !hidden.contains($0.key) }
-        streaks = allStreaks.filter { !hidden.contains($0.key) }
-        eras = allEras.filter { !hidden.contains($0.topContactKey) }
+        dormantFriends = allDormant.filter { !isHiddenPerson(key: $0.key, name: $0.displayName) }
+        streaks = allStreaks.filter { !isHiddenPerson(key: $0.key, name: $0.displayName) }
+        eras = allEras.filter { !isHiddenPerson(key: $0.topContactKey, name: $0.topContactName) }
         firstMessages = allFirstMessages.filter { !hidden.contains($0.displayName) }
-        milestones = allMilestones.filter { !hidden.contains($0.key) }
+        milestones = allMilestones.filter { !isHiddenPerson(key: $0.key, name: $0.displayName) }
 
         // Per-message surfaces: drop a row when the person it surfaces (the 1:1
         // partner, or the sender) is hidden. Group messages stay unless the

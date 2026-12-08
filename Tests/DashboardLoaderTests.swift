@@ -206,7 +206,7 @@ final class DashboardLoaderTests: XCTestCase {
             // Unknown key → empty.
             let bogus = try DashboardLoader.loadTopContacts(
                 db: database, dateRange: nil, contacts: contacts, limit: 50,
-                restrictToContactKeys: ["name:Nobody At All"]
+                restrictToContactKeys: ["person:+19998887777"]
             )
             XCTAssertTrue(bogus.isEmpty, "A non-matching restriction set yields no contacts.")
         }
@@ -360,6 +360,264 @@ final class DashboardLoaderTests: XCTestCase {
         let names = stats.topContacts.map(\.displayName)
         XCTAssertFalse(names.contains("+15551234567"))
         XCTAssertFalse(names.contains("friend@example.com"))
+    }
+
+    // MARK: - Person-identity contact keying (codex audit P1 #6)
+
+    /// Throwaway chat.db for the same-name-distinct-contacts scenarios:
+    ///   - chat 50 (1:1, handle 11 `+15551110001`): 2 sent + 1 received
+    ///     — Alex A's phone chat, day D1
+    ///   - chat 52 (1:1, handle 13 `alex@example.com`): 1 sent + 1
+    ///     received — Alex A's EMAIL chat (same person, second handle)
+    ///   - chat 51 (1:1, handle 12 `+15552220002`): 1 sent + 2 received
+    ///     — Alex B, a DIFFERENT person who shares the display name
+    ///   - chats 53/54 (1:1): two handle ROWS with the IDENTICAL raw id
+    ///     `+15559990009` (per-service duplicate rows, as real chat.dbs
+    ///     have) — 1 sent + 1 received across the pair, UNRESOLVED
+    /// All timestamps on local-noon D1 + ≤7h offsets per the fixture
+    /// timezone rules (see `groupDBDay1`).
+    private func makeSameNameContactsDatabase() throws -> ChatDatabase {
+        let d1 = Self.groupDBDay1
+        let hour = Self.groupDBHour
+
+        let setupSQL = """
+            INSERT INTO handle (ROWID, id) VALUES
+                (11, '+15551110001'), (12, '+15552220002'),
+                (13, 'alex@example.com'),
+                (14, '+15559990009'), (15, '+15559990009');
+
+            INSERT INTO chat (ROWID, guid, style, display_name) VALUES
+                (50, 'iMessage;-;alexA-phone', 45, NULL),
+                (51, 'iMessage;-;alexB-phone', 45, NULL),
+                (52, 'iMessage;-;alexA-email', 45, NULL),
+                (53, 'iMessage;-;stranger-im', 45, NULL),
+                (54, 'SMS;-;stranger-sms',     45, NULL);
+
+            INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
+                (50, 11), (51, 12), (52, 13), (53, 14), (54, 15);
+            """
+
+        // (rowid, chat, is_from_me, handle, date)
+        let messages: [(Int64, Int64, Int, Int64?, Int64)] = [
+            // chat 50 — Alex A phone: 2 sent + 1 received
+            (3001, 50, 1, nil, d1),
+            (3002, 50, 1, nil, d1 + hour),
+            (3003, 50, 0, 11, d1 + 2 * hour),
+            // chat 52 — Alex A email: 1 sent + 1 received
+            (3021, 52, 1, nil, d1 + 3 * hour),
+            (3022, 52, 0, 13, d1 + 4 * hour),
+            // chat 51 — Alex B: 1 sent + 2 received
+            (3011, 51, 1, nil, d1 + 2 * hour),
+            (3012, 51, 0, 12, d1 + 3 * hour),
+            (3013, 51, 0, 12, d1 + 4 * hour),
+            // chats 53/54 — unresolved per-service twin handles
+            (3031, 53, 1, nil, d1 + 5 * hour),
+            (3041, 54, 0, 15, d1 + 6 * hour),
+        ]
+        return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
+    }
+
+    /// TWO DISTINCT resolved contacts, both displaying as "Alex Lee":
+    /// Alex A owns the phone `+15551110001` AND the email; Alex B owns
+    /// only `+15552220002`. The `+15559990009` twins stay unresolved.
+    private func sameNameAlexContacts() -> ResolvedContacts {
+        let aPhone = Handle(raw: "+15551110001")
+        let aEmail = Handle(raw: "alex@example.com")
+        let bPhone = Handle(raw: "+15552220002")
+        let alexA = Contact(displayName: "Alex Lee", handles: [aPhone, aEmail])
+        let alexB = Contact(displayName: "Alex Lee", handles: [bPhone])
+        return ResolvedContacts(
+            byHandle: [aPhone: alexA, aEmail: alexA, bPhone: alexB],
+            allContacts: [alexA, alexB]
+        )
+    }
+
+    /// P1 #6 (dashboard half): two genuinely different contacts who share
+    /// a display name must stay TWO leaderboard rows with their own
+    /// counts — the old `name:` keying folded them into one. On-screen
+    /// labels must differ (handle-derived hint) exactly because the
+    /// names don't.
+    func testTwoDistinctSameNamedContactsStaySeparateRows() throws {
+        let db = try makeSameNameContactsDatabase()
+        let stats = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopContacts(
+                db: sqlDb, dateRange: nil, contacts: sameNameAlexContacts(), limit: 50
+            )
+        }
+
+        let alexRows = stats.filter { $0.displayName == "Alex Lee" }
+        XCTAssertEqual(alexRows.count, 2,
+                       "Two distinct same-named contacts must be two rows (pre-fix: one conflated row).")
+
+        let alexA = try XCTUnwrap(alexRows.first { $0.key == "person:+15551110001" },
+                                  "Alex A keys on HER person identity, not the shared name.")
+        XCTAssertEqual(alexA.sent, 3, "Alex A: 2 sent (phone chat) + 1 sent (email chat).")
+        XCTAssertEqual(alexA.received, 2, "Alex A: 1 received per chat.")
+        XCTAssertEqual(alexA.total, 5)
+
+        let alexB = try XCTUnwrap(alexRows.first { $0.key == "person:+15552220002" })
+        XCTAssertEqual(alexB.sent, 1)
+        XCTAssertEqual(alexB.received, 2)
+        XCTAssertEqual(alexB.total, 3)
+
+        // Collision on screen → the two labels must differ, and both must
+        // still lead with the real name.
+        XCTAssertNotEqual(alexA.displayLabel, alexB.displayLabel,
+                          "Same-named rows need distinguishable labels.")
+        XCTAssertEqual(alexA.displayLabel, "Alex Lee (…0001)")
+        XCTAssertEqual(alexB.displayLabel, "Alex Lee (…0002)")
+        // Pure display name stays unsuffixed — search handoff and share
+        // cards use it.
+        XCTAssertEqual(alexA.displayName, "Alex Lee")
+    }
+
+    /// Regression guard for the INTENDED merge: one person's several
+    /// handles (phone + email) still collapse to a single row — person-
+    /// identity keying must only separate different people.
+    func testSamePersonPhoneAndEmailHandlesStayOneRow() throws {
+        let db = try makeSameNameContactsDatabase()
+        let stats = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopContacts(
+                db: sqlDb, dateRange: nil, contacts: sameNameAlexContacts(), limit: 50
+            )
+        }
+
+        let alexARows = stats.filter { $0.key == "person:+15551110001" }
+        XCTAssertEqual(alexARows.count, 1,
+                       "Alex A's phone chat and email chat must fold into ONE row.")
+        XCTAssertEqual(alexARows.first?.total, 5,
+                       "The one row carries BOTH chats' messages (3 + 2).")
+        // Neither of her raw handles appears as its own entry.
+        let names = stats.map(\.displayName)
+        XCTAssertFalse(names.contains("alex@example.com"))
+        XCTAssertFalse(names.contains("+15551110001"))
+    }
+
+    /// Unresolved handles keep handle-identity semantics: two handle ROWS
+    /// carrying the same raw value are the same address → one bucket,
+    /// keyed `handle:<normalized>`, no hint suffix (no name collision).
+    func testUnresolvedEqualRawHandlesStayHandleKeyed() throws {
+        let db = try makeSameNameContactsDatabase()
+        let stats = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopContacts(
+                db: sqlDb, dateRange: nil, contacts: sameNameAlexContacts(), limit: 50
+            )
+        }
+
+        let strangers = stats.filter { $0.key.hasPrefix("handle:") }
+        XCTAssertEqual(strangers.count, 1,
+                       "Per-service twin handle rows with one raw value stay ONE bucket.")
+        let stranger = try XCTUnwrap(strangers.first)
+        XCTAssertEqual(stranger.key, "handle:+15559990009")
+        XCTAssertEqual(stranger.sent, 1)
+        XCTAssertEqual(stranger.received, 1)
+        XCTAssertNil(stranger.disambiguator, "No same-name collision → no suffix.")
+        XCTAssertEqual(stranger.displayLabel, stranger.displayName)
+        XCTAssertEqual(stranger.handles, ["+15559990009"])
+    }
+
+    /// The SQL snapshot and the preloaded all-time aggregate must agree on
+    /// keys, counts, labels AND handle lists for the two-Alex fixture —
+    /// otherwise the leaderboard visibly changes when the aggregate swaps
+    /// in ~0.5s after the dashboard opens.
+    func testSnapshotMatchesAggregateOnSameNameContacts() throws {
+        let db = try makeSameNameContactsDatabase()
+        let contacts = sameNameAlexContacts()
+
+        let snapshot = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopContacts(
+                db: sqlDb, dateRange: nil, contacts: contacts, limit: 50
+            )
+        }
+        let aggregate = try DashboardLoader.loadAllTimeAggregateSync(
+            database: db,
+            contacts: contacts,
+            calendar: .current
+        )
+        let derived = aggregate.recomputeForRange(nil)
+
+        XCTAssertEqual(derived.topContacts.count, snapshot.count,
+                       "Both paths must surface the same people.")
+        for (lhs, rhs) in zip(derived.topContacts, snapshot) {
+            XCTAssertEqual(lhs.key, rhs.key, "Person keys must match across paths.")
+            XCTAssertEqual(lhs.displayName, rhs.displayName)
+            XCTAssertEqual(lhs.displayLabel, rhs.displayLabel,
+                           "Collision hints must agree across paths.")
+            XCTAssertEqual(lhs.sent, rhs.sent)
+            XCTAssertEqual(lhs.received, rhs.received)
+            XCTAssertEqual(lhs.total, rhs.total)
+            XCTAssertEqual(lhs.handles, rhs.handles,
+                           "Share-preselect feedstock must agree across paths.")
+        }
+        // Belt-and-braces: the aggregate path independently separates the
+        // two Alexes (not merely "matches whatever the snapshot did").
+        XCTAssertEqual(
+            derived.topContacts.filter { $0.displayName == "Alex Lee" }.count, 2
+        )
+    }
+
+    /// Share preselect feedstock: each row exposes ONLY its own person's
+    /// addresses, and the preferred handle is that person's phone — the
+    /// old display-name reverse map could hand Alex A's card Alex B's
+    /// number.
+    func testSharePreselectDrawsFromOwnHandlesOnly() throws {
+        let db = try makeSameNameContactsDatabase()
+        let stats = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopContacts(
+                db: sqlDb, dateRange: nil, contacts: sameNameAlexContacts(), limit: 50
+            )
+        }
+
+        let alexA = try XCTUnwrap(stats.first { $0.key == "person:+15551110001" })
+        let alexB = try XCTUnwrap(stats.first { $0.key == "person:+15552220002" })
+
+        XCTAssertEqual(alexA.handles, ["+15551110001", "alex@example.com"],
+                       "Alex A's row carries exactly HER handles (sorted, phone first).")
+        XCTAssertFalse(alexA.handles.contains("+15552220002"),
+                       "The other Alex's number must never appear on this row.")
+        XCTAssertEqual(alexA.preferredShareHandle, "+15551110001",
+                       "Preselect leads with the person's own phone.")
+
+        XCTAssertEqual(alexB.handles, ["+15552220002"])
+        XCTAssertFalse(alexB.handles.contains(where: { $0.hasPrefix("+15551") || $0.contains("@") }),
+                       "Alex B's row carries none of Alex A's addresses.")
+        XCTAssertEqual(alexB.preferredShareHandle, "+15552220002")
+
+        // Email-only person → preselect falls back to the email.
+        let emailOnly = DashboardStats.ContactStat(
+            key: "person:e@x.com", displayName: "E", sent: 0, received: 0,
+            total: 0, handles: ["e@x.com"]
+        )
+        XCTAssertEqual(emailOnly.preferredShareHandle, "e@x.com")
+    }
+
+    /// When two colliding rows' SHORT hints also collide (phones sharing
+    /// their last four digits), the hint escalates to the full first
+    /// handle — labels must still come out distinct. Non-colliding names
+    /// stay unsuffixed.
+    func testContactDisambiguatorEscalatesOnEqualShortHints() throws {
+        let stats = [
+            DashboardStats.ContactStat(
+                key: "person:+14150000100", displayName: "Sam Doe",
+                sent: 5, received: 5, total: 10, handles: ["+14150000100"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+16500000100", displayName: "Sam Doe",
+                sent: 3, received: 3, total: 6, handles: ["+16500000100"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+12125550123", displayName: "Zoe Unique",
+                sent: 1, received: 1, total: 2, handles: ["+12125550123"]
+            ),
+        ]
+        let out = DashboardLoader.applyContactDisambiguators(stats)
+
+        XCTAssertEqual(out[0].disambiguator, "+14150000100",
+                       "Equal last-4 hints escalate to the full handle.")
+        XCTAssertEqual(out[1].disambiguator, "+16500000100")
+        XCTAssertNotEqual(out[0].displayLabel, out[1].displayLabel)
+        XCTAssertNil(out[2].disambiguator, "Unique names stay untouched.")
+        XCTAssertEqual(out[2].displayLabel, "Zoe Unique")
     }
 
     // MARK: - Tapback exclusion

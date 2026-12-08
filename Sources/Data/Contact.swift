@@ -11,10 +11,25 @@ import Foundation
 
 public struct Contact: Hashable, Sendable, Identifiable {
 
-    /// Stable identity within this app session. We use the resolved display
-    /// name as the merge key (per reference scripts: "merge by resolved name"),
-    /// so this id is deterministic per name.
-    public var id: String { displayName }
+    /// Stable identity within this app session — the person key, NOT the
+    /// display name. Two distinct AddressBook records can share a display
+    /// name (two different people named "Alex Lee"); keying anything by
+    /// name conflates them (codex audit P1 #6).
+    public var id: String { personKey }
+
+    /// Per-PERSON identity key: the lexicographically smallest normalized
+    /// handle owned by this contact. `ContactResolver`'s union-find
+    /// guarantees a handle belongs to at most ONE resolved contact, so
+    /// this key is unique across people, and it's deterministic across
+    /// launches as long as the contact's handle set is stable. Contacts
+    /// with no handles fall back to the display name — they can never be
+    /// resolved from a chat.db handle, so they never reach handle-keyed
+    /// aggregation anyway.
+    ///
+    /// Consumers (e.g. `DashboardLoader.contactIdentity`) key per-person
+    /// stats on this instead of `displayName` so same-named distinct
+    /// people stay separate while one person's many handles still merge.
+    public let personKey: String
 
     /// "First Last" (or just one of them when the other is missing).
     public let displayName: String
@@ -32,9 +47,17 @@ public struct Contact: Hashable, Sendable, Identifiable {
     /// See `docs/contact-avatars.md` for the storage format.
     public let avatarData: Data?
 
-    public init(displayName: String, handles: Set<Handle>, avatarData: Data? = nil) {
+    public init(
+        displayName: String,
+        handles: Set<Handle>,
+        avatarData: Data? = nil,
+        personKey: String? = nil
+    ) {
         self.displayName = displayName
         self.handles = handles
         self.avatarData = avatarData
+        self.personKey = personKey
+            ?? handles.map(\.normalized).min()
+            ?? displayName
     }
 }
