@@ -178,8 +178,14 @@ public struct MessageSearch: Sendable {
     ///   "sent by me."
     /// - `to:person`: messages SENT TO person — `is_from_me = 1` AND chat
     ///   participants include `person`. Multiple `to:` AND together.
-    /// - `before:date` / `after:date` / `on:date`: explicit date operators.
-    ///   `on:` is shorthand for "between start and end of that day".
+    /// - `before:date` / `after:date` / `on:date`: explicit date operators,
+    ///   half-open on local calendar days: `on:D` = [D 00:00, D+1 00:00) —
+    ///   a message at exactly local midnight belongs to that one day only;
+    ///   `before:D` is strictly before D begins (all of D excluded);
+    ///   `after:D` starts at D+1's first local instant (all of D excluded).
+    ///   An unparseable date value (`on:nonesuch`) makes the whole query
+    ///   unsatisfiable (zero results) rather than silently unfiltered —
+    ///   see `ParsedQuery.invalidDateTokens`.
     /// - `last:7d` / `last:24h` / `last:2w` / `last:3mo` / `last:1y`: relative
     ///   delta from now. `last:N` (bare) means N days.
     /// - Natural date strings as operator values: `before:yesterday`,
@@ -719,12 +725,23 @@ public struct MessageSearch: Sendable {
         /// chat by its participant (groups not matched by participant).
         public let withFilters: [String]
         public let dateRange: ClosedRange<Date>?
-        /// True when the parser saw multiple date constraints whose
-        /// intersection was empty — e.g. `last:7d before:2020-01-01`.
-        /// Callers should short-circuit to zero results when this is set.
-        /// Codex audit H1 (2026-05-25). Defaults to `false` for backward
-        /// compat with tests that construct `ParsedQuery` directly.
+        /// True when the date constraint is UNSATISFIABLE — either the
+        /// parser saw multiple date constraints whose intersection was
+        /// empty (`last:7d before:2020-01-01`, codex audit H1 2026-05-25),
+        /// or a date operator's value failed to parse (`on:nonesuch` —
+        /// see `invalidDateTokens`; codex audit P2 2026-12-08). Callers
+        /// short-circuit to zero results when this is set — a filter the
+        /// user asked for must never silently broaden the search.
+        /// Defaults to `false` for backward compat with tests that
+        /// construct `ParsedQuery` directly.
         public let dateConstraintIsEmpty: Bool
+        /// Date-operator tokens whose value did not parse as a date
+        /// (`on:nonesuch`, `before:2024-02-31`). Non-empty implies
+        /// `dateConstraintIsEmpty` — the broken filter is treated as
+        /// unsatisfiable (zero results), NOT dropped. Surfaced so the UI
+        /// can tell the user which value it couldn't read
+        /// (`SearchViewModel` routes it into the existing error banner).
+        public let invalidDateTokens: [Token]
         /// Reaction-thresholds + kind filters parsed from `reactions:` tokens.
         public let reactionFilters: [ReactionFilter]
         /// Content-type filters parsed from `type:` tokens. Multiple values
@@ -742,6 +759,7 @@ public struct MessageSearch: Sendable {
             withFilters: [String] = [],
             dateRange: ClosedRange<Date>? = nil,
             dateConstraintIsEmpty: Bool = false,
+            invalidDateTokens: [Token] = [],
             reactionFilters: [ReactionFilter] = [],
             typeFilters: [TypeFilter] = [],
             tokens: [Token] = []
@@ -753,6 +771,7 @@ public struct MessageSearch: Sendable {
             self.withFilters = withFilters
             self.dateRange = dateRange
             self.dateConstraintIsEmpty = dateConstraintIsEmpty
+            self.invalidDateTokens = invalidDateTokens
             self.reactionFilters = reactionFilters
             self.typeFilters = typeFilters
             self.tokens = tokens
@@ -780,7 +799,8 @@ public struct MessageSearch: Sendable {
     public static func parseQuery(
         _ phrase: String,
         contacts: ResolvedContacts? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        calendar: Calendar = .current
     ) -> ParsedQuery {
         let tokens = tokenize(phrase)
         var freeText = ""
@@ -790,6 +810,7 @@ public struct MessageSearch: Sendable {
         var withs: [String] = []
         var dateRanges: [ClosedRange<Date>] = []
         var dateInstants: [(TokenPrefix, Date)] = []
+        var invalidDateTokens: [Token] = []
         var reactionFilters: [ReactionFilter] = []
         var typeFilters: [TypeFilter] = []
         var recognized: [Token] = []
@@ -839,7 +860,22 @@ public struct MessageSearch: Sendable {
                     continue
                 }
             case .before, .after, .on, .last:
-                if let expr = DateParser.parse(raw, now: now) {
+                // Operator boundary semantics — uniform and HALF-OPEN on
+                // local calendar periods. `DateParser` ranges carry an
+                // EXCLUSIVE upper bound (the next period's first instant)
+                // and `dateClause`/`metaDateClause` render `>= lo AND < hi`:
+                //
+                //   on:X / last:X → [X.start, X.end)  — X's own instants only.
+                //   before:X      → (-∞, X.start)     — strictly before X
+                //                   begins; `before:2024-05-22` excludes ALL
+                //                   of May 22.
+                //   after:X       → [X.end, ∞)        — strictly after X
+                //                   ends; `after:2024-05-22` begins at May
+                //                   23's first local instant.
+                //
+                // So `after:D-1 before:D+1` is exactly day D, and a message
+                // at local midnight of D matches `on:D` and nothing else.
+                if let expr = DateParser.parse(raw, now: now, calendar: calendar) {
                     switch expr {
                     case .range(let r):
                         switch prefix {
@@ -854,6 +890,19 @@ public struct MessageSearch: Sendable {
                     case .instant(let d):
                         dateInstants.append((prefix, d))
                     }
+                } else {
+                    // Unparseable date value (`on:nonesuch`). The operator
+                    // is recognized, so the token is consumed out of the
+                    // free text — but a filter the user asked for must
+                    // never silently vanish and broaden the search to all
+                    // history (codex audit P2, 2026-12-08). Record it: the
+                    // whole date constraint becomes unsatisfiable (zero
+                    // results, via `dateConstraintIsEmpty` below) and the
+                    // token is surfaced on `invalidDateTokens` so the UI
+                    // can say which value it couldn't read.
+                    invalidDateTokens.append(
+                        Token(prefix: prefix, value: raw, range: token.range)
+                    )
                 }
             }
             recognized.append(Token(prefix: prefix, value: raw, range: token.range))
@@ -888,10 +937,10 @@ public struct MessageSearch: Sendable {
             case .before: r = Date.distantPast...d
             case .after: r = d...Date.distantFuture
             case .on:
-                let cal = Calendar.current
-                let start = cal.startOfDay(for: d)
-                let end = cal.date(byAdding: .day, value: 1, to: start) ?? start
-                r = start...end
+                guard let day = DateParser.dayRange(containing: d, calendar: calendar) else {
+                    continue
+                }
+                r = day
             default: continue
             }
             if let existing = combined {
@@ -913,7 +962,11 @@ public struct MessageSearch: Sendable {
             toFilters: tos,
             withFilters: withs,
             dateRange: combined,
-            dateConstraintIsEmpty: contradictory,
+            // Contradictory ranges OR any unparseable date value — both
+            // mean "the user's date filter cannot be honored", and the
+            // honest result is zero rows, never a broadened search.
+            dateConstraintIsEmpty: contradictory || !invalidDateTokens.isEmpty,
+            invalidDateTokens: invalidDateTokens,
             reactionFilters: reactionFilters,
             typeFilters: typeFilters,
             tokens: recognized
@@ -996,7 +1049,13 @@ public struct MessageSearch: Sendable {
     static func intersect(_ a: ClosedRange<Date>, _ b: ClosedRange<Date>) -> ClosedRange<Date>? {
         let lower = max(a.lowerBound, b.lowerBound)
         let upper = min(a.upperBound, b.upperBound)
-        guard lower <= upper else { return nil }
+        // STRICT: date ranges are half-open `[lo, hi)` (the upper bound is
+        // the exclusive end instant — see DateExpression.swift), so
+        // `lower == upper` is the empty set. Adjacent days share exactly
+        // that boundary instant: `on:yesterday on:today` must come out
+        // EMPTY (contradictory), not as a degenerate one-instant range the
+        // SQL then can't match anyway.
+        guard lower < upper else { return nil }
         return lower...upper
     }
 
@@ -1024,7 +1083,8 @@ public struct MessageSearch: Sendable {
         case let (a?, b?):
             let lower = max(a.lowerBound, b.lowerBound)
             let upper = min(a.upperBound, b.upperBound)
-            return lower <= upper ? .range(lower...upper) : .empty
+            // Strict `<` — same half-open emptiness rule as `intersect`.
+            return lower < upper ? .range(lower...upper) : .empty
         }
     }
 
@@ -1940,12 +2000,22 @@ public struct MessageSearch: Sendable {
     ///   - `.range(r)` → half-open `>= lo AND < hi` (codex L1 fix —
     ///     the previous `BETWEEN ? AND ?` was inclusive on both ends,
     ///     so an `on:2024-05-22` window ending at `2024-05-23 00:00:00`
-    ///     also matched midnight of May 23).
+    ///     also matched midnight of May 23). The range's upper bound IS
+    ///     the exclusive end instant by convention (DateExpression.swift)
+    ///     — this is the single place day boundaries become SQL for the
+    ///     INSTR engine, and a midnight row belongs to exactly one day.
+    ///     `FTSSearcher.metaDateClause` MUST stay in lockstep (codex P2,
+    ///     2026-12-08: it was still BETWEEN, so the two engines disagreed
+    ///     about rows at exactly local midnight).
     ///   - `.empty` → `AND 0` (codex H1 fix — contradictory filters
     ///     short-circuit to zero rows instead of falling through to
     ///     "no filter" and silently broadening).
     ///
     /// Also handles the nanoseconds-OR-seconds case from `plans.md`.
+    /// Bound exactness: `MessageDate.nanosecondsSinceMacEpoch` converts
+    /// whole-second calendar bounds EXACTLY (its old Double product was up
+    /// to ±64 ns off, enough to strand an exactly-midnight ns row on the
+    /// wrong side of this cutoff).
     static func dateClause(constraint: DateConstraint) -> (String, [DatabaseValueConvertible]) {
         switch constraint {
         case .unbounded:

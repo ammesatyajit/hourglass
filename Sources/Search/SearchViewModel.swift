@@ -641,6 +641,15 @@ public final class SearchViewModel {
         isSearching = true
         errorMessage = nil
 
+        // An unparseable date value (`on:nonesuch`) makes the parsed
+        // constraint UNSATISFIABLE — both engines return zero rows instead
+        // of silently dropping the filter and searching all history (codex
+        // P2, 2026-12-08). Re-parse here (microseconds; the panel already
+        // re-parses every render for its chips) so that zero-result page
+        // carries the EXISTING error banner naming the bad value, rather
+        // than looking like "no matches". Date parsing needs no contacts.
+        let invalidDateTokens = MessageSearch.parseQuery(phrase).invalidDateTokens
+
         // Decide which engine to use. Cheap (microsecond) freshness check.
         let useFTS: Bool
         if let store = indexStore, let chatDB = database {
@@ -706,6 +715,14 @@ public final class SearchViewModel {
             self.olderPageCursor = res.last?.pageCursor
             self.canLoadOlder = res.count >= Self.liveResultCap
                 && res.last?.pageCursor != nil
+            // Surface the broken date filter through the existing error
+            // band (it renders when results are empty — which an
+            // unsatisfiable date constraint guarantees).
+            if let bad = invalidDateTokens.first {
+                self.errorMessage = "Unrecognized date in "
+                    + "\(bad.prefix.rawValue)\(bad.value) — showing no results. "
+                    + "Dates look like 2024-05-22, \"May 8\", yesterday, or last:7d."
+            }
         case .failure(let err):
             // A cancelled scan is the SUCCESSOR search's doing, never an
             // error the user should see — the newer search owns the UI now.

@@ -49,19 +49,29 @@ public enum MessageDate {
     /// Saturates at Int64.min / Int64.max for dates outside the representable
     /// range. `Date.distantPast` and `Date.distantFuture` are common range
     /// bounds (e.g. the FTS5 path uses them to mean "unbounded"); without
-    /// saturation the multiplication overflows Int64 and crashes.
+    /// saturation the arithmetic overflows Int64 and crashes.
+    ///
+    /// EXACT for whole-second instants (calendar day boundaries): the old
+    /// single Double product `seconds * 1e9` has a 128 ns ulp at modern
+    /// dates (~8e17 ns), so a local-midnight bound could land up to ±64 ns
+    /// off the true instant — enough to put an exactly-midnight row on the
+    /// wrong side of a half-open day cutoff (same failure class as the
+    /// dashboard's 64-ns finding, codex 2026-12-07; fixed here for the
+    /// search engines' shared conversion, 2026-12-08). Whole seconds up to
+    /// ~9e9 are exactly representable in Double, so splitting into whole +
+    /// fractional parts and doing the big multiply in Int64 is exact for
+    /// them, and within 1 ns for arbitrary instants.
     public static func nanosecondsSinceMacEpoch(from date: Date) -> Int64 {
-        let secondsSinceMacEpoch = date.timeIntervalSince1970 - macEpochOffset
-        let scaled = secondsSinceMacEpoch * 1_000_000_000.0
-        // Saturate. We bound by the Int64 representable range as Doubles —
-        // Int64.max as Double has rounding error so use a comfortably-smaller
-        // power-of-two literal that's exactly representable AND well outside
-        // any plausible date (year ~290 billion AD).
-        let intMax: Double = Double(Int64.max - 1_000_000)
-        let intMin: Double = Double(Int64.min + 1_000_000)
-        if !scaled.isFinite || scaled >= intMax { return Int64.max }
-        if scaled <= intMin { return Int64.min }
-        return Int64(scaled)
+        let seconds = date.timeIntervalSince1970 - macEpochOffset
+        // Int64 nanoseconds top out at ±~9.22e9 seconds (~year 2293 on the
+        // positive side). Saturate at ±9e9 s so every step below stays
+        // comfortably inside Int64 — same observable behavior as before
+        // for distantPast/distantFuture.
+        if !seconds.isFinite || seconds >= 9.0e9 { return Int64.max }
+        if seconds <= -9.0e9 { return Int64.min }
+        let whole = seconds.rounded(.down)          // exact (|whole| < 2^53)
+        let frac = seconds - whole                  // in [0, 1), exact
+        return Int64(whole) * 1_000_000_000 + Int64((frac * 1_000_000_000.0).rounded())
     }
 
     /// Convert a `Date` to Mac-absolute-time in **seconds**.

@@ -614,6 +614,14 @@ public struct FTSSearcher: Sendable {
     /// Date clause against `message_meta.date`. Same ns/seconds disambiguation
     /// as `MessageSearch.dateClause` but written against the indexed column
     /// on the mirror side — much faster than the join target.
+    ///
+    /// MUST stay in lockstep with `MessageSearch.dateClause`: half-open
+    /// `>= lo AND < hi`, where the range's upper bound is the EXCLUSIVE end
+    /// instant by convention (DateExpression.swift). This clause previously
+    /// used inclusive `BETWEEN`, so on THIS engine a message at exactly
+    /// local midnight matched both `on:yesterday` and `on:today` — and the
+    /// two engines disagreed about every range's final instant (codex P2,
+    /// 2026-12-08).
     static func metaDateClause(_ range: ClosedRange<Date>?) -> (String, [DatabaseValueConvertible]) {
         guard let range else { return ("", []) }
         let loNS = MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
@@ -622,8 +630,8 @@ public struct FTSSearcher: Sendable {
         let hiS = MessageDate.secondsSinceMacEpoch(from: range.upperBound)
         let sql = """
             AND (
-                  (meta.date > 1000000000000 AND meta.date BETWEEN ? AND ?)
-               OR (meta.date <= 1000000000000 AND meta.date BETWEEN ? AND ?)
+                  (meta.date > 1000000000000 AND meta.date >= ? AND meta.date < ?)
+               OR (meta.date <= 1000000000000 AND meta.date >= ? AND meta.date < ?)
             )
             """
         return (sql, [loNS, hiNS, loS, hiS])

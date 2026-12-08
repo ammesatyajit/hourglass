@@ -26,14 +26,32 @@
 //                              d=days, h=hours, m=minutes, w=weeks,
 //                              mo=months, y=years. Default unit = days.
 //
-//    Multi-day natural ranges (resolve to closed range):
-//      last week               7 days inclusive, ending today
+//    Multi-day natural ranges (resolve to a period range):
+//      last week               the previous calendar week
 //      this week
 //      this month / this year
 //      last month / last year
 //      <YYYY>                  whole calendar year
 //
 //  Anything else: returns nil.
+//
+//  Range convention — HALF-OPEN `[start, end)`:
+//    Every `.range` this parser returns carries the period's FIRST instant
+//    as its lower bound and the NEXT period's first instant as its upper
+//    bound, and the upper bound is understood as EXCLUSIVE. (The carrier
+//    type is `ClosedRange` for source-compat; consumers MUST render the
+//    upper bound with a strict `<` — see `MessageSearch.dateClause` and
+//    `FTSSearcher.metaDateClause`.) This is what makes calendar days
+//    partition cleanly: a message at exactly local midnight of day D
+//    belongs to D and ONLY D — day D-1's range ends at that same instant
+//    but does not own it (codex audit P2, 2026-12-08: the previous
+//    inclusive bounds made a midnight message match both `on:yesterday`
+//    and `on:today`).
+//
+//    Day bounds come from `Calendar.dateInterval(of: .day, for:)`, which
+//    is DST-safe including SKIPPED midnights (America/Santiago,
+//    2026-09-06 starts at 01:00 — the day interval is [01:00, next day's
+//    00:00), where `startOfDay + 1 day` arithmetic can overshoot).
 //
 
 import Foundation
@@ -42,20 +60,29 @@ import Foundation
 public enum DateExpression: Equatable, Sendable {
     /// A single instant — anchor for "before" / "after".
     case instant(Date)
-    /// A closed range of dates (e.g. "yesterday" = midnight..midnight+1d).
+    /// A HALF-OPEN period `[start, end)`: the upper bound is the period's
+    /// EXCLUSIVE end instant (e.g. "yesterday" = [yesterday 00:00, today
+    /// 00:00) — today's midnight itself is NOT part of yesterday).
+    /// `ClosedRange` is only the carrier; consumers must compare
+    /// `>= start AND < end`. See the header comment.
     case range(ClosedRange<Date>)
 }
 
 public enum DateParser {
 
-    /// Parse `s` into a `DateExpression`. Uses `Calendar.current` (user's
-    /// calendar/timezone) so "today" matches what the user expects.
-    /// Pass `now` for deterministic testing.
-    public static func parse(_ raw: String, now: Date = Date()) -> DateExpression? {
+    /// Parse `s` into a `DateExpression`. Defaults to `Calendar.current`
+    /// (user's calendar/timezone) so "today" matches what the user expects.
+    /// Pass `now` for deterministic testing and `calendar` for TZ/DST
+    /// coverage without process-level TZ injection.
+    public static func parse(
+        _ raw: String,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> DateExpression? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
-        let cal = Calendar.current
+        let cal = calendar
 
         // MARK: "2024", "2025", etc. — whole year.
         //
@@ -78,13 +105,18 @@ public enum DateParser {
         // MARK: Natural phrases
         switch lower {
         case "today":
-            let day = cal.startOfDay(for: now)
-            let end = cal.date(byAdding: .day, value: 1, to: day) ?? now
-            return .range(day...end)
+            if let range = dayRange(containing: now, calendar: cal) {
+                return .range(range)
+            }
         case "yesterday":
-            let today = cal.startOfDay(for: now)
-            let yesterday = cal.date(byAdding: .day, value: -1, to: today) ?? today
-            return .range(yesterday...today)
+            // Anchor on the instant ONE SECOND before today's first
+            // instant — always inside yesterday, even when a DST jump
+            // skips midnight (`startOfDay − 1 day` can land outside the
+            // previous civil day in those zones).
+            if let today = cal.dateInterval(of: .day, for: now),
+               let range = dayRange(containing: today.start.addingTimeInterval(-1), calendar: cal) {
+                return .range(range)
+            }
         case "this week":
             if let range = currentWeek(now: now, calendar: cal) { return .range(range) }
         case "last week":
@@ -102,30 +134,46 @@ public enum DateParser {
         }
 
         // MARK: ISO date YYYY-MM-DD
-        if let d = parseISO(lower, calendar: cal) {
-            let end = cal.date(byAdding: .day, value: 1, to: d) ?? d
-            return .range(d...end)
+        if let d = parseISO(lower, calendar: cal),
+           let range = dayRange(containing: d, calendar: cal) {
+            return .range(range)
         }
 
         // MARK: US date MM/DD/YYYY
-        if let d = parseUS(lower, calendar: cal) {
-            let end = cal.date(byAdding: .day, value: 1, to: d) ?? d
-            return .range(d...end)
+        if let d = parseUS(lower, calendar: cal),
+           let range = dayRange(containing: d, calendar: cal) {
+            return .range(range)
         }
 
         // MARK: "May 8 2026", "Jan 1 2024", "May 8"
-        if let d = parseMonthNameDate(trimmed, now: now, calendar: cal) {
-            let end = cal.date(byAdding: .day, value: 1, to: d) ?? d
-            return .range(d...end)
+        if let d = parseMonthNameDate(trimmed, now: now, calendar: cal),
+           let range = dayRange(containing: d, calendar: cal) {
+            return .range(range)
         }
 
         return nil
     }
 
+    /// The whole local day containing `d`, as `[firstInstant,
+    /// nextDayFirstInstant)` (upper bound EXCLUSIVE — see the header).
+    ///
+    /// `dateInterval(of: .day)` rather than `startOfDay + 1 day`: when a
+    /// DST jump SKIPS midnight (America/Santiago 2026-09-06 starts at
+    /// 01:00), day-addition on the 01:00 day-start carries 01:00 into the
+    /// next day, overshooting the true boundary by an hour. The interval's
+    /// `end` is always the next day's genuine first instant.
+    static func dayRange(containing d: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
+        guard let interval = cal.dateInterval(of: .day, for: d) else { return nil }
+        return interval.start...interval.end
+    }
+
     /// Parse a relative-delta string. Allowed forms (case-insensitive):
     ///   7        → 7 days (bare number defaults to days)
     ///   7d, 24h, 30m, 2w, 3mo, 1y
-    /// Returns the range `[now - delta, now]`.
+    /// Returns the range `[now - delta, now)` — like every range from this
+    /// parser, the upper bound is exclusive under the consumer convention
+    /// (a hypothetical row stamped at the exact query instant is out; for a
+    /// rolling window that instant is unobservable anyway).
     static func parseRelativeDelta(_ s: String, now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
         // Match optional sign-less integer + optional unit. We allow whitespace
         // between number and unit ("7 days" parses too).
