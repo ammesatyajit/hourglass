@@ -558,9 +558,13 @@ final class DashboardLoaderTests: XCTestCase {
 
     /// Minimal chat.db schema + message inserts for throwaway group-chat
     /// databases. `messages` tuples: (rowid, chat, is_from_me, handle, date).
+    /// `extraJoins` adds ADDITIONAL `chat_message_join` rows for already-
+    /// inserted messages — the real schema links one message to multiple
+    /// chat rows for re-homed groups (codex finding 5 fixtures).
     private func makeGroupDatabase(
         setupSQL: String,
-        messages: [(Int64, Int64, Int, Int64?, Int64)]
+        messages: [(Int64, Int64, Int, Int64?, Int64)],
+        extraJoins: [(chatID: Int64, messageID: Int64)] = []
     ) throws -> ChatDatabase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("hourglass-split-group-\(UUID().uuidString)", isDirectory: true)
@@ -598,6 +602,12 @@ final class DashboardLoaderTests: XCTestCase {
                 try db.execute(
                     sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)",
                     arguments: [chatID, rowID]
+                )
+            }
+            for (chatID, messageID) in extraJoins {
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)",
+                    arguments: [chatID, messageID]
                 )
             }
         }
@@ -1058,5 +1068,183 @@ final class DashboardLoaderTests: XCTestCase {
             XCTAssertEqual(lhs.total, rhs.total,
                            "Totals must match across paths — including folded receive-only splinters.")
         }
+    }
+
+    /// Build a throwaway chat.db reproducing codex finding 5 (review of
+    /// 291de33): `chat_message_join` can link ONE message ROWID to
+    /// MULTIPLE chat rows, and for re-homed groups some messages are
+    /// joined to BOTH the old and the new chat row — so summing the
+    /// per-row counts across a merged cluster double-counts them.
+    ///
+    /// Shape ("Book Club", members {1,2} on both rows → corroborated):
+    ///   - chat 80 only:       2 sent + 1 received on D1
+    ///   - chat 81 only:       1 sent + 1 received on D1, 2 received on D2
+    ///   - joined to BOTH:     2 sent + 1 received on D1, 1 received on D2
+    /// Deduped truth: D1 = 5 sent + 3 received, D2 = 0 sent + 3 received
+    /// → sent 5, received 6, total 11 distinct messages.
+    /// The pre-fix row-sum counted the shared messages twice: sent 7,
+    /// total 15 (D1 7+4, D2 0+4).
+    /// Per-row (non-deduped) join counts: chat 80 = 7, chat 81 = 8 →
+    /// canonical 81. (Canonical choice deliberately stays per-row — it
+    /// only needs one consistent ordering, not exact counts.)
+    private func makeDoubleJoinedSplinterDatabase() throws -> ChatDatabase {
+        let d1 = Self.groupDBDay1
+        let hour = Self.groupDBHour
+        let d2 = d1 + 7 * 24 * hour
+
+        let setupSQL = """
+            INSERT INTO handle (ROWID, id) VALUES
+                (1, '+15550001111'), (2, '+15550002222');
+
+            INSERT INTO chat (ROWID, guid, style, display_name) VALUES
+                (80, 'iMessage;+;book1', 43, 'Book Club'),
+                (81, 'SMS;+;book2',      43, 'Book Club');
+
+            INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
+                (80, 1), (80, 2), (81, 1), (81, 2);
+            """
+
+        // (rowid, chat, is_from_me, handle, date) — primary join rows
+        let messages: [(Int64, Int64, Int, Int64?, Int64)] = [
+            // chat 80 only — 2 sent + 1 received, D1
+            (6001, 80, 1, nil, d1),
+            (6002, 80, 1, nil, d1 + hour),
+            (6003, 80, 0, 1, d1 + 2 * hour),
+            // chat 81 only — 1 sent + 1 received D1, 2 received D2
+            (6011, 81, 1, nil, d1 + 3 * hour),
+            (6012, 81, 0, 2, d1 + 4 * hour),
+            (6013, 81, 0, 1, d2),
+            (6014, 81, 0, 2, d2 + hour),
+            // double-joined, primary join chat 80 — 2 sent + 1 received, D1
+            (6021, 80, 1, nil, d1 + 5 * hour),
+            (6022, 80, 1, nil, d1 + 6 * hour),
+            (6023, 80, 0, 1, d1 + 7 * hour),
+            // double-joined, primary join chat 81 — 1 received, D2
+            (6024, 81, 0, 1, d2 + 2 * hour),
+        ]
+        // The second joins that make 6021/6022/6023 live in chat 81 too,
+        // and 6024 live in chat 80 too — the re-home double-join shape.
+        let extraJoins: [(chatID: Int64, messageID: Int64)] = [
+            (81, 6021), (81, 6022), (81, 6023),
+            (80, 6024),
+        ]
+        return try makeGroupDatabase(
+            setupSQL: setupSQL, messages: messages, extraJoins: extraJoins
+        )
+    }
+
+    /// Codex finding 5, snapshot path: a message joined to BOTH member
+    /// rows of a merged cluster must count ONCE in the merged
+    /// sent/received/total — `loadTopGroups` re-counts multi-member
+    /// clusters with DISTINCT message ROWIDs. Mix covered by the
+    /// fixture: some messages only in row A, some only in row B, some
+    /// in both. Also exercises the windowed variant (the dedupe query
+    /// must honor the snapshot's date clause).
+    func testTopGroupsCountDoubleJoinedMessagesOnce() throws {
+        let db = try makeDoubleJoinedSplinterDatabase()
+        let stats = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopGroups(
+                db: sqlDb,
+                dateRange: nil,
+                contacts: emptyContacts,
+                limit: 50
+            )
+        }
+
+        XCTAssertEqual(stats.count, 1, "Two corroborated 'Book Club' rows merge into one.")
+        let book = try XCTUnwrap(stats.first { $0.displayName == "Book Club" })
+        XCTAssertEqual(book.sentByYou, 5,
+                       "5 distinct sent messages — the 2 double-joined sends must not count twice (pre-fix: 7).")
+        XCTAssertEqual(book.total, 11,
+                       "11 distinct messages, not 15 chat_message_join rows (pre-fix: 15).")
+        XCTAssertEqual(book.chatRowID, 81,
+                       "Canonical = per-row lifetime-busiest member (8 join rows > 7).")
+
+        // Windowed snapshot covering only D1: deduped D1 = 5 sent + 3
+        // received. The pre-fix row-sum said 7 sent + 4 received.
+        let windowStart = MessageDate.date(fromRaw: Self.groupDBDay1 - Self.groupDBHour)
+        let windowEnd = MessageDate.date(fromRaw: Self.groupDBDay1 + 24 * Self.groupDBHour)
+        let windowed = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopGroups(
+                db: sqlDb,
+                dateRange: windowStart...windowEnd,
+                contacts: emptyContacts,
+                limit: 50
+            )
+        }
+        let windowedBook = try XCTUnwrap(windowed.first { $0.displayName == "Book Club" })
+        XCTAssertEqual(windowedBook.sentByYou, 5,
+                       "Windowed dedupe must honor the date clause (D1 only).")
+        XCTAssertEqual(windowedBook.total, 8,
+                       "D1 has 8 distinct messages (5 sent + 3 received), not 11 join rows.")
+    }
+
+    /// Codex finding 5, series path: a message double-joined to two
+    /// member rows lands on the SAME local day in both rows' per-day
+    /// counts — the merged day must count it once, not twice
+    /// (`loadGroupSeries` feeds `DashboardAllTimeAggregate`, so this is
+    /// what keeps brush recomputes honest too).
+    func testGroupSeriesCountsDoubleJoinedMessagesOncePerDay() throws {
+        let db = try makeDoubleJoinedSplinterDatabase()
+        // Day bucketing happens in SQL 'localtime'; pass the machine-
+        // local calendar so both sides agree (production contract).
+        let series = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadGroupSeries(
+                db: sqlDb,
+                contacts: emptyContacts,
+                calendar: .current
+            )
+        }
+
+        XCTAssertEqual(series.count, 1, "Two corroborated 'Book Club' rows merge into one series.")
+        let book = try XCTUnwrap(series.first { $0.displayName == "Book Club" })
+        XCTAssertEqual(book.chatRowID, 81, "Canonical = per-row lifetime-busiest member.")
+        XCTAssertEqual(book.days.count, 2, "D1 (both rows) + D2.")
+        // D1: 5 distinct sent + 3 distinct received. The pre-fix day-wise
+        // row-sum counted the double-joined messages twice: 7 sent + 4 recv.
+        XCTAssertEqual(book.days[0].sent, 5)
+        XCTAssertEqual(book.days[0].received, 3)
+        // D2: 3 distinct received (pre-fix: 4 — message 6024 twice).
+        XCTAssertEqual(book.days[1].sent, 0)
+        XCTAssertEqual(book.days[1].received, 3)
+    }
+
+    /// Snapshot (SQL) and aggregate (in-memory recompute) paths must
+    /// agree on the double-joined fixture — identical group lists with
+    /// identical deduped counts. Follows
+    /// `testSnapshotMatchesAggregateOnReceiveOnlySplinter`'s pattern.
+    func testSnapshotMatchesAggregateOnDoubleJoinedSplinter() throws {
+        let db = try makeDoubleJoinedSplinterDatabase()
+
+        let snapshot = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopGroups(
+                db: sqlDb,
+                dateRange: nil,
+                contacts: emptyContacts,
+                limit: 50
+            )
+        }
+        let aggregate = try DashboardLoader.loadAllTimeAggregateSync(
+            database: db,
+            contacts: emptyContacts,
+            calendar: .current
+        )
+        let derived = aggregate.recomputeForRange(nil)
+
+        XCTAssertEqual(derived.topGroups.count, snapshot.count,
+                       "Both paths must surface the same set of groups.")
+        for (lhs, rhs) in zip(derived.topGroups, snapshot) {
+            XCTAssertEqual(lhs.chatRowID, rhs.chatRowID,
+                           "Canonical ROWIDs must match across paths.")
+            XCTAssertEqual(lhs.displayName, rhs.displayName)
+            XCTAssertEqual(lhs.sentByYou, rhs.sentByYou,
+                           "Deduped sent counts must match across paths.")
+            XCTAssertEqual(lhs.total, rhs.total,
+                           "Deduped totals must match across paths.")
+        }
+        // Belt-and-braces: both paths agree on the DEDUPED numbers, not
+        // merely on each other.
+        XCTAssertEqual(derived.topGroups.first?.sentByYou, 5)
+        XCTAssertEqual(derived.topGroups.first?.total, 11)
     }
 }

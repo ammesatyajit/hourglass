@@ -693,6 +693,97 @@ public enum DashboardLoader {
         return out
     }
 
+    /// Windowed counts for ONE merged group's member chat rows, counting
+    /// each message ROWID exactly once (codex finding 5 on 291de33).
+    ///
+    /// `chat_message_join` can link a single message ROWID to MULTIPLE
+    /// chat rows, and for re-homed groups — the exact rows we merge —
+    /// some messages are joined to BOTH the old and the new chat row.
+    /// The per-row `GROUP BY ch.ROWID` counts such a message once per
+    /// row, and `mergeSplitGroupRows` then SUMS the rows, so a
+    /// doubly-joined message was counted twice in the merged totals.
+    /// `COUNT(DISTINCT m.ROWID)` across the member set counts it once.
+    ///
+    /// Only called for merged groups with >1 member row (clusters are
+    /// few — 18 on the real DB), so the common unsplit case costs
+    /// nothing. Filters match the snapshot query exactly
+    /// (`associated_message_type = 0`, same date clause).
+    static func loadDedupedGroupCounts(
+        db: Database,
+        chatRowIDs: [Int64],
+        dateRange: ClosedRange<Date>?
+    ) throws -> (sent: Int, total: Int) {
+        guard !chatRowIDs.isEmpty else { return (0, 0) }
+        let (dateSQL, dateArgs) = dateClause(dateRange)
+        let placeholders = Array(repeating: "?", count: chatRowIDs.count).joined(separator: ", ")
+        // CASE yields NULL for non-matching rows; COUNT(DISTINCT …)
+        // ignores NULLs, so `sent` is the distinct count of sent-by-me
+        // message ROWIDs only.
+        let sql = """
+            SELECT
+                COUNT(DISTINCT CASE WHEN m.is_from_me = 1 THEN m.ROWID END) AS sent,
+                COUNT(DISTINCT m.ROWID) AS total
+            FROM message m
+            JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+            WHERE m.associated_message_type = 0
+              AND cmj.chat_id IN (\(placeholders))
+              \(dateSQL)
+            """
+        var args: [DatabaseValueConvertible] = []
+        for rowID in chatRowIDs { args.append(rowID) }
+        args.append(contentsOf: dateArgs)
+        guard let row = try Row.fetchOne(db, sql: sql, arguments: StatementArguments(args)) else {
+            return (0, 0)
+        }
+        return (row["sent"] ?? 0, row["total"] ?? 0)
+    }
+
+    /// Per-local-day deduplicated sent/received counts across ONE merged
+    /// group's member chat rows — the series-path companion to
+    /// `loadDedupedGroupCounts`. A message joined to two member rows
+    /// lands on the SAME local day in both rows' per-day accumulators
+    /// (one `m.date`), so the day-wise sum counted it twice that day.
+    /// Keys are the same `YYYY-MM-DD` localtime bucket strings the main
+    /// `loadGroupSeries` query emits; the caller parses them with its
+    /// existing calendar/anchor so day indexes agree. Filters match the
+    /// series query exactly (`associated_message_type = 0`, NULL-date
+    /// rows dropped by the bucket HAVING).
+    static func loadDedupedGroupDayCounts(
+        db: Database,
+        chatRowIDs: [Int64]
+    ) throws -> [String: (sent: Int, received: Int)] {
+        guard !chatRowIDs.isEmpty else { return [:] }
+        let placeholders = Array(repeating: "?", count: chatRowIDs.count).joined(separator: ", ")
+        let sql = """
+            SELECT
+                date(
+                    CASE WHEN m.date > 1000000000000
+                         THEN m.date / 1000000000
+                         ELSE m.date
+                    END + 978307200,
+                    'unixepoch', 'localtime'
+                ) AS bucket_date,
+                COUNT(DISTINCT CASE WHEN m.is_from_me = 1 THEN m.ROWID END) AS sent,
+                COUNT(DISTINCT CASE WHEN COALESCE(m.is_from_me, 0) = 0 THEN m.ROWID END) AS received
+            FROM message m
+            JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+            WHERE m.associated_message_type = 0
+              AND cmj.chat_id IN (\(placeholders))
+            GROUP BY bucket_date
+            HAVING bucket_date IS NOT NULL
+            """
+        var args: [DatabaseValueConvertible] = []
+        for rowID in chatRowIDs { args.append(rowID) }
+        let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+
+        var out: [String: (sent: Int, received: Int)] = [:]
+        for row in rows {
+            guard let bucket: String = row["bucket_date"] else { continue }
+            out[bucket] = (row["sent"] ?? 0, row["received"] ?? 0)
+        }
+        return out
+    }
+
     /// "Group chats you text the most" — ranked by your-sent count in the
     /// window. Limited to `chat.style = 43`. Split rows from iMessage
     /// re-homing are merged by display name (see `mergeSplitGroupRows`).
@@ -774,11 +865,34 @@ public enum DashboardLoader {
         let mergeCandidateIDs = duplicateNamedGroupRowIDs(flat)
         let memberHandles = try loadChatHandleSets(db: db, chatRowIDs: mergeCandidateIDs)
         let lifetimeTotals = try loadLifetimeGroupTotals(db: db, chatRowIDs: mergeCandidateIDs)
-        let merged = mergeSplitGroupRows(
+        var mergedAll = mergeSplitGroupRows(
             flat,
             memberHandles: memberHandles,
             lifetimeTotals: lifetimeTotals
         )
+        // Codex finding 5 on 291de33: a message that `chat_message_join`
+        // links to TWO member rows of a merged cluster was counted once
+        // per row by the GROUP BY above and then double-counted by the
+        // row-sum in `mergeSplitGroupRows`. Re-count every multi-member
+        // cluster with DISTINCT message ROWIDs under the same window —
+        // single-member groups (the overwhelming majority) keep their
+        // already-correct per-row counts at zero extra cost. Runs before
+        // the sent>0 filter and the re-sort so both see true counts.
+        // (Dedupe can only shrink counts and never turns a 0 into >0, so
+        // group visibility semantics are unchanged.) `lifetimeTotals`
+        // deliberately stays per-row/non-deduped: it feeds canonical-row
+        // CHOICE only, which just needs one consistent ordering across
+        // the snapshot and series paths.
+        for i in mergedAll.indices where mergedAll[i].memberRowIDs.count > 1 {
+            let deduped = try loadDedupedGroupCounts(
+                db: db,
+                chatRowIDs: mergedAll[i].memberRowIDs,
+                dateRange: dateRange
+            )
+            mergedAll[i].sent = deduped.sent
+            mergedAll[i].total = deduped.total
+        }
+        let merged = mergedAll
             .filter { $0.sent > 0 }
             .sorted { lhs, rhs in
                 if lhs.sent != rhs.sent { return lhs.sent > rhs.sent }
@@ -1423,17 +1537,35 @@ public enum DashboardLoader {
             } else {
                 participantAvatars = info.prefix(3).map(\.avatarData)
             }
-            // Day-wise sum across every member row of the merged group.
+            // Day-wise counts across every member row of the merged group.
+            //
+            // Codex finding 5 on 291de33: for a multi-member cluster we
+            // must NOT sum the per-row day accumulators — a message that
+            // `chat_message_join` links to two member rows appears in
+            // BOTH rows' per-day counts (same `m.date` → same local day)
+            // and would count twice that day, inflating the aggregate's
+            // brush recomputes exactly like the snapshot's totals. Re-run
+            // the cluster's days with DISTINCT message ROWIDs instead;
+            // the deduped bucket strings are parsed with the SAME
+            // parser/anchor as the main query so day indexes agree.
+            // Single-member groups keep their already-correct per-row
+            // days at zero extra cost.
             var mergedByDay: [Int32: (sent: Int32, received: Int32)] = [:]
-            for member in group.memberRowIDs {
-                guard let acc = byRowID[member] else { continue }
-                for (day, v) in acc.byDay {
-                    if let existing = mergedByDay[day] {
-                        mergedByDay[day] = (existing.sent &+ v.sent, existing.received &+ v.received)
-                    } else {
-                        mergedByDay[day] = v
-                    }
+            if group.memberRowIDs.count > 1 {
+                let deduped = try loadDedupedGroupDayCounts(
+                    db: db,
+                    chatRowIDs: group.memberRowIDs
+                )
+                for (bucketStr, v) in deduped {
+                    guard let bucketDate = parser.date(from: bucketStr) else { continue }
+                    let comps = calendar.dateComponents([.day], from: anchor, to: bucketDate)
+                    mergedByDay[Int32(comps.day ?? 0)] = (
+                        Int32(clamping: v.sent),
+                        Int32(clamping: v.received)
+                    )
                 }
+            } else if let only = group.memberRowIDs.first, let acc = byRowID[only] {
+                mergedByDay = acc.byDay
             }
             let days = mergedByDay
                 .map { DailyCount(dayIndex: $0.key, sent: $0.value.sent, received: $0.value.received) }

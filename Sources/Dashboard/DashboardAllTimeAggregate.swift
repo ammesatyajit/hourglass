@@ -85,6 +85,15 @@ public struct ContactDailySeries: Sendable {
 }
 
 /// Per-group daily timeline + cached label / avatar feedstock.
+///
+/// Double-join dedupe (codex finding 5 on 291de33): the aggregate does
+/// NOT walk `chat_message_join` itself — its only group feedstock is
+/// `DashboardLoader.loadGroupSeries`, which merges re-homed splinter
+/// rows AND counts DISTINCT message ROWIDs per day within each merged
+/// cluster before shaping these series. By the time a `GroupDailySeries`
+/// exists, every message contributes to exactly one day of exactly one
+/// series, so `recomputeForRange` (a pure slice-and-sum over `days`)
+/// cannot re-introduce double-counting and needs no dedupe of its own.
 public struct GroupDailySeries: Sendable {
     public let chatRowID: Int64
     public let displayName: String
