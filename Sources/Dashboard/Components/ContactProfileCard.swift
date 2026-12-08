@@ -43,6 +43,10 @@ struct ContactProfileCard: View {
     let calendar: Calendar
     /// True while the all-time aggregate is still preloading.
     var isLoading: Bool = false
+    /// Shown when `days` is empty and `isLoading` is false. The page
+    /// overrides this when the aggregate preload FAILED (history
+    /// unavailable ≠ no history — don't claim the latter).
+    var emptyNote: String = "No 1:1 history for this person."
     var onSearch: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
     /// Proof seam — force-select a year + hovered day for static renders.
@@ -241,15 +245,14 @@ struct ContactProfileCard: View {
     }
 
     private func yearHeadline(_ year: Int) -> String {
-        var lo = DateComponents(); lo.year = year; lo.month = 1; lo.day = 1
-        var hi = DateComponents(); hi.year = year; hi.month = 12; hi.day = 31
-        guard let start = calendar.date(from: lo), let end = calendar.date(from: hi) else {
+        // Same year bounds as the grid itself — via the calendar's own
+        // year interval, never a hand-built month-12/day-31 end date
+        // (wrong in non-Gregorian calendars; see dayIndexBounds).
+        guard let bounds = ContributionGrid.dayIndexBounds(ofYear: year, calendar: calendar) else {
             return String(year)
         }
-        let loIdx = ContributionGrid.dayIndex(for: start, calendar: calendar)
-        let hiIdx = ContributionGrid.dayIndex(for: end, calendar: calendar)
         var count = 0
-        for d in days where d.dayIndex >= loIdx && d.dayIndex <= hiIdx {
+        for d in days where d.dayIndex >= bounds.lo && d.dayIndex <= bounds.hi {
             count += Int(d.sent) + Int(d.received)
         }
         return "\(count.formatted()) messages in \(String(year))"
@@ -290,7 +293,7 @@ struct ContactProfileCard: View {
             } else {
                 Image(systemName: "tray")
                     .foregroundStyle(.tertiary)
-                Text("No 1:1 history for this person.")
+                Text(emptyNote)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }

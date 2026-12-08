@@ -115,6 +115,15 @@ public final class DashboardViewModel {
     /// against missing data.
     public private(set) var allTimeAggregate: DashboardAllTimeAggregate?
 
+    /// True iff the all-time aggregate preload FAILED. Non-fatal for the
+    /// dashboard itself (the SQL path still renders), but consumers that
+    /// wait on `allTimeAggregate` — e.g. the profile card's heatmap —
+    /// must stop showing a spinner and say the history is unavailable
+    /// instead of pretending it's still loading. (Codex review,
+    /// 2026-12-08: the preload used to swallow its error with no
+    /// published state.)
+    public private(set) var allTimeAggregateUnavailable: Bool = false
+
     /// DB open / contacts load failure. Sticky — once set, the user has to
     /// fix permissions and relaunch.
     public private(set) var setupError: String?
@@ -226,10 +235,17 @@ public final class DashboardViewModel {
             } catch {
                 // Non-fatal — the dashboard still works on the SQL
                 // path, just without zero-latency brush. We don't
-                // surface the error to the user UI; if SQL fails,
-                // `reload()` will surface the same error.
+                // surface the error text to the user UI (if SQL fails,
+                // `reload()` will surface the same error) — but we DO
+                // publish the terminal state so aggregate consumers
+                // (profile card) can stop waiting.
+                await self?.markAggregateUnavailable()
             }
         }
+    }
+
+    private func markAggregateUnavailable() {
+        allTimeAggregateUnavailable = true
     }
 
     /// Pure synchronous fast-path. Returns true iff we successfully

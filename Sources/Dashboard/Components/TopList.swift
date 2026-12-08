@@ -122,6 +122,24 @@ struct TopList: View {
                     if onSelect != nil || shareMessage != nil {
                         if popoverSelection != nil, let popoverContent {
                             interactiveRow(idx: idx, entry: entry)
+                                .background {
+                                    // Deterministic scroll dismissal:
+                                    // AppKit's transient behavior usually
+                                    // closes the popover on outside scroll,
+                                    // but the exact closing interactions
+                                    // are undocumented — so the ONE
+                                    // presented row also watches its own
+                                    // frame and clears the selection the
+                                    // moment it moves (inner leaderboard
+                                    // scroll AND outer page scroll alike).
+                                    // Not mounted on the other rows: zero
+                                    // cost while nothing is presented.
+                                    if popoverSelection?.wrappedValue == entry.id {
+                                        DismissPopoverOnRowMovement {
+                                            popoverSelection?.wrappedValue = nil
+                                        }
+                                    }
+                                }
                                 // Anchor on the row's trailing edge — the
                                 // people panel is the LEFT column, so the
                                 // card opens over the free space to the
@@ -506,6 +524,33 @@ fileprivate struct InteractiveTopListRow: View {
         .frame(width: 22, height: 26)
         .contentShape(Rectangle())
         .allowsHitTesting(visible)
+    }
+}
+
+/// Mounted behind the ONE leaderboard row whose popover is presented:
+/// fires `dismiss` as soon as the row's frame moves in window space —
+/// i.e. on the first tick of an inner-panel or outer-page scroll (or a
+/// layout shift from a window resize). The first geometry callback only
+/// records the baseline, so presenting never self-dismisses; a >0.5pt
+/// threshold filters float noise.
+private struct DismissPopoverOnRowMovement: View {
+    let dismiss: () -> Void
+    @State private var baseline: CGRect? = nil
+
+    var body: some View {
+        Color.clear
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                guard let baseline else {
+                    baseline = frame
+                    return
+                }
+                if abs(baseline.origin.x - frame.origin.x) > 0.5
+                    || abs(baseline.origin.y - frame.origin.y) > 0.5 {
+                    dismiss()
+                }
+            }
     }
 }
 

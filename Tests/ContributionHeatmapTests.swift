@@ -283,6 +283,40 @@ final class ContributionHeatmapTests: XCTestCase {
         XCTAssertTrue(cal.isDate(found!.date, inSameDayAs: localNoon))
     }
 
+    /// Year bounds come from the calendar's OWN year interval — a
+    /// hand-built "month 12, day 31" end date does not exist in 13-month
+    /// calendars (Hebrew) and normalizes into the NEXT year in others
+    /// (Persian). Pin: first/last day of the bounds are IN the requested
+    /// year, the day after is the next year, and the built grid covers
+    /// the span exactly once. (Codex review, 2026-12-08.)
+    func testYearBoundsInNonGregorianCalendars() {
+        func fixed(_ id: Calendar.Identifier) -> Calendar {
+            var cal = Calendar(identifier: id)
+            cal.timeZone = TimeZone(identifier: "UTC")!
+            cal.locale = Locale(identifier: "en_US_POSIX")
+            return cal
+        }
+        for (cal, year) in [(fixed(.hebrew), 5784), (fixed(.persian), 1404), (fixed(.gregorian), 2025)] {
+            guard let bounds = ContributionGrid.dayIndexBounds(ofYear: year, calendar: cal) else {
+                XCTFail("No year bounds for \(cal.identifier) \(year)")
+                continue
+            }
+            let first = ContributionGrid.date(forDayIndex: bounds.lo, calendar: cal)
+            let last = ContributionGrid.date(forDayIndex: bounds.hi, calendar: cal)
+            let next = ContributionGrid.date(forDayIndex: bounds.hi + 1, calendar: cal)
+            XCTAssertEqual(cal.component(.year, from: first), year, "\(cal.identifier) start leaked out of year")
+            XCTAssertEqual(cal.component(.year, from: last), year, "\(cal.identifier) end leaked out of year")
+            XCTAssertEqual(cal.component(.year, from: next), year + 1, "\(cal.identifier) hi+1 must be next year")
+
+            let grid = ContributionGrid.build(days: [], year: year, calendar: cal)
+            XCTAssertEqual(
+                allCells(grid).count,
+                Int(bounds.hi - bounds.lo) + 1,
+                "\(cal.identifier) grid must cover the year span exactly once"
+            )
+        }
+    }
+
     // MARK: - Years helper
 
     func testYearsSpansSeriesInclusive() {

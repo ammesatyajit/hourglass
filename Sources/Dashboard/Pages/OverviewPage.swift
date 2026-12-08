@@ -82,15 +82,28 @@ struct OverviewPage: View {
     private func profileCard(for entry: TopListEntry) -> ContactProfileCard {
         var avatar: Data? = nil
         if case .person(let bytes) = entry.avatar { avatar = bytes }
+        // Search by the stat's PURE display name, resolved by key — not
+        // the row label. Today they're identical, but the person-identity
+        // re-keying gives on-screen labels a disambiguation hint
+        // ("Alex Lee (…0100)") that matches nothing in the search
+        // operators. (Codex review, 2026-12-08.)
+        let searchName = viewModel.stats?.topContacts
+            .first(where: { $0.key == entry.id })?.displayName ?? entry.displayName
+        // A FAILED aggregate preload is terminal — show "unavailable",
+        // never an eternal spinner.
+        let aggregateFailed = viewModel.allTimeAggregateUnavailable
         return ContactProfileCard(
             displayName: entry.displayName,
             avatarData: avatar,
             days: contactDays(forKey: entry.id),
             calendar: viewModel.allTimeAggregate?.calendar ?? .current,
-            isLoading: viewModel.allTimeAggregate == nil,
+            isLoading: viewModel.allTimeAggregate == nil && !aggregateFailed,
+            emptyNote: aggregateFailed
+                ? "Couldn't load message history."
+                : "No 1:1 history for this person.",
             onSearch: {
                 profilePersonKey = nil
-                runSearch(SearchQueryBuilder.oneOnOne(name: entry.displayName))
+                runSearch(SearchQueryBuilder.oneOnOne(name: searchName))
             },
             onClose: { profilePersonKey = nil }
         )

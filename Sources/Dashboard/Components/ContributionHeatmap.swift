@@ -155,24 +155,46 @@ public struct ContributionGrid: Sendable, Equatable {
 
     // MARK: Builders
 
-    /// One full calendar year: Jan 1 … Dec 31 of `year`.
+    /// First day … last day of `year`, as inclusive day indexes, derived
+    /// from the CALENDAR'S OWN year interval. Never hand-build a
+    /// "month 12, day 31" end date: that components combination does not
+    /// exist in 13-month calendars (Hebrew) and Foundation normalizes it
+    /// into the FOLLOWING year for others (Persian) — which would
+    /// double-count or drop days across year chips. (Codex review,
+    /// 2026-12-08.)
+    public static func dayIndexBounds(
+        ofYear year: Int,
+        calendar: Calendar
+    ) -> (lo: Int32, hi: Int32)? {
+        var comps = DateComponents()
+        comps.year = year; comps.month = 1; comps.day = 1
+        guard let anchor = calendar.date(from: comps),
+              let interval = calendar.dateInterval(of: .year, for: anchor) else {
+            return nil
+        }
+        // `interval.end` is the NEXT year's first local midnight → its
+        // dayIndex minus one is this year's last day.
+        return (
+            lo: dayIndex(for: interval.start, calendar: calendar),
+            hi: dayIndex(for: interval.end, calendar: calendar) - 1
+        )
+    }
+
+    /// One full calendar year (e.g. Jan 1 … Dec 31 in Gregorian).
     public static func build(
         days: [DailyCount],
         year: Int,
         calendar: Calendar,
         thresholds: IntensityThresholds? = nil
     ) -> ContributionGrid {
-        var startComps = DateComponents(); startComps.year = year; startComps.month = 1; startComps.day = 1
-        var endComps = DateComponents(); endComps.year = year; endComps.month = 12; endComps.day = 31
-        guard let start = calendar.date(from: startComps),
-              let end = calendar.date(from: endComps) else {
+        guard let bounds = dayIndexBounds(ofYear: year, calendar: calendar) else {
             return ContributionGrid(weeks: [], thresholds: thresholds ?? .quartiles(of: days),
                                     weekdaySymbols: weekdayRowSymbols(calendar), maxTotal: 0)
         }
         return build(
             days: days,
-            loIdx: dayIndex(for: start, calendar: calendar),
-            hiIdx: dayIndex(for: end, calendar: calendar),
+            loIdx: bounds.lo,
+            hiIdx: bounds.hi,
             calendar: calendar,
             thresholds: thresholds ?? .quartiles(of: days)
         )
@@ -303,7 +325,6 @@ struct ContributionHeatmap: View {
     private let cellRadius: CGFloat = 2.5
 
     @State private var hoveredDayIndex: Int32? = nil
-    @State private var hoverLocation: CGPoint = .zero
 
     private var gridWidth: CGFloat {
         guard !grid.weeks.isEmpty else { return 0 }
@@ -369,7 +390,6 @@ struct ContributionHeatmap: View {
         .onContinuousHover { phase in
             switch phase {
             case .active(let p):
-                hoverLocation = p
                 hoveredDayIndex = cellAt(p)?.dayIndex
             case .ended:
                 hoveredDayIndex = nil
@@ -426,9 +446,12 @@ struct ContributionHeatmap: View {
     private var weekdayLabels: some View {
         VStack(alignment: .trailing, spacing: cellSpacing) {
             ForEach(0..<7, id: \.self) { row in
+                // `.secondary`, not `.tertiary` — tertiary text at this
+                // size measured ~2.3:1 against the dark card background
+                // (Codex review, 2026-12-08).
                 Text(row % 2 == 1 ? grid.weekdaySymbols[row] : "")
                     .font(.system(size: 8.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .frame(width: 30, height: cellSize, alignment: .trailing)
             }
         }
@@ -438,7 +461,7 @@ struct ContributionHeatmap: View {
         HStack(spacing: 4) {
             Text("Less")
                 .font(.system(size: 9))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
             ForEach(0..<5, id: \.self) { level in
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(level == 0
@@ -448,7 +471,7 @@ struct ContributionHeatmap: View {
             }
             Text("More")
                 .font(.system(size: 9))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -494,7 +517,7 @@ struct ContributionHeatmap: View {
                     .foregroundStyle(.secondary)
                 Text("\(cell.sent) sent · \(cell.received) received")
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, Space.sm)
