@@ -438,20 +438,63 @@ public enum DashboardLoader {
             }
             let hintsCollide = Dictionary(grouping: indexes) { shortHints[$0] ?? "" }
                 .contains { !$0.key.isEmpty && $0.value.count > 1 }
+            var chosen: [Int: String] = [:]
             for i in indexes {
                 let hint = hintsCollide ? out[i].handles.first : shortHints[i]
                 guard let hint, !hint.isEmpty else { continue }
+                chosen[i] = hint
+            }
+            for (i, hint) in uniqueCompactHints(chosen) {
                 out[i] = out[i].withDisambiguator(hint)
             }
         }
         return out
     }
 
-    /// "…0100" for a phone-first handle list; the first handle verbatim
-    /// (an email) otherwise. Nil when the row has no handles to hint with.
+    /// Bound every hint to a display-friendly length by MIDDLE-ellipsis
+    /// (both ends survive — `alex@…o.org` vs `alex@…o.net` stay distinct
+    /// where tail truncation rendered them identically), while keeping
+    /// the capped forms UNIQUE within the group: if capping makes two
+    /// hints equal (addresses differing only in their middles), widen
+    /// the cap until they separate — at worst that's the full strings,
+    /// which are distinct by construction (codex round 2 on ccd9437).
+    static func uniqueCompactHints(_ hints: [Int: String]) -> [Int: String] {
+        var cap = 18
+        let longest = hints.values.map(\.count).max() ?? 0
+        while cap < longest {
+            let capped = hints.mapValues { middleEllipsized($0, max: cap) }
+            if Set(capped.values).count == Set(hints.values).count {
+                return capped
+            }
+            cap += 8
+        }
+        return hints
+    }
+
+    /// Keep the first and last chunks of an over-long string around a
+    /// single "…". Strings within the cap pass through untouched.
+    static func middleEllipsized(_ s: String, max: Int) -> String {
+        guard s.count > max, max >= 3 else { return s }
+        let keep = max - 1
+        let head = keep / 2 + keep % 2
+        let tail = keep / 2
+        return "\(s.prefix(head))…\(s.suffix(tail))"
+    }
+
+    /// "…0100" for a phone-first handle list; a COMPACT email form
+    /// (`local-part@…`) otherwise. Nil when the row has no handles to
+    /// hint with.
+    ///
     /// Emails are excluded from the phone branch by the `@` check — a
-    /// digit-leading address like `123alex@example.com` must hint as the
-    /// email itself, not a bogus "…123" (codex review of dda46b2).
+    /// digit-leading address like `123alex@example.com` must hint as an
+    /// email, not a bogus "…123" (codex review of dda46b2). The email
+    /// hint keeps only the local part: a full address is long enough to
+    /// tail-truncate identically for two different domains AND to squeeze
+    /// the name/total out of the row (codex round 2). When two colliding
+    /// rows share the compact hint too, `applyContactDisambiguators`
+    /// escalates to the full first handle — guaranteed distinct across
+    /// people — which the row renders middle-truncated so the differing
+    /// ends stay visible.
     private static func shortHandleHint(forHandles handles: [String]) -> String? {
         if let phone = handles.first(where: {
             !$0.contains("@") && ($0.hasPrefix("+") || $0.first?.isNumber == true)
@@ -460,7 +503,11 @@ public enum DashboardLoader {
             guard !digits.isEmpty else { return phone }
             return "…\(String(digits.suffix(4)))"
         }
-        return handles.first
+        guard let first = handles.first else { return nil }
+        if let at = first.firstIndex(of: "@"), at != first.startIndex {
+            return String(first[..<at]) + "@…"
+        }
+        return first
     }
 
     static func loadTopContacts(

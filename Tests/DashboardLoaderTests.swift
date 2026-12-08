@@ -637,8 +637,8 @@ final class DashboardLoaderTests: XCTestCase {
                 sent: 1, received: 1, total: 2, handles: ["+14155550123"]
             ),
         ])
-        XCTAssertEqual(out[0].disambiguator, "123alex@example.com",
-                       "Digit-leading email hints as the email, not \"…123\".")
+        XCTAssertEqual(out[0].disambiguator, "123alex@…",
+                       "Digit-leading email hints as a compact email form, not \"…123\".")
         XCTAssertEqual(out[1].disambiguator, "…0123")
         XCTAssertNotEqual(out[0].displayLabel, out[1].displayLabel)
 
@@ -649,6 +649,47 @@ final class DashboardLoaderTests: XCTestCase {
             total: 0, handles: ["123alex@example.com", "+14155550123"]
         )
         XCTAssertEqual(stat.preferredShareHandle, "+14155550123")
+    }
+
+    /// Escalated LONG email hints are bounded for display by a middle
+    /// ellipsis that keeps both distinguishing ends — and when capping
+    /// alone would make two hints identical (addresses differing only in
+    /// their middles), the cap widens until they separate (codex round 2
+    /// on ccd9437).
+    func testLongEmailHintsStayCompactAndDistinct() throws {
+        // Same local part forces escalation to the full addresses; they
+        // differ ONLY at the very end — the capped forms must keep it.
+        let tldTwins = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:alexander@mail-company.org", displayName: "Alex Lee",
+                sent: 2, received: 2, total: 4, handles: ["alexander@mail-company.org"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:alexander@mail-company.net", displayName: "Alex Lee",
+                sent: 1, received: 1, total: 2, handles: ["alexander@mail-company.net"]
+            ),
+        ])
+        let h0 = try XCTUnwrap(tldTwins[0].disambiguator)
+        let h1 = try XCTUnwrap(tldTwins[1].disambiguator)
+        XCTAssertNotEqual(h0, h1, "Capped hints must stay distinct.")
+        XCTAssertLessThanOrEqual(h0.count, 18, "Long hints are display-bounded.")
+        XCTAssertTrue(h0.hasSuffix(".org") && h1.hasSuffix(".net"),
+                      "Middle ellipsis keeps the differing tail visible.")
+
+        // Pathological: differ ONLY in the middle, so the default cap
+        // collides — the cap must widen until the hints separate.
+        let a = "alexander@mail-foo-company.org"
+        let b = "alexander@mail-bar-company.org"
+        let hints = DashboardLoader.uniqueCompactHints([0: a, 1: b])
+        XCTAssertNotEqual(hints[0], hints[1],
+                          "Capping may never erase the only distinguishing middle.")
+        XCTAssertEqual(Set(hints.values).count, 2)
+
+        // Pure helper sanity: short strings pass through untouched.
+        XCTAssertEqual(DashboardLoader.middleEllipsized("…0123", max: 18), "…0123")
+        XCTAssertEqual(
+            DashboardLoader.middleEllipsized("abcdefghijklmnopqrstuvwxyz", max: 11).count, 11
+        )
     }
 
     // MARK: - Tapback exclusion

@@ -293,11 +293,21 @@ struct TopListRowContent: View {
                     // thing telling two same-named people apart; if it got
                     // swallowed by one combined truncating line, both rows
                     // would look identical again (codex review of dda46b2).
+                    //
+                    // The hint STRING is already compact — the loader
+                    // middle-ellipsizes long forms while keeping them
+                    // unique within the collision group (codex round 2:
+                    // a full email tail-truncated identically for two
+                    // domains AND squeezed out the name/total). Middle
+                    // truncation here is a belt-and-braces for truly
+                    // tiny widths: if the row must still clip the hint,
+                    // both of its distinguishing ends survive.
                     if let hint = entry.nameHint, !hint.isEmpty {
                         Text("(\(hint))")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                             .layoutPriority(1)
                     }
                     Spacer(minLength: Space.sm)
@@ -525,7 +535,13 @@ fileprivate struct InteractiveTopListRow: View {
                         }
                     }
                     .help("Share your #\(rank) ranking")
-                    .accessibilityLabel("Share your number \(rank) ranking with \(entry.displayName)")
+                    // The hint rides along for VoiceOver — someone focusing
+                    // Share directly must hear WHICH same-named person
+                    // receives the card (codex round 2). The exported
+                    // card itself keeps the pure name.
+                    .accessibilityLabel(
+                        "Share your number \(rank) ranking with \(entry.displayName)\(entry.nameHint.map { " (\($0))" } ?? "")"
+                    )
                 } else {
                     // Text-only fallback for callers that never provide a card.
                     ShareLink(
@@ -536,7 +552,13 @@ fileprivate struct InteractiveTopListRow: View {
                     }
                     .buttonStyle(.plain)
                     .help("Share your #\(rank) ranking")
-                    .accessibilityLabel("Share your number \(rank) ranking with \(entry.displayName)")
+                    // The hint rides along for VoiceOver — someone focusing
+                    // Share directly must hear WHICH same-named person
+                    // receives the card (codex round 2). The exported
+                    // card itself keeps the pure name.
+                    .accessibilityLabel(
+                        "Share your number \(rank) ranking with \(entry.displayName)\(entry.nameHint.map { " (\($0))" } ?? "")"
+                    )
                 }
             }
         }
