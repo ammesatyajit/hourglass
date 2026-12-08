@@ -302,6 +302,18 @@ public enum IndexBuilder {
                 try store.setState(.lastIndexedROWID, value: String(maxROWIDSeen))
             }
         }
+        // If the window checkpoint already trailed the message checkpoint
+        // BEFORE this pass ingested anything (an interrupted rebuild or
+        // tail update), a tail rebuild keyed on `last` would skip every
+        // row the interrupted pass never windowed and then advance the
+        // checkpoint past them — silently shrinking semantic search.
+        // Rebuild the window corpus instead; the steady state is
+        // `windowedBefore == last`, so this costs nothing when healthy.
+        let windowedBefore = try store.lastWindowedROWID()
+        if windowedBefore < last {
+            _ = try ConversationWindowIndexer.rebuildAll(store: store)
+            return indexed
+        }
         let affectedChats: Set<Int64> = try store.dbQueue.read { db in
             Set(try Int64.fetchAll(db, sql: """
                 SELECT DISTINCT chat_id

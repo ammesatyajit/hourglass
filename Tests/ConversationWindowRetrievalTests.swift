@@ -944,6 +944,38 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         XCTAssertEqual(try store.state(.windowAlgorithmVersion), "2")
     }
 
+    /// An interrupted window rebuild leaves the checkpoint at 0; if new
+    /// rows then arrive, the tail path alone would re-window only their
+    /// chats and advance the checkpoint past every chat the interrupted
+    /// pass never reached (Codex re-review round 4). The sync pass must
+    /// notice the trailing checkpoint and rebuild the window corpus.
+    func testInterruptedWindowRebuildHealsEvenWhenNewRowsArrive() throws {
+        let bundle = Bundle(for: type(of: self))
+        guard let chatURL = bundle.url(forResource: "chat", withExtension: "db") else {
+            throw XCTSkip("fixture chat.db not bundled")
+        }
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: chatURL, store: store)
+        let healthy = try windowSnapshots(store: store)
+        let fullyIndexed = try store.lastIndexedROWID()
+
+        // Simulate a pass that committed message FTS but died mid window
+        // rebuild (corpus wiped, checkpoint reset), after which new rows
+        // arrive — the artificial setback makes the fixture look newer.
+        try store.dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM window_member")
+            try db.execute(sql: "DELETE FROM window_fts")
+            try db.execute(sql: "DELETE FROM conversation_window")
+        }
+        try store.setState(.lastWindowedROWID, value: "0")
+        try store.setState(.lastIndexedROWID, value: String(fullyIndexed - 2))
+
+        XCTAssertGreaterThan(try IndexBuilder.catchUp(chatDBURL: chatURL, store: store), 0)
+        XCTAssertEqual(try windowSnapshots(store: store), healthy)
+        XCTAssertTrue(try store.conversationWindowsAreReady())
+    }
+
     /// Encoder whose vector computation swaps the window out from under the
     /// backfill, the way a concurrent incremental rebuild or migration can:
     /// the freed window id is reused for a different exchange.
