@@ -380,8 +380,11 @@ public enum IndexBuilder {
         // a mirror row past the checkpoint (so its tail rebuild replaces
         // that stale state), or its gap row was re-homed to another chat
         // and only a full rebuild can restore clean equivalence. The probe
-        // ranges over `idx_window_member_message` and is empty both in
-        // steady state and in every append-only recovery.
+        // ranges over `idx_window_member_message`: it returns nothing in
+        // steady state, and in an append-only recovery it returns only
+        // chats an interrupted pass already rebuilt — each of which also
+        // owns mirror rows past the checkpoint, so the subtraction stays
+        // empty and no spurious full rebuild occurs.
         let staleWindowChats: Set<Int64> = try store.dbQueue.read { db in
             Set(try Int64.fetchAll(db, sql: """
                 SELECT DISTINCT cw.chat_id
@@ -425,6 +428,19 @@ public enum IndexBuilder {
         store: IndexStore,
         days: Int = 30
     ) throws -> Int64 {
+        // The targeted window recovery (`catchUpWindows`) is provable only
+        // while the mirror stays append-only between the window checkpoint
+        // and message FTS: re-snapshotting a gap row here can re-home it
+        // to another chat, stranding a committed window that the former
+        // chat's tail rebuild would never revisit (it can sit in an
+        // earlier session than the chat's remaining gap rows), or — for a
+        // blank-bodied row — shifting the stride grid without leaving any
+        // membership for the stale-window probe to see. Defer the refresh
+        // until window recovery has caught up: this is an hourly
+        // best-effort pass, so edits simply land on a later cycle.
+        if try store.lastWindowedROWID() < store.lastIndexedROWID() {
+            return 0
+        }
         var srcConfig = Configuration()
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)

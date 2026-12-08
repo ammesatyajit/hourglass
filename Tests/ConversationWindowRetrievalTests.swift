@@ -1102,7 +1102,22 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         isFromMe: Bool,
         handleID: Int64?
     ) throws {
-        let date = Date(timeIntervalSince1970: 1_700_000_000 + Double(minuteOffset * 60))
+        try appendSourceRow(
+            queue, rowID: rowID, chatID: chatID, body: body,
+            date: Date(timeIntervalSince1970: 1_700_000_000 + Double(minuteOffset * 60)),
+            isFromMe: isFromMe, handleID: handleID
+        )
+    }
+
+    private func appendSourceRow(
+        _ queue: DatabaseQueue,
+        rowID: Int64,
+        chatID: Int64?,
+        body: String,
+        date: Date,
+        isFromMe: Bool,
+        handleID: Int64?
+    ) throws {
         try queue.write { db in
             try db.execute(sql: """
                 INSERT INTO message(
@@ -1504,5 +1519,79 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         let freshStore = try IndexStore(url: directory.appending(path: "clean.sqlite"))
         _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: freshStore)
         XCTAssertEqual(healed, try windowSnapshots(store: freshStore))
+    }
+
+    /// The recent-window refresh re-snapshots mirror rows in place, which
+    /// can re-home a gap row mid-recovery — the exact mutation the
+    /// targeted resume cannot reason about (Codex review). While the
+    /// window checkpoint trails message FTS the refresh must defer, and
+    /// it must run normally again once recovery has caught up.
+    func testRecentRefreshDefersWhileWindowRecoveryPending() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "Hourglass-window-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceURL = directory.appending(path: "chat.db")
+        let source = try makeSourceChatDB(at: sourceURL)
+
+        // Recent dates so the 30-day refresh window covers every row.
+        let now = Date()
+        for index in 0..<4 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)",
+                date: now.addingTimeInterval(Double(-3600 + index * 60)),
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.lastWindowedROWID(), 4)
+
+        // Gap: row 5 reaches the source and the message mirror, but the
+        // process dies before the window phase.
+        let gapDate = now.addingTimeInterval(-50 * 60)
+        try appendSourceRow(
+            source, rowID: 5, chatID: 2, body: "beta turn 0",
+            date: gapDate, isFromMe: false, handleID: 202
+        )
+        try insertSourceMessageRawDate(
+            store: store, rowID: 5, chatID: 2, body: "beta turn 0",
+            rawDate: MessageDate.nanosecondsSinceMacEpoch(from: gapDate),
+            isFromMe: false, handleID: 202
+        )
+        try store.setState(.lastIndexedROWID, value: "5")
+
+        // A recent edit re-homes row 1 in the source before the retry.
+        try source.write { db in
+            try db.execute(sql: "UPDATE chat_message_join SET chat_id = 9 WHERE message_id = 1")
+        }
+
+        // Mid-recovery the refresh must not touch the mirror.
+        XCTAssertEqual(
+            try IndexBuilder.refreshRecentWindow(chatDBURL: sourceURL, store: store, days: 30),
+            0,
+            "the recent refresh must defer while window recovery is pending"
+        )
+        let midRecoveryChatID: Int64? = try store.dbQueue.read { db in
+            try Int64.fetchOne(db, sql: "SELECT chat_id FROM message_meta WHERE rowid = 1")
+        }
+        XCTAssertEqual(midRecoveryChatID, 1)
+
+        // The next sync completes recovery…
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+        XCTAssertEqual(try store.lastWindowedROWID(), 5)
+        XCTAssertTrue(try store.conversationWindowsAreReady())
+
+        // …after which the refresh applies the edit as usual.
+        XCTAssertGreaterThan(
+            try IndexBuilder.refreshRecentWindow(chatDBURL: sourceURL, store: store, days: 30),
+            0
+        )
+        let refreshedChatID: Int64? = try store.dbQueue.read { db in
+            try Int64.fetchOne(db, sql: "SELECT chat_id FROM message_meta WHERE rowid = 1")
+        }
+        XCTAssertEqual(refreshedChatID, 9)
     }
 }
