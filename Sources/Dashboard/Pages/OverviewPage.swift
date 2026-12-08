@@ -212,11 +212,14 @@ struct OverviewPage: View {
             entries: stats.topContacts.map { stat in
                 TopListEntry(
                     id: stat.key,
-                    // `displayLabel` carries a short handle hint ONLY when
-                    // two same-named people are both on this leaderboard
-                    // (person-identity keying, codex P1 #6); otherwise
-                    // it's the plain display name.
-                    displayName: stat.displayLabel,
+                    // PURE name + separate hint slot: the hint appears
+                    // ONLY when two same-named people are both on this
+                    // leaderboard (person-identity keying, codex P1 #6),
+                    // and the row renders it truncation-proof while
+                    // avatar initials/tints stay derived from the real
+                    // name.
+                    displayName: stat.displayName,
+                    nameHint: stat.disambiguator,
                     primary: stat.total,
                     secondaryPair: .init(left: stat.sent, right: stat.received),
                     secondaryLabel: nil,
@@ -233,7 +236,10 @@ struct OverviewPage: View {
                 // "Search messages" button, so no capability is lost.
                 // (The card resolves its search by stat KEY → pure
                 // display name, so the hinted row label never leaks
-                // into the search query.)
+                // into the search query. KNOWN LIMIT, search half of
+                // P1 #6, other slice: a name query still unifies
+                // same-named people — search has no person-scoped
+                // primitive yet.)
                 profilePersonKey = entry.id
             },
             actionTooltip: "View texting profile",
@@ -253,13 +259,14 @@ struct OverviewPage: View {
                 } ?? "\(entry.primary.formatted()) messages"
                 var photo: Data?
                 if case .person(let bytes) = entry.avatar { photo = bytes }
+                // entry.displayName is already the pure name — the hint is
+                // an on-screen-only aid; the recipient is the unambiguous
+                // person. The stat lookup feeds the preselect handles.
                 let stat = stats.topContacts.first { $0.key == entry.id }
                 return LeaderboardShareCard.Spec(
                     kind: .person,
                     rank: rank,
-                    // Pure name on the card — the recipient is already the
-                    // unambiguous person; the hint is an on-screen-only aid.
-                    displayName: stat?.displayName ?? entry.displayName,
+                    displayName: entry.displayName,
                     detail: detail,
                     timeframe: shareTimeframe,
                     avatarData: photo,

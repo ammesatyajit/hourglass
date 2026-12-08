@@ -18,7 +18,15 @@ import SwiftUI
 /// so we can render them with a single component.
 struct TopListEntry: Identifiable, Equatable {
     let id: String
+    /// The PURE display name — never carries the same-name collision hint
+    /// (that's `nameHint`). Avatar initials/tints and search handoffs key
+    /// off this, so a hint baked in here would corrupt the monogram
+    /// ("A(") and the search query.
     let displayName: String
+    /// Same-name collision hint (e.g. "…0100") — rendered in its own
+    /// truncation-proof slot beside the name, ONLY when two rows share a
+    /// display name (`ContactStat.disambiguator`). Nil in the common case.
+    let nameHint: String?
     /// Primary numeric value used for ranking (and bar width).
     let primary: Int
     /// Optional pair of secondary numbers — e.g. "423 sent / 312 received".
@@ -32,6 +40,7 @@ struct TopListEntry: Identifiable, Equatable {
     init(
         id: String,
         displayName: String,
+        nameHint: String? = nil,
         primary: Int,
         secondaryPair: SecondaryPair?,
         secondaryLabel: String?,
@@ -39,6 +48,7 @@ struct TopListEntry: Identifiable, Equatable {
     ) {
         self.id = id
         self.displayName = displayName
+        self.nameHint = nameHint
         self.primary = primary
         self.secondaryPair = secondaryPair
         self.secondaryLabel = secondaryLabel
@@ -271,12 +281,25 @@ struct TopListRowContent: View {
 
             // Labels + bar
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(entry.displayName)
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    // Same-name collision hint — its OWN text slot with
+                    // raised layout priority, so a long name tail-truncates
+                    // BEFORE the hint disappears. The hint is the only
+                    // thing telling two same-named people apart; if it got
+                    // swallowed by one combined truncating line, both rows
+                    // would look identical again (codex review of dda46b2).
+                    if let hint = entry.nameHint, !hint.isEmpty {
+                        Text("(\(hint))")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    }
                     Spacer(minLength: Space.sm)
                     Text(formatCount(entry.primary))
                         .font(.callout.monospacedDigit().weight(.semibold))
@@ -439,7 +462,9 @@ fileprivate struct InteractiveTopListRow: View {
                 .buttonStyle(PressableTopListRowStyle())
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .help(tooltip ?? "Search this entry")
-                .accessibilityLabel("\(entry.displayName), rank \(rank)")
+                .accessibilityLabel(
+                    "\(entry.displayName)\(entry.nameHint.map { " (\($0))" } ?? ""), rank \(rank)"
+                )
                 .accessibilityHint(tooltip ?? "Opens search filtered to this entry")
             } else {
                 rowContent

@@ -620,6 +620,37 @@ final class DashboardLoaderTests: XCTestCase {
         XCTAssertEqual(out[2].displayLabel, "Zoe Unique")
     }
 
+    /// A digit-leading EMAIL is still an email: it must hint as the
+    /// address itself, never as a bogus "…123" phone fragment, and the
+    /// share preselect must not prefer it over a real phone (codex
+    /// review of dda46b2, P3).
+    func testDigitLeadingEmailIsNotTreatedAsPhone() throws {
+        // Collision between an email-only person and a phone person —
+        // the email row's hint is the address verbatim.
+        let out = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:123alex@example.com", displayName: "Pat Q",
+                sent: 2, received: 2, total: 4, handles: ["123alex@example.com"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+14155550123", displayName: "Pat Q",
+                sent: 1, received: 1, total: 2, handles: ["+14155550123"]
+            ),
+        ])
+        XCTAssertEqual(out[0].disambiguator, "123alex@example.com",
+                       "Digit-leading email hints as the email, not \"…123\".")
+        XCTAssertEqual(out[1].disambiguator, "…0123")
+        XCTAssertNotEqual(out[0].displayLabel, out[1].displayLabel)
+
+        // Preselect: the real phone wins even when the digit-leading
+        // email sorts ahead of it in the handle list.
+        let stat = DashboardStats.ContactStat(
+            key: "person:x", displayName: "Pat Q", sent: 0, received: 0,
+            total: 0, handles: ["123alex@example.com", "+14155550123"]
+        )
+        XCTAssertEqual(stat.preferredShareHandle, "+14155550123")
+    }
+
     // MARK: - Tapback exclusion
 
     /// We deliberately added a tapback row (140) AND the original

@@ -449,8 +449,13 @@ public enum DashboardLoader {
 
     /// "…0100" for a phone-first handle list; the first handle verbatim
     /// (an email) otherwise. Nil when the row has no handles to hint with.
+    /// Emails are excluded from the phone branch by the `@` check — a
+    /// digit-leading address like `123alex@example.com` must hint as the
+    /// email itself, not a bogus "…123" (codex review of dda46b2).
     private static func shortHandleHint(forHandles handles: [String]) -> String? {
-        if let phone = handles.first(where: { $0.hasPrefix("+") || $0.first?.isNumber == true }) {
+        if let phone = handles.first(where: {
+            !$0.contains("@") && ($0.hasPrefix("+") || $0.first?.isNumber == true)
+        }) {
             let digits = phone.filter(\.isNumber)
             guard !digits.isEmpty else { return phone }
             return "…\(String(digits.suffix(4)))"

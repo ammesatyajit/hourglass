@@ -99,9 +99,12 @@ public struct DashboardStats: Sendable {
 
         /// Best single address for a "Message <name>" share preselect —
         /// drawn from THIS person's own handles only. Phones win over
-        /// emails (more likely the live iMessage address).
+        /// emails (more likely the live iMessage address); anything with
+        /// an "@" is an email, even when it starts with a digit
+        /// (`123alex@example.com` is not a phone — codex review of
+        /// dda46b2).
         public var preferredShareHandle: String? {
-            handles.first { $0.hasPrefix("+") || $0.first?.isNumber == true }
+            handles.first { !$0.contains("@") && ($0.hasPrefix("+") || $0.first?.isNumber == true) }
                 ?? handles.first
         }
 
