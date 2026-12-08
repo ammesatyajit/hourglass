@@ -49,3 +49,6 @@ sparkle_eddsa_priv*
 .claude/worktrees/
 # Generated from the compact, reviewed Needle2 fine-tuning cases.
 Evaluation/Needle2/hourglass-finetune.jsonl
+
+# Agent working memory — local only, never public (contains personal data)
+plans.md
