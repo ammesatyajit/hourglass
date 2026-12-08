@@ -265,8 +265,11 @@ final class DashboardLoaderTests: XCTestCase {
     }
 
     /// Groups with no sent-by-me are filtered out by the loader's
-    /// `HAVING sent > 0` clause. We can verify by inspecting both
-    /// windows — neither should surface a group with sent=0.
+    /// post-merge sent>0 filter (summed across merged member rows —
+    /// the SQL-side `HAVING sent > 0` was removed so receive-only
+    /// splinters still fold into their sibling's totals). We can verify
+    /// by inspecting both windows — neither should surface a group with
+    /// sent=0.
     func testTopGroupsFiltersOutZeroSent() throws {
         let db = try openFixture()
         for window in [DashboardLoader.Window.last30Days, .last12Months, .allTime] {
@@ -658,7 +661,7 @@ final class DashboardLoaderTests: XCTestCase {
             (1015, 11, 1, nil, d2 + hour),
             (1016, 11, 0, 1, d2 + 2 * hour),
             (1017, 11, 0, 2, d2 + 3 * hour),
-            // unnamed groups — 1 sent each (must pass HAVING sent > 0)
+            // unnamed groups — 1 sent each (survive the post-merge sent>0 filter)
             (1020, 20, 1, nil, d1),
             (1021, 21, 1, nil, d1),
             // same-named unrelated "Family" groups — 1 sent each
@@ -785,8 +788,8 @@ final class DashboardLoaderTests: XCTestCase {
             (2003, 30, 1, nil, old + 2 * hour),
             (2004, 30, 0, 1, old + 3 * hour),
             (2005, 30, 0, 2, old + 4 * hour),
-            // chat 30 — 1 sent, recent (so it passes HAVING sent > 0
-            // inside the window and both rows reach the merge)
+            // chat 30 — 1 sent, recent (contributes in-window counts so
+            // the windowed snapshot sees both rows)
             (2006, 30, 1, nil, recent),
             // chat 31 — 2 sent + 1 received, recent
             (2011, 31, 1, nil, recent + hour),
@@ -845,5 +848,215 @@ final class DashboardLoaderTests: XCTestCase {
                        "Series canonical must be the lifetime-busiest row.")
         XCTAssertEqual(snapshotSki.chatRowID, seriesSki.chatRowID,
                        "Identical member sets must yield identical canonical ROWIDs across paths.")
+    }
+
+    /// Build a throwaway chat.db reproducing codex finding 2 (review of
+    /// 291de33): the true #1 group is split across two rows that BOTH
+    /// rank below 155 decoy groups pre-merge, so the old
+    /// `LIMIT max(limit*3, 150)` over-fetch contained zero of its rows
+    /// and a lesser unsplit group won the top-N instead.
+    ///
+    /// Shape:
+    ///   - chats 100/101 "Reunion": 3 sent + 2 sent, members {1,2} each
+    ///     (corroborated) → merged sent 5 = the true #1
+    ///   - 155 single-row decoys "Decoy N": 4 sent each → every decoy
+    ///     outranks BOTH Reunion rows pre-merge (4 > 3 > 2), so a
+    ///     150-row fetch was all decoys.
+    private func makeLimitHeuristicDatabase() throws -> ChatDatabase {
+        let d1 = Self.groupDBDay1
+        let hour = Self.groupDBHour
+
+        var setupSQL = """
+            INSERT INTO handle (ROWID, id) VALUES
+                (1, '+15550001111'), (2, '+15550002222');
+
+            INSERT INTO chat (ROWID, guid, style, display_name) VALUES
+                (100, 'iMessage;+;reunion1', 43, 'Reunion'),
+                (101, 'SMS;+;reunion2',      43, 'Reunion');
+
+            INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
+                (100, 1), (100, 2), (101, 1), (101, 2);
+            """
+
+        // (rowid, chat, is_from_me, handle, date)
+        var messages: [(Int64, Int64, Int, Int64?, Int64)] = [
+            // chat 100 — 3 sent (lifetime-busier → canonical)
+            (3001, 100, 1, nil, d1),
+            (3002, 100, 1, nil, d1 + hour),
+            (3003, 100, 1, nil, d1 + 2 * hour),
+            // chat 101 — 2 sent
+            (3011, 101, 1, nil, d1 + 3 * hour),
+            (3012, 101, 1, nil, d1 + 4 * hour),
+        ]
+
+        var nextMessageID: Int64 = 4000
+        for i in 0..<155 {
+            let chatID = Int64(200 + i)
+            setupSQL += """
+
+                INSERT INTO chat (ROWID, guid, style, display_name)
+                VALUES (\(chatID), 'iMessage;+;decoy\(i)', 43, 'Decoy \(i)');
+                """
+            for j in 0..<4 {
+                messages.append((nextMessageID, chatID, 1, nil, d1 + Int64(j) * hour))
+                nextMessageID += 1
+            }
+        }
+        return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
+    }
+
+    /// Codex finding 2 regression guard: with the SQL LIMIT removed,
+    /// `loadTopGroups` fetches EVERY eligible row, merges, and only then
+    /// cuts to the caller's limit — so a split group's merged total wins
+    /// even when each of its rows individually ranks below 150+ decoys.
+    /// (Passes trivially now; fails again if anyone reintroduces a
+    /// pre-merge fetch cutoff.)
+    func testTopGroupsSplitWinnerSurvivesWithoutPreMergeLimit() throws {
+        let db = try makeLimitHeuristicDatabase()
+        let stats = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopGroups(
+                db: sqlDb,
+                dateRange: nil,
+                contacts: emptyContacts,
+                limit: 1
+            )
+        }
+
+        XCTAssertEqual(stats.count, 1, "Caller's limit still applies after merging.")
+        let top = try XCTUnwrap(stats.first)
+        XCTAssertEqual(top.displayName, "Reunion",
+                       "The merged split group (sent 5) must beat every decoy (sent 4).")
+        XCTAssertEqual(top.sentByYou, 5,
+                       "Merged sent must include BOTH splinter rows (3 + 2) — no fetch cutoff may drop one.")
+        XCTAssertEqual(top.total, 5)
+        XCTAssertEqual(top.chatRowID, 100,
+                       "Canonical = lifetime-busier member row (3 > 2).")
+    }
+
+    /// Build a throwaway chat.db reproducing codex finding 3 (review of
+    /// 291de33): a re-homed group whose sent messages live ONLY in the
+    /// old row.
+    ///
+    /// Shape:
+    ///   - chat 50 "Study Group": 1 sent; members {1,2}
+    ///   - chat 51 "Study Group": 0 sent + 100 received; members {1,2}
+    ///     → the old per-ROWID `HAVING sent > 0` dropped row 51 BEFORE
+    ///       the merge, undercounting the merged total by 100 — while
+    ///       the aggregate path folded it in, so the paths disagreed.
+    ///   - chats 60/61 "Lurker Lounge": corroborated name twins, ALL
+    ///     rows receive-only → merged sent 0 → must stay excluded.
+    ///   - chat 70 "Silent": single receive-only group → must stay
+    ///     excluded.
+    private func makeReceiveOnlySplinterDatabase() throws -> ChatDatabase {
+        let d1 = Self.groupDBDay1
+        let hour = Self.groupDBHour
+
+        let setupSQL = """
+            INSERT INTO handle (ROWID, id) VALUES
+                (1, '+15550001111'), (2, '+15550002222');
+
+            INSERT INTO chat (ROWID, guid, style, display_name) VALUES
+                (50, 'iMessage;+;study1', 43, 'Study Group'),
+                (51, 'SMS;+;study2',      43, 'Study Group'),
+                (60, 'iMessage;+;lurk1',  43, 'Lurker Lounge'),
+                (61, 'SMS;+;lurk2',       43, 'Lurker Lounge'),
+                (70, 'iMessage;+;silent', 43, 'Silent');
+
+            INSERT INTO chat_handle_join (chat_id, handle_id) VALUES
+                (50, 1), (50, 2), (51, 1), (51, 2),
+                (60, 1), (60, 2), (61, 1), (61, 2),
+                (70, 1);
+            """
+
+        // (rowid, chat, is_from_me, handle, date)
+        var messages: [(Int64, Int64, Int, Int64?, Int64)] = [
+            // chat 50 — the user's ONLY sent message in the group
+            (5001, 50, 1, nil, d1),
+            // chats 60/61 — receive-only name twins (control)
+            (5060, 60, 0, 1, d1),
+            (5061, 60, 0, 2, d1 + hour),
+            (5062, 61, 0, 1, d1 + 2 * hour),
+            (5063, 61, 0, 2, d1 + 3 * hour),
+            // chat 70 — receive-only singleton (control)
+            (5070, 70, 0, 1, d1),
+            (5071, 70, 0, 1, d1 + hour),
+            (5072, 70, 0, 1, d1 + 2 * hour),
+        ]
+        // chat 51 — 100 received, zero sent (the splinter the old HAVING
+        // filtered out pre-merge).
+        for i in 0..<100 {
+            messages.append((Int64(5100 + i), 51, 0, Int64(1 + i % 2), d1 + Int64(i) * hour))
+        }
+        return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
+    }
+
+    /// Codex finding 3: the sent>0 filter must run on the MERGED group's
+    /// summed sent count. A receive-only splinter's 100 messages fold
+    /// into the merged total (its sibling row has the sent message),
+    /// while genuinely receive-only groups — split or not — stay hidden.
+    func testTopGroupsFoldReceiveOnlySplinterAndKeepZeroSentHidden() throws {
+        let db = try makeReceiveOnlySplinterDatabase()
+        let stats = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopGroups(
+                db: sqlDb,
+                dateRange: nil,
+                contacts: emptyContacts,
+                limit: 50
+            )
+        }
+
+        XCTAssertEqual(stats.count, 1,
+                       "Only Study Group has any sent-by-me after merging.")
+        let study = try XCTUnwrap(stats.first { $0.displayName == "Study Group" })
+        XCTAssertEqual(study.sentByYou, 1)
+        XCTAssertEqual(study.total, 101,
+                       "The receive-only splinter's 100 messages must fold into the merged total.")
+        XCTAssertEqual(study.chatRowID, 51,
+                       "Canonical = lifetime-busiest member row (100 > 1).")
+
+        let labels = stats.map(\.displayName)
+        XCTAssertFalse(labels.contains("Lurker Lounge"),
+                       "A group that is receive-only across ALL member rows stays hidden (merged sent 0).")
+        XCTAssertFalse(labels.contains("Silent"),
+                       "A receive-only single-row group stays hidden.")
+    }
+
+    /// Snapshot (SQL) and aggregate (in-memory recompute) paths must
+    /// agree on the receive-only-splinter fixture — identical group
+    /// lists with identical counts. Before the finding-3 fix the
+    /// snapshot dropped chat 51's 100 received pre-merge while
+    /// `DashboardAllTimeAggregate` folded them in. Pattern follows
+    /// `testAggregateAllTimeMatchesStaticLoader`.
+    func testSnapshotMatchesAggregateOnReceiveOnlySplinter() throws {
+        let db = try makeReceiveOnlySplinterDatabase()
+
+        let snapshot = try db.dbQueue.read { sqlDb in
+            try DashboardLoader.loadTopGroups(
+                db: sqlDb,
+                dateRange: nil,
+                contacts: emptyContacts,
+                limit: 50
+            )
+        }
+        // Aggregate feedstock buckets days via SQL 'localtime'; pass the
+        // machine-local calendar so both sides agree (production contract).
+        let aggregate = try DashboardLoader.loadAllTimeAggregateSync(
+            database: db,
+            contacts: emptyContacts,
+            calendar: .current
+        )
+        let derived = aggregate.recomputeForRange(nil)
+
+        XCTAssertEqual(derived.topGroups.count, snapshot.count,
+                       "Both paths must surface the same set of groups.")
+        for (lhs, rhs) in zip(derived.topGroups, snapshot) {
+            XCTAssertEqual(lhs.chatRowID, rhs.chatRowID,
+                           "Canonical ROWIDs must match across paths.")
+            XCTAssertEqual(lhs.displayName, rhs.displayName)
+            XCTAssertEqual(lhs.sentByYou, rhs.sentByYou,
+                           "Sent counts must match across paths.")
+            XCTAssertEqual(lhs.total, rhs.total,
+                           "Totals must match across paths — including folded receive-only splinters.")
+        }
     }
 }

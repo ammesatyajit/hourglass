@@ -696,6 +696,9 @@ public enum DashboardLoader {
     /// "Group chats you text the most" — ranked by your-sent count in the
     /// window. Limited to `chat.style = 43`. Split rows from iMessage
     /// re-homing are merged by display name (see `mergeSplitGroupRows`).
+    /// Groups where the user sent nothing (summed across merged member
+    /// rows) are excluded — the filter runs AFTER merging, matching
+    /// `DashboardAllTimeAggregate`'s semantics.
     static func loadTopGroups(
         db: Database,
         dateRange: ClosedRange<Date>?,
@@ -709,10 +712,25 @@ public enum DashboardLoader {
         // unnamed groups) needs a second join, so we keep this query lean
         // and resolve labels in Swift.
         //
-        // Over-fetch beyond the caller's limit: split rows merge in Swift
-        // below, so the raw top-N can both shrink (two rows fold into one)
-        // and miss a low-ranked splinter that belongs to a top entry.
-        let fetchLimit = max(limit * 3, 150)
+        // No SQL LIMIT and no `HAVING sent > 0` here — both must wait
+        // until AFTER the Swift-side merge (codex findings 2 + 3 on the
+        // c6d0365/291de33 merge work):
+        //   - A pre-merge LIMIT can cut a splinter row that belongs to a
+        //     top group (undercounting its merged total), or drop a
+        //     many-way-split group from the top-N entirely while a lesser
+        //     unsplit group makes the cut. This query emits one row per
+        //     group chat — a few hundred at most — so fetching all of
+        //     them is cheap.
+        //   - A per-ROWID `sent > 0` filter silently drops a receive-only
+        //     splinter's counts from the merged totals (user sent only in
+        //     the pre-re-home row), and hides a group whose only sent
+        //     rows live in a splinter — while the aggregate path
+        //     (`DashboardAllTimeAggregate.recomputeForRange`) folds those
+        //     rows in before ITS sent-check, so the two paths disagreed.
+        //     The filter now runs post-merge on the merged group's summed
+        //     sent count (see below), keeping the product behavior —
+        //     groups the user never sent anything to stay hidden — while
+        //     matching the aggregate's semantics.
         let sql = """
             SELECT
                 ch.ROWID AS chat_rowid,
@@ -726,15 +744,10 @@ public enum DashboardLoader {
               AND ch.style = 43
               \(dateSQL)
             GROUP BY ch.ROWID, ch.display_name
-            HAVING sent > 0
             ORDER BY sent DESC, total DESC
-            LIMIT ?
             """
 
-        var args: [DatabaseValueConvertible] = dateArgs
-        args.append(fetchLimit)
-
-        let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+        let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(dateArgs))
 
         var flat: [SplitGroupRow] = []
         flat.reserveCapacity(rows.count)
@@ -748,12 +761,16 @@ public enum DashboardLoader {
             ))
         }
 
-        // Merge split rows, re-rank on the merged counts, THEN cut to the
-        // caller's limit. Corroboration handle sets and LIFETIME totals
-        // (this query's totals are windowed — canonical selection must not
-        // depend on the window, or the canonical row would flip when the
-        // all-time aggregate takes over) are fetched only for rows that
-        // share a display_name with another row.
+        // Merge split rows, drop merged groups the user never sent in
+        // (the post-merge replacement for the SQL `HAVING sent > 0` —
+        // summed across member rows, so a receive-only splinter can't
+        // hide a group whose sent messages live in its sibling row),
+        // re-rank on the merged counts, THEN cut to the caller's limit.
+        // Corroboration handle sets and LIFETIME totals (this query's
+        // totals are windowed — canonical selection must not depend on
+        // the window, or the canonical row would flip when the all-time
+        // aggregate takes over) are fetched only for rows that share a
+        // display_name with another row.
         let mergeCandidateIDs = duplicateNamedGroupRowIDs(flat)
         let memberHandles = try loadChatHandleSets(db: db, chatRowIDs: mergeCandidateIDs)
         let lifetimeTotals = try loadLifetimeGroupTotals(db: db, chatRowIDs: mergeCandidateIDs)
@@ -762,6 +779,7 @@ public enum DashboardLoader {
             memberHandles: memberHandles,
             lifetimeTotals: lifetimeTotals
         )
+            .filter { $0.sent > 0 }
             .sorted { lhs, rhs in
                 if lhs.sent != rhs.sent { return lhs.sent > rhs.sent }
                 return lhs.total > rhs.total
