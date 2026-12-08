@@ -677,19 +677,45 @@ final class DashboardLoaderTests: XCTestCase {
                       "Middle ellipsis keeps the differing tail visible.")
 
         // Pathological: differ ONLY in the middle, so the default cap
-        // collides — the cap must widen until the hints separate.
+        // collides — the divergence-window path must keep the hints
+        // separate AND still short.
         let a = "alexander@mail-foo-company.org"
         let b = "alexander@mail-bar-company.org"
         let hints = DashboardLoader.uniqueCompactHints([0: a, 1: b])
         XCTAssertNotEqual(hints[0], hints[1],
                           "Capping may never erase the only distinguishing middle.")
         XCTAssertEqual(Set(hints.values).count, 2)
+        for h in hints.values {
+            XCTAssertLessThanOrEqual(h.count, DashboardLoader.hintDisplayCap + 2,
+                                     "Window hints stay display-bounded (± ellipsis affixes).")
+        }
+
+        // Codex round-3 repro (e0d0860): 50+ char twins differing in ONE
+        // mid-string character. The old widening fallback produced full
+        // addresses that the VIEW then middle-truncated back to identical
+        // pixels; the divergence window keeps the differing character
+        // inside a short hint, so the view never truncates it away.
+        let officeA = "alexandria.montgomery@office-a.international.example.org"
+        let officeB = "alexandria.montgomery@office-b.international.example.org"
+        let office = DashboardLoader.uniqueCompactHints([0: officeA, 1: officeB])
+        let ha = try XCTUnwrap(office[0])
+        let hb = try XCTUnwrap(office[1])
+        XCTAssertNotEqual(ha, hb)
+        XCTAssertTrue(ha.contains("-a.") && hb.contains("-b."),
+                      "The differing character must be inside the hint, with context.")
+        XCTAssertLessThanOrEqual(ha.count, DashboardLoader.hintDisplayCap + 2)
+        XCTAssertLessThanOrEqual(hb.count, DashboardLoader.hintDisplayCap + 2)
 
         // Pure helper sanity: short strings pass through untouched.
         XCTAssertEqual(DashboardLoader.middleEllipsized("…0123", max: 18), "…0123")
         XCTAssertEqual(
             DashboardLoader.middleEllipsized("abcdefghijklmnopqrstuvwxyz", max: 11).count, 11
         )
+        // Divergence windows anchor AT the first differing character for
+        // a two-string group, so they stay distinct under any cap.
+        let windows = DashboardLoader.divergenceWindows(for: [officeA, officeB])
+        XCTAssertEqual(windows.count, 2)
+        XCTAssertNotEqual(windows[0], windows[1])
     }
 
     // MARK: - Tapback exclusion

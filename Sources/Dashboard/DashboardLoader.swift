@@ -451,24 +451,85 @@ public enum DashboardLoader {
         return out
     }
 
+    /// Display cap for collision hints. Hints are bounded at the DATA
+    /// layer so the row layout never has to choose between a readable
+    /// name/total and a distinguishable hint (codex rounds 2–3).
+    static let hintDisplayCap = 18
+
     /// Bound every hint to a display-friendly length by MIDDLE-ellipsis
     /// (both ends survive — `alex@…o.org` vs `alex@…o.net` stay distinct
     /// where tail truncation rendered them identically), while keeping
-    /// the capped forms UNIQUE within the group: if capping makes two
-    /// hints equal (addresses differing only in their middles), widen
-    /// the cap until they separate — at worst that's the full strings,
-    /// which are distinct by construction (codex round 2 on ccd9437).
+    /// the capped forms UNIQUE within the group.
+    ///
+    /// When plain capping makes two hints equal (long addresses that
+    /// differ only in their middles, e.g. `…@office-a.….org` vs the
+    /// `office-b` twin — codex round 3 on e0d0860), the colliding
+    /// subgroup re-derives its hints from each string's DIVERGENCE
+    /// WINDOW: the characters outside the group's common prefix/suffix,
+    /// plus a little context, ellipsis-affixed (`…office-a.inter…`).
+    /// For a two-string subgroup the window starts AT the first
+    /// differing character, so the capped windows are distinct at any
+    /// cap — and always short, so the view never has to truncate the
+    /// distinguishing part away again. Only a 3+-way collision whose
+    /// windows re-collide under the cap falls back to the full strings
+    /// (distinct by construction; astronomically rare).
     static func uniqueCompactHints(_ hints: [Int: String]) -> [Int: String] {
-        var cap = 18
-        let longest = hints.values.map(\.count).max() ?? 0
-        while cap < longest {
-            let capped = hints.mapValues { middleEllipsized($0, max: cap) }
-            if Set(capped.values).count == Set(hints.values).count {
-                return capped
+        var out = hints.mapValues { middleEllipsized($0, max: hintDisplayCap) }
+        let collidedGroups = Dictionary(grouping: hints.keys) { out[$0] ?? "" }
+            .values.filter { $0.count > 1 }
+        for group in collidedGroups {
+            let keys = group.sorted()
+            let strings = keys.map { hints[$0] ?? "" }
+            let windows = divergenceWindows(for: strings)
+                .map { middleEllipsized($0, max: hintDisplayCap) }
+            if Set(windows).count == strings.count {
+                for (i, key) in keys.enumerated() { out[key] = windows[i] }
+            } else {
+                for key in keys { out[key] = hints[key] }
             }
-            cap += 8
         }
-        return hints
+        return out
+    }
+
+    /// For a set of DISTINCT strings, the per-string substring spanning
+    /// everything outside the group's longest common prefix and suffix,
+    /// padded with up to 4 characters of shared context on each side and
+    /// ellipsis-affixed where trimmed. Equal windows imply equal strings,
+    /// so windows are pairwise distinct; for two strings the window
+    /// begins at their first differing character.
+    static func divergenceWindows(for strings: [String], context: Int = 4) -> [String] {
+        guard strings.count > 1,
+              let minCount = strings.map(\.count).min(), minCount > 0 else {
+            return strings
+        }
+        let chars = strings.map(Array.init)
+
+        // Longest common prefix across the group.
+        var p = 0
+        outerP: while p < minCount {
+            let c = chars[0][p]
+            for s in chars where s[p] != c { break outerP }
+            p += 1
+        }
+        // Longest common suffix, clamped so every string keeps at least
+        // one in-window character after the prefix.
+        var q = 0
+        outerQ: while q < minCount - p {
+            let c = chars[0][chars[0].count - 1 - q]
+            for s in chars where s[s.count - 1 - q] != c { break outerQ }
+            q += 1
+        }
+        if p + q >= minCount { q = max(0, minCount - p - 1) }
+
+        return chars.map { s in
+            let start = max(0, p - context)
+            let end = min(s.count, s.count - q + context)
+            guard start < end else { return String(s) }
+            let body = String(s[start..<end])
+            let head = start > 0 ? "…" : ""
+            let tail = end < s.count ? "…" : ""
+            return head + body + tail
+        }
     }
 
     /// Keep the first and last chunks of an over-long string around a
