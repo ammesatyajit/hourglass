@@ -161,17 +161,28 @@ public final class SearchViewModel {
     /// True while an older page is being fetched (guards re-entrancy from
     /// repeated scroll-bottom triggers).
     public private(set) var isLoadingOlder: Bool = false
+    /// Keyset cursor for the NEXT page: the composite `(raw date, ROWID)`
+    /// position of the furthest row (in the sort direction) any page has
+    /// returned so far. STRICT — `loadOlderResults` asks the engine for
+    /// rows strictly beyond it. The previous design used the last result's
+    /// DATE as an inclusive bound, which re-selected the same page forever
+    /// once a full page of matches shared one timestamp (Codex P2,
+    /// 2026-12-07): zero new rows per fetch while `canLoadOlder` kept
+    /// advertising another page. nil when nothing is loaded.
+    private var olderPageCursor: MessageSearch.PageCursor?
 
     /// Fetch the next (older) page of the CURRENT query and append it.
     ///
-    /// Keyset pagination: the page window's upper bound is the oldest loaded
-    /// result's date (inclusive, so equal-timestamp rows can't fall in the
-    /// gap); rows already present are dropped by ROWID. Each page pays the
-    /// same capped cost as a live search — everything is reachable without
-    /// any single scan ambushing the UI.
+    /// Strict keyset pagination: the engine resumes STRICTLY after
+    /// `olderPageCursor` in the active sort direction — ties at the
+    /// boundary timestamp are broken by ROWID inside the SQL, so every
+    /// page makes progress even through a run of equal-timestamp rows.
+    /// The user's own date filter passes through unchanged. Each page pays
+    /// the same capped cost as a live search — everything is reachable
+    /// without any single scan ambushing the UI.
     public func loadOlderResults() async {
         guard canLoadOlder, !isLoadingOlder, !isSearching,
-              let lastLoaded = results.last?.message.date,
+              let cursor = olderPageCursor,
               let instrEngine else { return }
         isLoadingOlder = true
         defer { isLoadingOlder = false }
@@ -181,19 +192,7 @@ public final class SearchViewModel {
         let person = selectedContact
         let caseSensitive = self.caseSensitive
         let order: MessageSearch.SortOrder = sortDescending ? .descending : .ascending
-        // Page window extends in the SORT direction from the last loaded
-        // row (inclusive bound so equal timestamps can't fall in the gap),
-        // intersected with the user's own date filter.
-        let pageRange: ClosedRange<Date>
-        if sortDescending {
-            let lower = dateRange?.lowerBound ?? Date.distantPast
-            guard lower <= lastLoaded else { canLoadOlder = false; return }
-            pageRange = lower...lastLoaded
-        } else {
-            let upper = dateRange?.upperBound ?? Date.distantFuture
-            guard lastLoaded <= upper else { canLoadOlder = false; return }
-            pageRange = lastLoaded...upper
-        }
+        let range = dateRange
 
         let useFTS = usingIndex
         let fts = ftsEngine
@@ -202,15 +201,15 @@ public final class SearchViewModel {
                 let res: [MessageSearch.Result]
                 if useFTS, let fts {
                     res = try fts.search(
-                        phrase: phrase, person: person, dateRange: pageRange,
+                        phrase: phrase, person: person, dateRange: range,
                         limit: Self.liveResultCap, caseSensitive: caseSensitive,
-                        order: order
+                        order: order, after: cursor
                     )
                 } else {
                     res = try instrEngine.search(
-                        phrase: phrase, person: person, dateRange: pageRange,
+                        phrase: phrase, person: person, dateRange: range,
                         limit: Self.liveResultCap, caseSensitive: caseSensitive,
-                        order: order
+                        order: order, after: cursor
                     )
                 }
                 return Result<[MessageSearch.Result], Error>.success(res)
@@ -224,11 +223,26 @@ public final class SearchViewModel {
         guard searchGeneration == myGen else { return }
         switch outcome {
         case .success(let page):
-            let seen = Set(results.map(\.message.id))
-            let fresh = page.filter { !seen.contains($0.message.id) }
+            // The strict cursor can't re-serve earlier pages' rows, but a
+            // message joined to TWO chat rows (re-homed groups) can still
+            // appear twice — dedupe by ROWID across and within pages.
+            var seen = Set(results.map(\.message.id))
+            var fresh: [MessageSearch.Result] = []
+            fresh.reserveCapacity(page.count)
+            for r in page where seen.insert(r.message.id).inserted {
+                fresh.append(r)
+            }
             results.append(contentsOf: fresh)
-            // A full page (before dedupe) means there may be more below.
+            // Advance to the furthest row the ENGINE returned — even one
+            // the dedupe dropped — so the next page never rescans this one.
+            if let next = page.last?.pageCursor { olderPageCursor = next }
+            // More below only when this page was full AND actually
+            // advanced: a page that returned nothing new (or rows we can't
+            // resume after) must never advertise another page — that's
+            // exactly the infinite no-progress loop this cursor fixes.
             canLoadOlder = page.count >= Self.liveResultCap
+                && !fresh.isEmpty
+                && page.last?.pageCursor != nil
         case .failure(let err):
             if err is CancellationError { return }
             canLoadOlder = false
@@ -291,6 +305,22 @@ public final class SearchViewModel {
                 await self?.bootstrapIndexAfterRetry(chatDB: db)
             }
         }
+    }
+
+    /// TEST SEAM — force-attach a fixture ChatDatabase, REPLACING whatever
+    /// `init()` opened (on a dev machine with FDA, init succeeds against
+    /// the real chat.db, so the idempotent `adoptOpenDatabase` would
+    /// silently keep the real DB and the test would assert against the
+    /// user's actual messages). Internal on purpose: only `@testable`
+    /// imports can reach it; the app surface keeps the idempotent path.
+    /// Clears any index engine so searches deterministically take the
+    /// INSTR path against the fixture.
+    func attachDatabaseForTesting(_ db: ChatDatabase) {
+        self.instrEngine = MessageSearch(database: db, contacts: resolvedContacts)
+        self.ftsEngine = nil
+        self.indexStore = nil
+        self.setupError = nil
+        self.database = db
     }
 
     public init() {
@@ -573,6 +603,7 @@ public final class SearchViewModel {
             self.isSearching = false
             self.errorMessage = nil
             self.canLoadOlder = false
+            self.olderPageCursor = nil
             return
         }
         debounceTask = Task { [weak self] in
@@ -602,6 +633,8 @@ public final class SearchViewModel {
             self.results = []
             self.isSearching = false
             self.errorMessage = nil
+            self.canLoadOlder = false
+            self.olderPageCursor = nil
             return
         }
 
@@ -659,15 +692,20 @@ public final class SearchViewModel {
         switch outcome {
         case .success(let res):
             self.results = res
-            // A full first page means older matches may exist — arm the
-            // panel's infinite scroll.
+            // Arm the panel's infinite scroll from the strict cursor: a
+            // full first page means older matches may exist, and the last
+            // row's `(raw date, ROWID)` is where the next page resumes.
+            self.olderPageCursor = res.last?.pageCursor
             self.canLoadOlder = res.count >= Self.liveResultCap
+                && res.last?.pageCursor != nil
         case .failure(let err):
             // A cancelled scan is the SUCCESSOR search's doing, never an
             // error the user should see — the newer search owns the UI now.
             if err is CancellationError { return }
             self.results = []
             self.errorMessage = "\(err)"
+            self.canLoadOlder = false
+            self.olderPageCursor = nil
         }
         self.isSearching = false
     }

@@ -49,6 +49,11 @@ public struct FTSSearcher: Sendable {
 
     /// Run a search using the FTS5 mirror. Same signature as
     /// `MessageSearch.search` so SearchViewModel can swap between them.
+    /// - Parameter cursor: strict keyset-pagination resume point — same
+    ///   contract as `MessageSearch.search(after:)`. The composite key is
+    ///   identical across engines: `meta.date` mirrors chat.db's raw
+    ///   `message.date` byte-for-byte and `meta.rowid` IS the message
+    ///   ROWID, so a cursor minted by one engine is valid in the other.
     public func search(
         phrase: String,
         person: Contact? = nil,
@@ -56,7 +61,8 @@ public struct FTSSearcher: Sendable {
         limit: Int? = nil,
         now: Date = Date(),
         caseSensitive: Bool = false,
-        order: MessageSearch.SortOrder = .descending
+        order: MessageSearch.SortOrder = .descending,
+        after cursor: MessageSearch.PageCursor? = nil
     ) throws -> [MessageSearch.Result] {
 
         let parsed = MessageSearch.parseQuery(phrase, contacts: contacts, now: now)
@@ -80,7 +86,8 @@ public struct FTSSearcher: Sendable {
                 limit: limit,
                 now: now,
                 caseSensitive: caseSensitive,
-                order: order
+                order: order,
+                after: cursor
             )
         }
 
@@ -143,6 +150,12 @@ public struct FTSSearcher: Sendable {
         // Date — push down to message_meta.date for speed (the indexed
         // column lives in the mirror, no join needed).
         let (metaDateSQL, metaDateArgs) = Self.metaDateClause(combinedRange)
+        // Strict keyset cursor — shared builder with the INSTR engine so
+        // the predicate and the ORDER BY tie-break below can never drift
+        // apart between the two paths.
+        let (cursorSQL, cursorArgs) = MessageSearch.pageCursorClause(
+            cursor, order: order, dateColumn: "meta.date", rowIDColumn: "meta.rowid"
+        )
 
         let matchSQL: String
         var matchArgs: [DatabaseValueConvertible] = []
@@ -215,13 +228,15 @@ public struct FTSSearcher: Sendable {
             WHERE \(matchSQL)
               AND meta.associated_message_type = 0
               \(metaDateSQL)
+              \(cursorSQL)
               \(chatSQL)
               \(fromSQL)
               \(toSQL)
               \(withSQL)
               \(reactionsSQL)
               \(typeSQL)
-            ORDER BY meta.date \(order == .ascending ? "ASC" : "DESC")
+            ORDER BY meta.date \(order == .ascending ? "ASC" : "DESC"),
+                     meta.rowid \(order == .ascending ? "ASC" : "DESC")
             \(limitSQL)
             """
 
@@ -248,6 +263,7 @@ public struct FTSSearcher: Sendable {
 
         var args: [DatabaseValueConvertible] = matchArgs
         args.append(contentsOf: metaDateArgs)
+        args.append(contentsOf: cursorArgs)
         args.append(contentsOf: chatArgs)
         args.append(contentsOf: fromArgs)
         args.append(contentsOf: toArgs)
@@ -378,13 +394,16 @@ public struct FTSSearcher: Sendable {
                 partnerName: partner,
                 senderName: sender,
                 chatGUID: chatGUID,
-                senderAvatar: senderAvatar
+                senderAvatar: senderAvatar,
+                pageCursor: MessageSearch.PageCursor(rawDate: rawDate, rowID: msgRowID)
             ))
             // Enough MATCHES — stop hydrating candidates.
             if let limit, results.count >= limit { break }
         }
 
         // Correctness guard for the candidate cap (see MessageSearch.search).
+        // The page cursor rides along so the unbounded rescan resumes from
+        // the same keyset position instead of the top of the sort order.
         if let limit, let candidateLimit,
            results.count < limit, rows.count >= candidateLimit {
             return try search(
@@ -394,7 +413,8 @@ public struct FTSSearcher: Sendable {
                 limit: nil,
                 now: now,
                 caseSensitive: caseSensitive,
-                order: order
+                order: order,
+                after: cursor
             ).prefix(limit).map { $0 }
         }
 
@@ -429,7 +449,8 @@ public struct FTSSearcher: Sendable {
                     chatGUID: r.chatGUID,
                     reactions: rxns,
                     senderAvatar: r.senderAvatar,
-                    messageType: kind
+                    messageType: kind,
+                    pageCursor: r.pageCursor
                 )
             }
         }

@@ -35,6 +35,30 @@ import GRDB
 
 public struct MessageSearch: Sendable {
 
+    /// Strict keyset-pagination cursor: a row's position in the engine's
+    /// sort order, as the composite key `(message.date, message.ROWID)`.
+    ///
+    /// `rawDate` is the raw `message.date` value EXACTLY as stored in
+    /// chat.db (nanoseconds since the Mac epoch for modern rows, seconds
+    /// for pre-10.13 rows). Deliberately NOT a `Foundation.Date`: `Date`
+    /// is a Double and quantizes present-day nanosecond values to ~500 ns,
+    /// so a Date→raw round trip can land on a DIFFERENT raw value than the
+    /// row's — making a strict `<`/`=` SQL comparison skip or re-serve
+    /// boundary rows. Carrying the raw Int64 keeps the cursor byte-exact.
+    ///
+    /// The ROWID tie-breaker is what makes paging through a run of
+    /// equal-timestamp rows terminate: the previous INCLUSIVE date-only
+    /// cursor re-selected the same page forever once a full page of
+    /// matches shared one timestamp (Codex P2, 2026-12-07).
+    public struct PageCursor: Sendable, Hashable {
+        public let rawDate: Int64
+        public let rowID: Int64
+        public init(rawDate: Int64, rowID: Int64) {
+            self.rawDate = rawDate
+            self.rowID = rowID
+        }
+    }
+
     public struct Result: Sendable, Equatable {
         public let message: Message
         /// Resolved display name of the OTHER party in the chat (the partner,
@@ -65,6 +89,13 @@ public struct MessageSearch: Sendable {
         /// main result query (same place `reactions` are spliced in). Default
         /// `.text` so empty-loader / lookup-miss / no-GUID rows stay textual.
         public let messageType: MessageType
+        /// Keyset cursor locating this row in the engine's sort order —
+        /// raw chat.db date + message ROWID. Populated by BOTH engines
+        /// (INSTR and FTS5) on every row they return; `nil` only for
+        /// hand-built Results (tests, NL tool synthesis) which never feed
+        /// the paging path. `SearchViewModel.loadOlderResults` resumes
+        /// STRICTLY after the last returned row's cursor.
+        public let pageCursor: PageCursor?
 
         public init(
             message: Message,
@@ -73,7 +104,8 @@ public struct MessageSearch: Sendable {
             chatGUID: String? = nil,
             reactions: [Reaction] = [],
             senderAvatar: Data? = nil,
-            messageType: MessageType = .text
+            messageType: MessageType = .text,
+            pageCursor: PageCursor? = nil
         ) {
             self.message = message
             self.partnerName = partnerName
@@ -82,6 +114,7 @@ public struct MessageSearch: Sendable {
             self.reactions = reactions
             self.senderAvatar = senderAvatar
             self.messageType = messageType
+            self.pageCursor = pageCursor
         }
     }
 
@@ -174,6 +207,12 @@ public struct MessageSearch: Sendable {
         case ascending
     }
 
+    /// - Parameter cursor: strict keyset-pagination resume point. When
+    ///   non-nil, only rows STRICTLY beyond `(cursor.rawDate, cursor.rowID)`
+    ///   in the sort direction are returned — the cursor row itself and
+    ///   everything before it (including equal-timestamp rows with
+    ///   greater-or-equal ROWID under `.descending`) are excluded. Pass the
+    ///   previous page's last `Result.pageCursor` to fetch the next page.
     public func search(
         phrase: String,
         person: Contact? = nil,
@@ -181,7 +220,8 @@ public struct MessageSearch: Sendable {
         limit: Int? = nil,
         now: Date = Date(),
         caseSensitive: Bool = false,
-        order: SortOrder = .descending
+        order: SortOrder = .descending,
+        after cursor: PageCursor? = nil
     ) throws -> [Result] {
 
         let parsed = Self.parseQuery(phrase, contacts: contacts, now: now)
@@ -204,6 +244,9 @@ public struct MessageSearch: Sendable {
         if case .empty = combinedConstraint { return [] }
 
         let (dateSQL, dateArgs) = Self.dateClause(constraint: combinedConstraint)
+        let (cursorSQL, cursorArgs) = Self.pageCursorClause(
+            cursor, order: order, dateColumn: "m.date", rowIDColumn: "m.ROWID"
+        )
         let (phraseSQL, phraseArgs) = Self.phraseClause(ast: phraseAST, caseSensitive: caseSensitive)
         let (chatSQL, chatArgs) = Self.chatClause(parsed.chatFilters, contacts: contacts)
         let (fromSQL, fromArgs) = Self.fromClause(parsed.fromFilters, contacts: contacts)
@@ -232,6 +275,7 @@ public struct MessageSearch: Sendable {
             LEFT JOIN handle h ON h.ROWID = m.handle_id
             WHERE m.associated_message_type = 0
               \(dateSQL)
+              \(cursorSQL)
               \(phraseSQL)
               \(chatSQL)
               \(fromSQL)
@@ -239,11 +283,13 @@ public struct MessageSearch: Sendable {
               \(withSQL)
               \(reactionsSQL)
               \(typeSQL)
-            ORDER BY m.date \(order == .ascending ? "ASC" : "DESC")
+            ORDER BY m.date \(order == .ascending ? "ASC" : "DESC"),
+                     m.ROWID \(order == .ascending ? "ASC" : "DESC")
             \(limitSQL)
             """
 
         var args: [DatabaseValueConvertible] = dateArgs
+        args.append(contentsOf: cursorArgs)
         args.append(contentsOf: phraseArgs)
         args.append(contentsOf: chatArgs)
         args.append(contentsOf: fromArgs)
@@ -280,6 +326,7 @@ public struct MessageSearch: Sendable {
             // finish a result set that will be discarded.
             if rowIndex % 256 == 255 { try Task.checkCancellation() }
             let rawDate: Int64 = row["date"]
+            let msgRowID: Int64 = row["rowid"]
             let date = MessageDate.date(fromRaw: rawDate)
 
             let isFromMe: Bool = (row["is_from_me"] as Int? ?? 0) == 1
@@ -319,7 +366,7 @@ public struct MessageSearch: Sendable {
             }
 
             let message = Message(
-                id: row["rowid"],
+                id: msgRowID,
                 guid: messageGUID,
                 date: date,
                 isFromMe: isFromMe,
@@ -360,7 +407,8 @@ public struct MessageSearch: Sendable {
                 partnerName: partner,
                 senderName: sender,
                 chatGUID: chatGUID,
-                senderAvatar: senderAvatar
+                senderAvatar: senderAvatar,
+                pageCursor: PageCursor(rawDate: rawDate, rowID: msgRowID)
             ))
             // Enough MATCHES — stop hydrating candidates.
             if let limit, results.count >= limit { break }
@@ -371,7 +419,8 @@ public struct MessageSearch: Sendable {
         // older matches may exist beyond the cap — rescan unbounded (still
         // cancellable via the loop's checkCancellation) and trim. Dense
         // queries never hit this; sparse ones pay the pre-cap cost but
-        // return the RIGHT rows.
+        // return the RIGHT rows. The page cursor MUST ride along or the
+        // rescan would restart from the top of the sort order.
         if let limit, let candidateLimit,
            results.count < limit, rows.count >= candidateLimit {
             return try search(
@@ -381,7 +430,8 @@ public struct MessageSearch: Sendable {
                 limit: nil,
                 now: now,
                 caseSensitive: caseSensitive,
-                order: order
+                order: order,
+                after: cursor
             ).prefix(limit).map { $0 }
         }
 
@@ -428,7 +478,8 @@ public struct MessageSearch: Sendable {
                     chatGUID: r.chatGUID,
                     reactions: rxns,
                     senderAvatar: r.senderAvatar,
-                    messageType: kind
+                    messageType: kind,
+                    pageCursor: r.pageCursor
                 )
             }
         }
@@ -1921,6 +1972,41 @@ public struct MessageSearch: Sendable {
     /// `nil` is always "no filter."
     static func dateClause(_ range: ClosedRange<Date>?) -> (String, [DatabaseValueConvertible]) {
         dateClause(constraint: range.map(DateConstraint.range) ?? .unbounded)
+    }
+
+    /// Build the STRICT keyset-cursor predicate: only rows strictly beyond
+    /// `cursor` in the sort direction, by the composite key `(date, rowid)`.
+    /// Expanded form (row-value syntax `(d, r) < (?, ?)` is avoided for
+    /// old-SQLite safety):
+    ///
+    ///   descending: `date < ?  OR (date = ? AND rowid < ?)`
+    ///   ascending:  `date > ?  OR (date = ? AND rowid > ?)`
+    ///
+    /// MUST stay in lockstep with the engines' `ORDER BY date <dir>,
+    /// rowid <dir>` tie-break — the predicate resumes the exact total order
+    /// the previous page was served in. Both engines share this helper
+    /// (INSTR passes `m.date`/`m.ROWID`, FTS5 passes `meta.date`/
+    /// `meta.rowid`; the mirror copies chat.db's raw date and keys rows by
+    /// message ROWID, so the composite key is identical across engines).
+    ///
+    /// The comparison runs on RAW stored date values — the same values
+    /// ORDER BY sorts — so pagination is self-consistent even across the
+    /// nanoseconds/seconds representation split (`MessageDate`).
+    static func pageCursorClause(
+        _ cursor: PageCursor?,
+        order: SortOrder,
+        dateColumn: String,
+        rowIDColumn: String
+    ) -> (String, [DatabaseValueConvertible]) {
+        guard let cursor else { return ("", []) }
+        let cmp = (order == .ascending) ? ">" : "<"
+        let sql = """
+            AND (
+                  \(dateColumn) \(cmp) ?
+               OR (\(dateColumn) = ? AND \(rowIDColumn) \(cmp) ?)
+            )
+            """
+        return (sql, [cursor.rawDate, cursor.rawDate, cursor.rowID])
     }
 
     /// Resolve a chat's "partner" name — what we'd show in a results list

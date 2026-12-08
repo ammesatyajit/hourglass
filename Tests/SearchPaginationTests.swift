@@ -1,0 +1,336 @@
+//
+//  SearchPaginationTests.swift
+//  HourglassTests
+//
+//  Strict keyset-pagination guards (Codex P2, 2026-12-07).
+//
+//  THE BUG: the "load more" cursor was the last loaded result's DATE,
+//  applied as an INCLUSIVE bound. With more than a page's worth of matches
+//  sharing one exact timestamp (bulk imports, restored backups, iMessage
+//  bursts truncated to the same tick), page two re-selected the same rows
+//  page one already returned — zero new results per fetch — while the UI
+//  kept advertising another page. Infinite no-progress loop; rows past the
+//  shared timestamp were unreachable.
+//
+//  THE FIX under test: a STRICT composite cursor `(raw date, message ROWID)`
+//  carried into the SQL of BOTH engines (MessageSearch/INSTR and
+//  FTSSearcher/FTS5) in BOTH sort directions, with a matching
+//  `ORDER BY date, rowid` tie-break so the cursor resumes a total order.
+//
+//  Coverage:
+//   - Engine level (small page size via `limit:`): page 1 + page 2 together
+//     return ALL distinct matches with no duplicates; page 2 is nonempty and
+//     reaches the match beyond the shared timestamp; a page after the last
+//     real row is empty (termination); both directions; INSTR and FTS5
+//     agree on the exact order (tie-break determinism).
+//   - View-model level (real 500-row liveResultCap, 501 shared-timestamp
+//     rows): `search()` + repeated `loadOlderResults()` terminates, loads
+//     every row exactly once, and reaches the rows beyond the shared tick.
+//
+//  Fixture: throwaway chat.db written via GRDB (same pattern as
+//  DashboardLoaderTests.makeGroupDatabase), reopened read-only through
+//  `ChatDatabase(url:)`.
+//
+
+import Foundation
+import GRDB
+import XCTest
+@testable import Hourglass
+
+/// Build a throwaway chat.db at a temp path:
+///  - one 1:1 chat (ROWID 1) with handle "+15550001111"
+///  - every row in `rows` as a received message in that chat
+/// Returns the DB file URL (open it read-only via `ChatDatabase(url:)`).
+///
+/// Top-level + synchronous ON PURPOSE: inside a `@MainActor` async test,
+/// `DatabaseQueue.write` resolves to GRDB's async overload whose Sendable
+/// closure can't capture the row array; a plain nonisolated function keeps
+/// the synchronous overload for both test classes.
+private func makePaginationFixtureDB(
+    rows: [(rowid: Int64, rawDate: Int64, text: String)]
+) throws -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("hourglass-pagination-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("chat.db")
+
+    let dq = try DatabaseQueue(path: url.path)
+    try dq.write { db in
+        try db.execute(sql: """
+            CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT NOT NULL);
+            CREATE TABLE chat (
+                ROWID INTEGER PRIMARY KEY, guid TEXT, style INTEGER,
+                display_name TEXT, properties BLOB
+            );
+            CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+            CREATE TABLE message (
+                ROWID INTEGER PRIMARY KEY,
+                guid TEXT,
+                text TEXT,
+                attributedBody BLOB,
+                handle_id INTEGER,
+                is_from_me INTEGER NOT NULL DEFAULT 0,
+                date INTEGER,
+                associated_message_type INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+
+            INSERT INTO handle (ROWID, id) VALUES (1, '+15550001111');
+            INSERT INTO chat (ROWID, guid, style, display_name)
+                VALUES (1, 'iMessage;-;+15550001111', 45, NULL);
+            INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (1, 1);
+            """)
+        let msgStmt = try db.makeStatement(sql: """
+            INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+            VALUES (?, ?, ?, 1, 0, ?)
+            """)
+        let joinStmt = try db.makeStatement(
+            sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, ?)"
+        )
+        for row in rows {
+            try msgStmt.execute(arguments: [row.rowid, "MSG-\(row.rowid)", row.text, row.rawDate])
+            try joinStmt.execute(arguments: [row.rowid])
+        }
+    }
+    try dq.close()
+    return url
+}
+
+final class SearchPaginationTests: XCTestCase {
+
+    // MARK: - Fixture
+
+    /// Raw `message.date` values — modern NANOSECONDS since the Mac epoch
+    /// (~2026). Spread one hour apart so date ordering is unambiguous.
+    private static let sharedRaw: Int64 = 790_000_000_000_000_000
+    private static let hourNS: Int64 = 3_600_000_000_000
+    private static let olderRaw: Int64 = sharedRaw - hourNS
+    private static let newerRaw: Int64 = sharedRaw + hourNS
+
+    private func makeFixture(
+        rows: [(rowid: Int64, rawDate: Int64, text: String)]
+    ) throws -> (db: ChatDatabase, url: URL) {
+        let url = try makePaginationFixtureDB(rows: rows)
+        return (try ChatDatabase(url: url), url)
+    }
+
+    /// Engine fixture: 7 matches at ONE shared timestamp (rowids 101-103,
+    /// 105-108), one NON-match in the middle of the shared run (104), one
+    /// older match (50) and one newer match (900). 9 matches total; paged
+    /// with `limit: 5` so the shared run straddles the page boundary.
+    private func makeEngineFixture() throws -> (db: ChatDatabase, url: URL) {
+        var rows: [(rowid: Int64, rawDate: Int64, text: String)] = [
+            (50, Self.olderRaw, "cactus oldest"),
+            (900, Self.newerRaw, "cactus newest"),
+            (104, Self.sharedRaw, "nothing to see here"),
+        ]
+        for id in [101, 102, 103, 105, 106, 107, 108] as [Int64] {
+            rows.append((id, Self.sharedRaw, "cactus shared \(id)"))
+        }
+        return try makeFixture(rows: rows)
+    }
+
+    private let engineLimit = 5
+    /// All matching ROWIDs in the engine fixture.
+    private let allEngineMatches: Set<Int64> = [50, 101, 102, 103, 105, 106, 107, 108, 900]
+    /// Exact expected order, newest-first, ROWID-descending within the tie.
+    private let expectedDescending: [Int64] = [900, 108, 107, 106, 105, 103, 102, 101, 50]
+
+    private func ids(_ results: [MessageSearch.Result]) -> [Int64] {
+        results.map { $0.message.id }
+    }
+
+    /// Shared assertion body for any engine-shaped search function.
+    private func assertStrictPaging(
+        order: MessageSearch.SortOrder,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        search: ([MessageSearch.Result]?) throws -> [MessageSearch.Result]
+    ) throws {
+        let expected = (order == .descending)
+            ? expectedDescending
+            : Array(expectedDescending.reversed())
+        let beyondSharedID: Int64 = (order == .descending) ? 50 : 900
+
+        let page1 = try search(nil)
+        XCTAssertEqual(ids(page1), Array(expected.prefix(engineLimit)),
+                       "page 1 must follow the (date, ROWID) total order", file: file, line: line)
+
+        let page2 = try search(page1)
+        XCTAssertFalse(page2.isEmpty, "page 2 must make progress past the shared timestamp",
+                       file: file, line: line)
+        XCTAssertEqual(ids(page2), Array(expected.dropFirst(engineLimit)),
+                       "page 2 must resume strictly after page 1's last row", file: file, line: line)
+        XCTAssertTrue(ids(page2).contains(beyondSharedID),
+                      "the match beyond the shared timestamp must be reachable", file: file, line: line)
+
+        // (a) union covers everything, no duplicates anywhere.
+        let all = ids(page1) + ids(page2)
+        XCTAssertEqual(Set(all), allEngineMatches, file: file, line: line)
+        XCTAssertEqual(all.count, Set(all).count, "pages must not overlap", file: file, line: line)
+
+        // (c) termination: the page after the last real row is empty, and
+        // the final nonempty page already signalled "short" (< limit).
+        XCTAssertLessThan(page2.count, engineLimit, file: file, line: line)
+        let page3 = try search(page2)
+        XCTAssertTrue(page3.isEmpty, "no page may exist past the last real row", file: file, line: line)
+    }
+
+    // MARK: - INSTR engine (MessageSearch)
+
+    private func instrSearch(
+        _ engine: MessageSearch, order: MessageSearch.SortOrder
+    ) -> ([MessageSearch.Result]?) throws -> [MessageSearch.Result] {
+        { previousPage in
+            var cursor: MessageSearch.PageCursor?
+            if let previousPage {
+                cursor = try XCTUnwrap(previousPage.last?.pageCursor,
+                                       "engine rows must carry a page cursor")
+            }
+            return try engine.search(
+                phrase: "cactus", limit: self.engineLimit, order: order, after: cursor
+            )
+        }
+    }
+
+    func testINSTRPagingStrictAcrossSharedTimestamp_descending() throws {
+        let fixture = try makeEngineFixture()
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let engine = MessageSearch(database: fixture.db, contacts: contacts)
+        try assertStrictPaging(order: .descending, search: instrSearch(engine, order: .descending))
+    }
+
+    func testINSTRPagingStrictAcrossSharedTimestamp_ascending() throws {
+        let fixture = try makeEngineFixture()
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let engine = MessageSearch(database: fixture.db, contacts: contacts)
+        try assertStrictPaging(order: .ascending, search: instrSearch(engine, order: .ascending))
+    }
+
+    // MARK: - FTS5 engine (FTSSearcher)
+
+    private func makeFTSEngine(fixture: (db: ChatDatabase, url: URL)) throws -> FTSSearcher {
+        let indexURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hourglass-pagination-idx-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("index.sqlite")
+        try FileManager.default.createDirectory(
+            at: indexURL.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        let store = try IndexStore(url: indexURL)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: fixture.url, store: store)
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        return FTSSearcher(store: store, chatDB: fixture.db, contacts: contacts)
+    }
+
+    private func ftsSearch(
+        _ engine: FTSSearcher, order: MessageSearch.SortOrder
+    ) -> ([MessageSearch.Result]?) throws -> [MessageSearch.Result] {
+        { previousPage in
+            var cursor: MessageSearch.PageCursor?
+            if let previousPage {
+                cursor = try XCTUnwrap(previousPage.last?.pageCursor,
+                                       "engine rows must carry a page cursor")
+            }
+            return try engine.search(
+                phrase: "cactus", limit: self.engineLimit, order: order, after: cursor
+            )
+        }
+    }
+
+    func testFTSPagingStrictAcrossSharedTimestamp_descending() throws {
+        let fixture = try makeEngineFixture()
+        let engine = try makeFTSEngine(fixture: fixture)
+        try assertStrictPaging(order: .descending, search: ftsSearch(engine, order: .descending))
+    }
+
+    func testFTSPagingStrictAcrossSharedTimestamp_ascending() throws {
+        let fixture = try makeEngineFixture()
+        let engine = try makeFTSEngine(fixture: fixture)
+        try assertStrictPaging(order: .ascending, search: ftsSearch(engine, order: .ascending))
+    }
+
+    /// Cross-engine determinism: a cursor minted by one engine must resume
+    /// the identical total order in the other (the two engines share the
+    /// clause builder AND the `(date, rowid)` key — this pins the contract).
+    func testCursorIsPortableAcrossEngines() throws {
+        let fixture = try makeEngineFixture()
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let instr = MessageSearch(database: fixture.db, contacts: contacts)
+        let fts = try makeFTSEngine(fixture: fixture)
+
+        let instrPage1 = try instr.search(phrase: "cactus", limit: engineLimit, order: .descending)
+        let cursor = try XCTUnwrap(instrPage1.last?.pageCursor)
+        let ftsPage2 = try fts.search(
+            phrase: "cactus", limit: engineLimit, order: .descending, after: cursor
+        )
+        XCTAssertEqual(ids(ftsPage2), Array(expectedDescending.dropFirst(engineLimit)))
+    }
+}
+
+// MARK: - View-model level (real 500-row page size)
+
+@MainActor
+final class SearchViewModelPaginationTests: XCTestCase {
+
+    private static let hourNS: Int64 = 3_600_000_000_000
+
+    /// THE Codex P2 repro at the real page size: `liveResultCap + 1`
+    /// matches share ONE exact timestamp, plus one older and one newer
+    /// match. The pre-fix inclusive date cursor re-selected the same 500
+    /// rows forever; the strict `(date, ROWID)` cursor must load all
+    /// `cap + 3` rows and terminate.
+    private func makeViewModel(sortDescending: Bool) async throws -> SearchViewModel {
+        let shared: Int64 = 790_000_000_000_000_000
+        let sharedCount = SearchViewModel.liveResultCap + 1 // 501
+        var rows: [(rowid: Int64, rawDate: Int64, text: String)] = [
+            (50, shared - Self.hourNS, "cactus oldest"),
+            (900_000, shared + Self.hourNS, "cactus newest"),
+        ]
+        for id in 1000..<(1000 + Int64(sharedCount)) {
+            rows.append((id, shared, "cactus shared \(id)"))
+        }
+        let url = try makePaginationFixtureDB(rows: rows)
+
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(try ChatDatabase(url: url))
+        vm.sortDescending = sortDescending
+        vm.query = "cactus"
+        return vm
+    }
+
+    private func runToExhaustion(_ vm: SearchViewModel) async {
+        await vm.search()
+        // 503 rows / 500-row pages = 2 fetches; 8 is the runaway bound.
+        // Pre-fix, `canLoadOlder` never went false — this bound is what
+        // turns the infinite no-progress loop into a test failure instead
+        // of a hung test runner.
+        var safety = 0
+        while vm.canLoadOlder, safety < 8 {
+            await vm.loadOlderResults()
+            safety += 1
+        }
+    }
+
+    private func assertFullCoverage(_ vm: SearchViewModel, expectedIDs: [Int64]) {
+        XCTAssertFalse(vm.canLoadOlder,
+                       "pagination must terminate — no page advertised past the last real row")
+        let got = vm.results.map(\.message.id)
+        XCTAssertEqual(got.count, expectedIDs.count, "every match exactly once")
+        XCTAssertEqual(Set(got).count, got.count, "no duplicates across pages")
+        XCTAssertEqual(got, expectedIDs, "strict (date, ROWID) total order end to end")
+    }
+
+    func testLoadOlderResultsCrossesSharedTimestamp_descending() async throws {
+        let vm = try await makeViewModel(sortDescending: true)
+        await runToExhaustion(vm)
+        let sharedDesc = (1000..<1501).map(Int64.init).reversed()
+        assertFullCoverage(vm, expectedIDs: [900_000] + sharedDesc + [50])
+    }
+
+    func testLoadOlderResultsCrossesSharedTimestamp_ascending() async throws {
+        let vm = try await makeViewModel(sortDescending: false)
+        await runToExhaustion(vm)
+        let sharedAsc = (1000..<1501).map(Int64.init)
+        assertFullCoverage(vm, expectedIDs: [50] + sharedAsc + [900_000])
+    }
+}
