@@ -122,6 +122,12 @@ public struct ContributionGrid: Sendable, Equatable {
     public let weekdaySymbols: [String]
     /// Largest per-day total inside the window (tooltip/legend copy).
     public let maxTotal: Int
+    /// The calendar the grid was BUILT with. The view's tooltip and
+    /// VoiceOver date formatting must use this (not the process default)
+    /// — cell dates are midnights in THIS calendar's time zone, and a
+    /// system-zone formatter can announce the neighboring day. (Codex
+    /// review round 4, 2026-12-08.)
+    public let calendar: Calendar
 
     // MARK: Day-index conversions (parity-pinned to DashboardAllTimeAggregate)
 
@@ -211,7 +217,8 @@ public struct ContributionGrid: Sendable, Equatable {
     ) -> ContributionGrid {
         guard let bounds = dayIndexBounds(ofYear: year, calendar: calendar) else {
             return ContributionGrid(weeks: [], thresholds: thresholds ?? .quartiles(of: days),
-                                    weekdaySymbols: weekdayRowSymbols(calendar), maxTotal: 0)
+                                    weekdaySymbols: weekdayRowSymbols(calendar), maxTotal: 0,
+                                    calendar: calendar)
         }
         return build(
             days: days,
@@ -265,7 +272,8 @@ public struct ContributionGrid: Sendable, Equatable {
     ) -> ContributionGrid {
         guard let interval = calendar.dateInterval(of: .year, for: yearStart) else {
             return ContributionGrid(weeks: [], thresholds: thresholds ?? .quartiles(of: days),
-                                    weekdaySymbols: weekdayRowSymbols(calendar), maxTotal: 0)
+                                    weekdaySymbols: weekdayRowSymbols(calendar), maxTotal: 0,
+                                    calendar: calendar)
         }
         return build(
             days: days,
@@ -308,7 +316,8 @@ public struct ContributionGrid: Sendable, Equatable {
     ) -> ContributionGrid {
         guard loIdx <= hiIdx else {
             return ContributionGrid(weeks: [], thresholds: thresholds,
-                                    weekdaySymbols: weekdayRowSymbols(calendar), maxTotal: 0)
+                                    weekdaySymbols: weekdayRowSymbols(calendar), maxTotal: 0,
+                                    calendar: calendar)
         }
 
         // Counts by dayIndex for O(1) lookup during the walk.
@@ -365,7 +374,8 @@ public struct ContributionGrid: Sendable, Equatable {
             weeks: weeks,
             thresholds: thresholds,
             weekdaySymbols: weekdayRowSymbols(calendar),
-            maxTotal: maxTotal
+            maxTotal: maxTotal,
+            calendar: calendar
         )
     }
 
@@ -494,7 +504,7 @@ struct ContributionHeatmap: View {
             }
         }
         guard let busiest, total > 0 else { return "No messages in this period" }
-        let busiestDay = Self.tooltipFormatter.string(from: busiest.date)
+        let busiestDay = cellDateFormatter.string(from: busiest.date)
         return "\(total) messages across \(activeDays) active day\(activeDays == 1 ? "" : "s"), "
             + "busiest \(busiestDay) with \(busiest.total)"
     }
@@ -597,15 +607,21 @@ struct ContributionHeatmap: View {
         return nil
     }
 
-    private static let tooltipFormatter: DateFormatter = {
+    /// Tooltip/VoiceOver date formatter, pinned to the GRID's calendar
+    /// and time zone — cell dates are midnights in that zone, and a
+    /// process-default formatter could announce the neighboring day
+    /// after a system time-zone change. (Codex review round 4.)
+    private var cellDateFormatter: DateFormatter {
         let f = DateFormatter()
+        f.calendar = grid.calendar
+        f.timeZone = grid.calendar.timeZone
         f.dateFormat = "EEE, MMM d, yyyy"
         return f
-    }()
+    }
 
     private func tooltip(for cell: ContributionGrid.Cell) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(Self.tooltipFormatter.string(from: cell.date))
+            Text(cellDateFormatter.string(from: cell.date))
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.primary)
             if cell.total == 0 {

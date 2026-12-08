@@ -139,11 +139,16 @@ struct ContactProfileCard: View {
         }
     }
 
-    private static let spanFormatter: DateFormatter = {
+    /// Pinned to the card's calendar/zone — the dates being formatted
+    /// are midnights in THAT zone (same rationale as the heatmap's
+    /// cellDateFormatter; Codex review round 4).
+    private var spanFormatter: DateFormatter {
         let f = DateFormatter()
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
         f.dateFormat = "MMM yyyy"
         return f
-    }()
+    }
 
     private var subtitleLine: String {
         guard let first = days.first, let last = days.last else {
@@ -152,7 +157,7 @@ struct ContactProfileCard: View {
         }
         let lo = ContributionGrid.date(forDayIndex: first.dayIndex, calendar: calendar)
         let hi = ContributionGrid.date(forDayIndex: last.dayIndex, calendar: calendar)
-        let f = Self.spanFormatter
+        let f = spanFormatter
         return "1:1 messages · \(f.string(from: lo)) – \(f.string(from: hi))"
     }
 
@@ -181,12 +186,14 @@ struct ContactProfileCard: View {
         return t
     }
 
-    private static let busiestFormatter: DateFormatter = {
+    private var busiestFormatter: DateFormatter {
         let f = DateFormatter()
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
         f.dateStyle = .medium
         f.timeStyle = .none
         return f
-    }()
+    }
 
     private var statStrip: some View {
         let t = totals
@@ -198,7 +205,7 @@ struct ContactProfileCard: View {
             if let b = t.busiest {
                 statTile(
                     value: "\(Int(b.sent) + Int(b.received))",
-                    label: "Busiest · " + Self.busiestFormatter.string(
+                    label: "Busiest · " + busiestFormatter.string(
                         from: ContributionGrid.date(forDayIndex: b.dayIndex, calendar: calendar)
                     )
                 )

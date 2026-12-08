@@ -388,11 +388,16 @@ final class ContributionHeatmapTests: XCTestCase {
         let transitionLabel = ContributionGrid.yearLabel(
             startingAt: transitionStart, calendar: cal, locale: locale
         )
-        XCTAssertTrue(transitionLabel.contains(" / "),
-                      "Era-transition year must label both halves, got \(transitionLabel)")
-        XCTAssertNotEqual(transitionLabel, "31")
-        XCTAssertTrue(transitionLabel.contains("31") && transitionLabel.contains("1"),
-                      "Both era-years must appear, got \(transitionLabel)")
+        let halves = transitionLabel.components(separatedBy: " / ")
+        guard halves.count == 2 else {
+            XCTFail("Era-transition year must label both halves, got \(transitionLabel)")
+            return
+        }
+        XCTAssertTrue(halves[0].contains("Heisei") && halves[0].contains("31"),
+                      "First half must be era-qualified Heisei 31, got \(transitionLabel)")
+        XCTAssertTrue(halves[1].contains("Reiwa") && halves[1].contains("1")
+                        && !halves[1].contains("31"),
+                      "Second half must be era-qualified Reiwa 1, got \(transitionLabel)")
 
         let plainLabel = ContributionGrid.yearLabel(
             startingAt: starts.first!, calendar: cal, locale: locale
