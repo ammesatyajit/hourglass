@@ -54,6 +54,12 @@ public final class ChatDatabase: @unchecked Sendable {
     public let dbQueue: DatabaseQueue
     public let url: URL
 
+    /// Identity of the file this connection opened, captured at init.
+    /// SQLite keeps reading the ORIGINAL file even after something renames
+    /// a different database over its path; comparing against a fresh stat
+    /// detects that displacement (`isDisplaced`).
+    private let openedIdentity: (device: Int, inode: Int)?
+
     /// Default location of the user's chat.db.
     public static var defaultURL: URL {
         // TEST/BENCH SEAM (read-only): allow pointing the app at a copy of
@@ -81,6 +87,7 @@ public final class ChatDatabase: @unchecked Sendable {
         if !FileManager.default.fileExists(atPath: url.path) {
             throw OpenError.fileMissing(url)
         }
+        self.openedIdentity = Self.fileIdentity(atPath: url.path)
 
         var config = Configuration()
         config.readonly = true
@@ -111,5 +118,38 @@ public final class ChatDatabase: @unchecked Sendable {
         try dbQueue.read { db in
             try Int64.fetchOne(db, sql: "SELECT MAX(ROWID) FROM message") ?? 0
         }
+    }
+
+    // MARK: - File displacement
+
+    /// (device, inode) of `url` right now, or nil if it can't be statted.
+    private static func fileIdentity(atPath path: String) -> (device: Int, inode: Int)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let inode = attrs[.systemFileNumber] as? Int
+        else { return nil }
+        let device = (attrs[.deviceIdentifier] as? NSNumber)?.intValue ?? 0
+        return (device, inode)
+    }
+
+    /// True when the file now at `url` is not the file this handle has
+    /// open — a restore-from-backup or any rename-over replacement. A
+    /// displaced handle keeps serving the unlinked OLD database forever;
+    /// callers should reopen (`SearchViewModel.reopenIfDisplaced`). This
+    /// is strictly a liveness HINT for reopening the reader: content
+    /// verification (`IndexStore.verifySourceIdentity`) never consults
+    /// file identity, because inode changes neither imply nor preclude
+    /// content changes (WAL checkpoint / VACUUM / identical restores).
+    ///
+    /// Costs one stat per call. An in-place overwrite that reuses the
+    /// inode is not detected here — but in-place writes go through SQLite
+    /// page updates the open handle DOES see, so there is nothing to
+    /// reopen (and the content verifier judges the result either way).
+    public func isDisplaced() -> Bool {
+        guard let opened = openedIdentity else { return false }
+        guard let current = Self.fileIdentity(atPath: url.path) else {
+            // File vanished from the path: the handle outlived it.
+            return true
+        }
+        return current != opened
     }
 }

@@ -178,20 +178,18 @@ public enum IndexBuilder {
                 guard let pr = PendingRow(from: row) else { continue }
                 batch.append(pr)
                 if batch.count >= batchSize {
-                    let (n, maxR) = try writeBatch(batch, store: store)
+                    let (n, maxR) = try writeBatch(batch, store: store, advanceCheckpoint: true)
                     indexed += n
                     maxROWIDSeen = max(maxROWIDSeen, maxR)
                     batch.removeAll(keepingCapacity: true)
                     progress?(IndexProgress(indexed: indexed, total: total))
-                    try store.setState(.lastIndexedROWID, value: String(maxROWIDSeen))
                 }
             }
             if !batch.isEmpty {
-                let (n, maxR) = try writeBatch(batch, store: store)
+                let (n, maxR) = try writeBatch(batch, store: store, advanceCheckpoint: true)
                 indexed += n
                 maxROWIDSeen = max(maxROWIDSeen, maxR)
                 progress?(IndexProgress(indexed: indexed, total: total))
-                try store.setState(.lastIndexedROWID, value: String(maxROWIDSeen))
             }
         }
 
@@ -219,58 +217,26 @@ public enum IndexBuilder {
     ) throws -> Int64 {
         let last = try store.lastIndexedROWID()
 
+        // A checkpoint-zero store that nonetheless CONTAINS rows is a
+        // legacy crash artifact: an older build could commit a batch and
+        // die before the separate checkpoint write (today the checkpoint
+        // advances inside the batch transaction, so new builds cannot
+        // produce this state). Those rows' provenance is unknowable —
+        // replaying `ROWID > 0` over them with INSERT OR REPLACE keeps
+        // any row the CURRENT source lacks, splicing databases if the
+        // source changed across the crash. Rebuild from scratch.
+        if last == 0, try store.hasMirrorRows() {
+            return try buildFullIndex(
+                chatDBURL: chatDBURL, store: store, progress: progress
+            )
+        }
+
         var srcConfig = Configuration()
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
-
-        let liveMax: Int64 = try src.read { db in
-            try Int64.fetchOne(db, sql: "SELECT MAX(ROWID) FROM message") ?? 0
-        }
-
-        // Identity gate (Codex audit P1 #3) — BEFORE the parity shortcut and
-        // BEFORE any ingest. The mirror's rows mean nothing against a source
-        // it wasn't built from: appending a replacement DB's new rows onto an
-        // old mirror splices two databases together (divergence), the parity
-        // shortcut below would bless a replaced same-max DB as ready, and a
-        // rolled-back source (`liveMax < last`) would read as "nothing new"
-        // while the mirror serves rows the source no longer has. One forced
-        // (uncached) verification per sync tick — four point lookups — keeps
-        // the mid-run replacement window bounded by the sync cadence while
-        // query-time checks stay on the cached verdict.
-        if last > 0 {
-            let sameSource = try store.verifySourceIdentity(
-                source: src, liveMax: liveMax, force: true
-            )
-            if !sameSource {
-                // Full wipe + rebuild through the one existing path, which
-                // also resets the window checkpoint inside the wipe and
-                // re-stamps algorithm version + checkpoint atomically at the
-                // end — the window state cannot disagree with the mirror.
-                return try buildFullIndex(
-                    chatDBURL: chatDBURL, store: store, progress: progress
-                )
-            }
-        }
-
-        if liveMax <= last {
-            // A process can terminate after message FTS commits but before
-            // the window checkpoint advances — and a store written by an
-            // older window algorithm stays damaged even at full checkpoint
-            // parity, because no new rowid ever reaches the incremental
-            // rebuild. The window catch-up repairs both states instead of
-            // leaving hybrid retrieval degraded forever.
-            try catchUpWindows(store: store, indexedThrough: last)
-            return 0   // Nothing new.
-        }
-
-        let toCatchUp = liveMax - last
-        progress?(IndexProgress(indexed: 0, total: toCatchUp))
-
-        var indexed: Int64 = 0
-        var maxROWIDSeen: Int64 = last
 
         let hasAttachExpr = hasAttachJoin
             ? """
@@ -283,7 +249,43 @@ public enum IndexBuilder {
             : "0"
         let balloonExpr = hasBalloonBundle ? "m.balloon_bundle_id" : "NULL"
 
+        var indexed: Int64 = 0
+        var maxROWIDSeen: Int64 = last
+        var sameSource = true
+        var liveMax: Int64 = 0
+
+        // ONE source read transaction covers the identity gate AND the
+        // ingest cursor. The gate (Codex audit P1 #3) must run BEFORE the
+        // parity shortcut and before any ingest: appending a replacement
+        // DB's rows onto an old mirror splices two databases together, the
+        // parity shortcut would bless a replaced same-max DB as ready, and
+        // a rolled-back source would read as "nothing new" while the mirror
+        // serves rows the source no longer has. And it must share the
+        // ingest's snapshot: verifying one snapshot and ingesting another
+        // lets an in-place replacement slip between the two — once the
+        // spliced row is interior to the probe points, no later endpoint
+        // verification can see it. One forced (uncached) verification per
+        // sync tick — a few point lookups — keeps the mid-run replacement
+        // window bounded by the sync cadence while query-time checks stay
+        // on the cached verdict.
         try src.read { srcDB in
+            liveMax = try Int64.fetchOne(
+                srcDB, sql: "SELECT MAX(ROWID) FROM message"
+            ) ?? 0
+            if last > 0 {
+                sameSource = try store.verifySourceIdentity(
+                    sourceConnection: srcDB,
+                    liveMax: liveMax,
+                    lastIndexed: last,
+                    force: true
+                )
+                if !sameSource { return }
+            }
+            if liveMax <= last { return }
+
+            let toCatchUp = liveMax - last
+            progress?(IndexProgress(indexed: 0, total: toCatchUp))
+
             let cursor = try Row.fetchCursor(
                 srcDB,
                 sql: """
@@ -313,21 +315,40 @@ public enum IndexBuilder {
                 guard let pr = PendingRow(from: row) else { continue }
                 batch.append(pr)
                 if batch.count >= batchSize {
-                    let (n, maxR) = try writeBatch(batch, store: store)
+                    let (n, maxR) = try writeBatch(batch, store: store, advanceCheckpoint: true)
                     indexed += n
                     maxROWIDSeen = max(maxROWIDSeen, maxR)
                     batch.removeAll(keepingCapacity: true)
                     progress?(IndexProgress(indexed: indexed, total: toCatchUp))
-                    try store.setState(.lastIndexedROWID, value: String(maxROWIDSeen))
                 }
             }
             if !batch.isEmpty {
-                let (n, maxR) = try writeBatch(batch, store: store)
+                let (n, maxR) = try writeBatch(batch, store: store, advanceCheckpoint: true)
                 indexed += n
                 maxROWIDSeen = max(maxROWIDSeen, maxR)
                 progress?(IndexProgress(indexed: indexed, total: toCatchUp))
-                try store.setState(.lastIndexedROWID, value: String(maxROWIDSeen))
             }
+        }
+
+        if !sameSource {
+            // Full wipe + rebuild through the one existing path, which
+            // also resets the window checkpoint inside the wipe and
+            // re-stamps algorithm version + checkpoint atomically at the
+            // end — the window state cannot disagree with the mirror.
+            return try buildFullIndex(
+                chatDBURL: chatDBURL, store: store, progress: progress
+            )
+        }
+
+        if liveMax <= last {
+            // A process can terminate after message FTS commits but before
+            // the window checkpoint advances — and a store written by an
+            // older window algorithm stays damaged even at full checkpoint
+            // parity, because no new rowid ever reaches the incremental
+            // rebuild. The window catch-up repairs both states instead of
+            // leaving hybrid retrieval degraded forever.
+            try catchUpWindows(store: store, indexedThrough: last)
+            return 0   // Nothing new.
         }
         // The window phase resumes from the windows' own checkpoint rather
         // than from `last`: a prior pass can commit message-FTS batches and
@@ -480,15 +501,6 @@ public enum IndexBuilder {
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
-
-        // Identity gate: re-snapshotting rows from a REPLACED source would
-        // overwrite recent mirror rows with new-source values while the
-        // rest of the mirror keeps old-source rows — a mixed corpus no
-        // fingerprint could vouch for. Refuse to write; the sync loop's
-        // own gate triggers the rebuild.
-        if try !store.verifySourceIdentity(source: src, force: true) {
-            return 0
-        }
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
 
@@ -512,6 +524,18 @@ public enum IndexBuilder {
 
         var refreshed: Int64 = 0
         try src.read { srcDB in
+            // Identity gate, in the SAME snapshot the cursor below reads:
+            // re-snapshotting rows from a REPLACED source would overwrite
+            // recent mirror rows with new-source values while the rest of
+            // the mirror keeps old-source rows — a mixed corpus no
+            // fingerprint could vouch for, and one a verification run
+            // against a different snapshot could not rule out. Refuse to
+            // write; the sync loop's own gate triggers the rebuild.
+            if try !store.verifySourceIdentity(
+                sourceConnection: srcDB, force: true
+            ) {
+                return
+            }
             let cursor = try Row.fetchCursor(
                 srcDB,
                 sql: """
@@ -604,9 +628,19 @@ public enum IndexBuilder {
 
     /// Insert one batch worth of snapshotted rows into the mirror. Returns
     /// the number indexed and the highest ROWID seen in the batch.
+    ///
+    /// `advanceCheckpoint` commits `lastIndexedROWID` INSIDE the batch
+    /// transaction (callers stream in ROWID order, so the batch max is the
+    /// global max so far). A separate post-commit checkpoint write leaves a
+    /// crash window where committed rows sit above a stale — or, after a
+    /// wipe, zero — checkpoint; a zero checkpoint over real rows skips the
+    /// identity gate and replays INSERT OR REPLACE over rows of unknowable
+    /// provenance. Ingest passes advance it; the recent-row refresh (which
+    /// re-emits rows at or below the checkpoint) must not.
     private static func writeBatch(
         _ rows: [PendingRow],
-        store: IndexStore
+        store: IndexStore,
+        advanceCheckpoint: Bool = false
     ) throws -> (count: Int64, maxROWID: Int64) {
         var count: Int64 = 0
         var maxROWID: Int64 = 0
@@ -629,6 +663,11 @@ public enum IndexBuilder {
                 ])
                 count += 1
                 if r.rowid > maxROWID { maxROWID = r.rowid }
+            }
+            if advanceCheckpoint, maxROWID > 0 {
+                try IndexStore.setState(
+                    db: db, key: .lastIndexedROWID, value: String(maxROWID)
+                )
             }
         }
         return (count, maxROWID)

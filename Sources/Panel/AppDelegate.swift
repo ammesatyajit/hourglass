@@ -75,8 +75,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // If FDA is denied / setup failed, return nil — the NL bar then
         // shows a setup-needed state via its runtimeNotReadyReason path.
         if let cached = _nlAgent {
-            nlBarLogger.debug("nlAgent getter: returning cached agent")
-            return cached
+            // The cached agent's tools hold engine references bound to a
+            // specific chat.db handle. If the file was replaced on disk
+            // (restore from backup), rebuild the agent over the reopened
+            // handle instead of letting it serve the unlinked database.
+            if viewModel.reopenIfDisplaced() {
+                nlBarLogger.notice("nlAgent getter: chat.db replaced — rebuilding agent over fresh handle")
+                _nlAgent = nil
+            } else {
+                nlBarLogger.debug("nlAgent getter: returning cached agent")
+                return cached
+            }
         }
         // If the init-time open failed (FDA wasn't ready then, but is
         // now — common race when the user grants FDA between rebuilds),

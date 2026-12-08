@@ -1077,7 +1077,7 @@ final class ConversationWindowRetrievalTests: XCTestCase {
                     guid TEXT,
                     text TEXT,
                     attributedBody BLOB,
-                    date INTEGER NOT NULL,
+                    date INTEGER,
                     is_from_me INTEGER NOT NULL DEFAULT 0,
                     handle_id INTEGER,
                     associated_message_type INTEGER NOT NULL DEFAULT 0
@@ -2024,5 +2024,254 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         )
         XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
         XCTAssertEqual(try embedding(store: store, windowID: markerID), marker)
+    }
+
+    /// Codex round-2 P1: a crash between a legacy build's batch commit and
+    /// its (formerly separate) checkpoint write leaves real rows under a
+    /// ZERO checkpoint. Replaying `ROWID > 0` over such a store with
+    /// INSERT OR REPLACE keeps any row the current source lacks — if the
+    /// source was also replaced across the crash, an old row survives
+    /// interior to the fingerprint and no endpoint probe can ever see it.
+    /// catchUp must detect rows-under-zero-checkpoint and rebuild instead.
+    func testZeroCheckpointOverExistingRowsRebuildsInsteadOfReplaying() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let sourceA = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<8 {
+            try appendSourceRow(
+                sourceA, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // Legacy crash artifact: rows present, checkpoint zero.
+        try store.setState(.lastIndexedROWID, value: "0")
+        store.invalidateSourceVerification()
+
+        // The source was ALSO replaced while the app was down — same span
+        // of ROWIDs except one interior row is missing.
+        removeSourceFile(at: sourceURL)
+        let sourceB = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<8 where index != 2 {
+            try appendSourceRow(
+                sourceB, rowID: Int64(index + 1), chatID: 1,
+                body: "bravo turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101,
+                guid: "replacement-\(index + 1)"
+            )
+        }
+
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.indexedRowCount(), 7,
+            "a replay over unknowable rows would have kept old row 3 (8 rows)"
+        )
+        XCTAssertEqual(
+            try mirrorGUIDs(store: store).compactMap { $0 },
+            (0..<8).compactMap { $0 == 2 ? nil : "replacement-\($0 + 1)" },
+            "the rebuilt mirror must contain exactly the replacement source"
+        )
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+    }
+
+    /// Codex round-2 P1: the warm (cached-positive) verdict must
+    /// re-validate the ANCHOR too, not just the checkpoint — an in-place
+    /// divergence at the low end with identical max ROWID and identical
+    /// newest GUID previously sailed through the cache.
+    func testWarmVerdictRevalidatesTheAnchorEndpoint() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<8 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        let chatDB = try ChatDatabase(url: sourceURL)
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready, "warm the cache")
+
+        // In-place divergence at the anchor: same file, same max, same
+        // newest GUID — only the oldest row's identity changes.
+        try source.write { db in
+            try db.execute(sql: "UPDATE message SET guid = 'evil-1' WHERE ROWID = 1")
+        }
+        XCTAssertEqual(
+            try store.freshness(against: chatDB), .stale,
+            "the cached verdict must not bypass the anchor check"
+        )
+    }
+
+    /// Codex round-2 P2: a restore that brings back a PREVIOUSLY PRUNED
+    /// prefix (rows below the mirror's anchor) must invalidate — the
+    /// ROWID-keyed catch-up can never reach those rows, so without a
+    /// rebuild they would be permanently unsearchable while the store
+    /// reports ready.
+    func testRestoredPrefixBelowTheAnchorForcesARebuild() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // The mirror was built AFTER retention pruned rows 1–4.
+        let pruned = try makeSourceChatDB(at: sourceURL)
+        for index in 4..<12 {
+            try appendSourceRow(
+                pruned, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 8)
+
+        // A restored backup still has the full history — identical rows
+        // 5–12 plus the prefix the mirror never saw.
+        removeSourceFile(at: sourceURL)
+        let restored = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<12 {
+            try appendSourceRow(
+                restored, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        XCTAssertEqual(
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .stale,
+            "rows below the mirror anchor are unreachable by catch-up and must rebuild"
+        )
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 12)
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+    }
+
+    /// Codex round-2 P2: a mirror whose rows all lack GUIDs cannot prove
+    /// identity — but a source max BELOW the mirror checkpoint is damning
+    /// on its own and must be checked BEFORE the vacuous-fingerprint
+    /// shortcut.
+    func testRollbackIsDetectedEvenWhenTheMirrorHasNoGUIDs() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try source.write { db in
+            for index in 0..<6 {
+                try db.execute(sql: """
+                    INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id, associated_message_type)
+                    VALUES (?, NULL, ?, ?, 0, 101, 0)
+                """, arguments: [
+                    Int64(index + 1), "alpha turn \(index)",
+                    MessageDate.nanosecondsSinceMacEpoch(
+                        from: Date(timeIntervalSince1970: 1_700_000_000 + Double(index * 60))
+                    ),
+                ])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join(chat_id, message_id) VALUES (1, ?)",
+                    arguments: [Int64(index + 1)]
+                )
+            }
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.lastIndexedROWID(), 6)
+
+        // Rollback: the newest row vanishes.
+        try source.write { db in
+            try db.execute(sql: "DELETE FROM message WHERE ROWID = 6")
+            try db.execute(sql: "DELETE FROM chat_message_join WHERE message_id = 6")
+        }
+        XCTAssertEqual(
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .stale,
+            "source max < mirror checkpoint is a rollback even without GUIDs"
+        )
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 5)
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+    }
+
+    /// Codex round-2 P2: verification probes must use the INGEST's row
+    /// eligibility. A GUID-bearing row the builder skips (NULL date —
+    /// `PendingRow` requires one) has no mirror row, so probing it would
+    /// demand the impossible and force a rebuild on every sync — forever,
+    /// since the rebuild won't ingest it either.
+    func testProbesSkipRowsIngestionSkips() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<12 where index != 4 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        // Row 5: carries a GUID but no date — the builder skips it.
+        try source.write { db in
+            try db.execute(sql: """
+                INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id, associated_message_type)
+                VALUES (5, 'message-5', 'dateless', NULL, 0, 101, 0)
+            """)
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 11, "the dateless row is never mirrored")
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+
+        // Retention prunes rows 1–4; the source's lowest GUID-bearing row
+        // is now the dateless one. The probe must walk past it.
+        try source.write { db in
+            try db.execute(sql: "DELETE FROM message WHERE ROWID <= 4")
+            try db.execute(sql: "DELETE FROM chat_message_join WHERE message_id <= 4")
+        }
+        XCTAssertEqual(
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .ready,
+            "a row ingestion skips must not be demanded of the mirror"
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+        XCTAssertEqual(
+            try embedding(store: store, windowID: markerID), marker,
+            "no spurious rebuild may be triggered by probe/ingest eligibility skew"
+        )
+    }
+
+    /// Codex round-2 P1: a rename-over replacement leaves an already-open
+    /// chat.db handle reading the unlinked OLD file; the app must be able
+    /// to detect the displacement so it can reopen (SearchViewModel does
+    /// so before every engine pick, the NL agent getter before reusing
+    /// cached tools).
+    func testChatDatabaseDetectsFileDisplacement() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try appendSourceRow(
+            source, rowID: 1, chatID: 1, body: "alpha", minuteOffset: 0,
+            isFromMe: false, handleID: 101
+        )
+        let handle = try ChatDatabase(url: sourceURL)
+        XCTAssertFalse(handle.isDisplaced())
+
+        removeSourceFile(at: sourceURL)
+        XCTAssertTrue(handle.isDisplaced(), "the file vanished from the path")
+
+        let replacement = try makeSourceChatDB(at: sourceURL)
+        _ = replacement
+        XCTAssertTrue(handle.isDisplaced(), "a different file now lives at the path")
+
+        let reopened = try ChatDatabase(url: sourceURL)
+        XCTAssertFalse(reopened.isDisplaced())
     }
 }

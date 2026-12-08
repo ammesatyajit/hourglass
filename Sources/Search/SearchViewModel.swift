@@ -181,6 +181,10 @@ public final class SearchViewModel {
     /// the same capped cost as a live search — everything is reachable
     /// without any single scan ambushing the UI.
     public func loadOlderResults() async {
+        // Re-sync with the on-disk database BEFORE capturing any engine:
+        // a restore between pages must not let page N+1 read the old,
+        // unlinked handle.
+        reopenIfDisplaced()
         guard canLoadOlder, !isLoadingOlder, !isSearching,
               let cursor = olderPageCursor,
               let instrEngine else { return }
@@ -194,7 +198,23 @@ public final class SearchViewModel {
         let order: MessageSearch.SortOrder = sortDescending ? .descending : .ascending
         let range = dateRange
 
-        let useFTS = usingIndex
+        // Never reuse page one's engine decision (Codex review of the
+        // source-fingerprint fix): the mirror can go stale BETWEEN pages
+        // (in-place restore), and a reused `usingIndex` would join old
+        // mirror bodies to current chat membership without consulting the
+        // verifier. Re-run the same freshness + identity gate `search()`
+        // uses; engine parity makes an INSTR continuation content-identical
+        // for the remaining pages.
+        let useFTS: Bool
+        if let store = indexStore, let chatDB = database {
+            switch (try? store.freshness(against: chatDB)) ?? .missing {
+            case .ready:                    useFTS = true
+            case .behind, .missing, .stale: useFTS = false
+            }
+        } else {
+            useFTS = false
+        }
+        usingIndex = useFTS
         let fts = ftsEngine
         let pageTask = Task.detached(priority: .userInitiated) {
             do {
@@ -281,6 +301,43 @@ public final class SearchViewModel {
     /// This is the user-suggested fix for the "NL bar stuck on Grant FDA
     /// even though dashboard stats load" bug — the dashboard's check IS
     /// the signal we should use, so just share its working handle.
+    /// Reopen the chat.db handle (and the engines bound to it) when the
+    /// on-disk file no longer IS the file this handle opened — a restore
+    /// from backup renames a different database over the path, and the old
+    /// handle would otherwise keep serving the unlinked file forever:
+    /// search results frozen at pre-restore state, and the index's identity
+    /// check comparing the mirror against the stale handle instead of the
+    /// real database (the sync loop, which opens by PATH, meanwhile
+    /// rebuilds the mirror from the NEW file — so the stale handle also
+    /// pins every query onto the INSTR fallback). Cheap when nothing
+    /// changed: one stat.
+    ///
+    /// Returns true when a reopen happened. Callers caching engine
+    /// references (the NL agent's tools) must rebuild them.
+    @discardableResult
+    public func reopenIfDisplaced() -> Bool {
+        guard let current = database, current.isDisplaced() else { return false }
+        guard let fresh = try? ChatDatabase(url: current.url) else {
+            // The file is gone entirely (not replaced). Keep the old
+            // handle: stale-but-working beats dead, and the freshness gate
+            // already refuses the mirror when identity can't be verified.
+            return false
+        }
+        nlBarLogger.notice("reopenIfDisplaced: chat.db replaced on disk — reopening handle + engines")
+        self.instrEngine = MessageSearch(database: fresh, contacts: resolvedContacts)
+        if let store = indexStore {
+            self.ftsEngine = FTSSearcher(store: store, chatDB: fresh, contacts: resolvedContacts)
+            // Any cached identity verdict was computed against the old
+            // handle; drop it so the next gate verifies the real file.
+            store.invalidateSourceVerification()
+        }
+        if let chats = try? ChatListing.allChats(database: fresh, contacts: resolvedContacts) {
+            self.allChats = chats
+        }
+        self.database = fresh
+        return true
+    }
+
     public func adoptOpenDatabase(_ db: ChatDatabase) {
         if database != nil {
             nlBarLogger.debug("adoptOpenDatabase: already have a database, ignoring")
@@ -658,6 +715,10 @@ public final class SearchViewModel {
         // carries the EXISTING error banner naming the bad value, rather
         // than looking like "no matches". Date parsing needs no contacts.
         let invalidDateTokens = MessageSearch.parseQuery(phrase).invalidDateTokens
+        // A restored/renamed chat.db leaves the open handle reading the old
+        // unlinked file; reopen first so the engines and the identity check
+        // below see the database actually on disk.
+        reopenIfDisplaced()
 
         // Decide which engine to use. Cheap (microsecond) freshness check.
         let useFTS: Bool
