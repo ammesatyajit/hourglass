@@ -825,8 +825,19 @@ public struct MessageSearch: Sendable {
             guard let prefix = token.prefix else { continue }
             let raw = token.value
             if raw.isEmpty {
-                // Graceful: `from:` with no value is a no-op, not a syntax error.
-                // Don't add it to the filters; don't remove from query.
+                // Graceful for PEOPLE/CHAT operators: `from:` with no value
+                // is a no-op, not a syntax error. DATE operators are
+                // different — `on:""` is a recognized date constraint with
+                // no readable value, and letting it vanish ran the search
+                // across all history (codex round-9 P2, 2026-12-11); it
+                // joins the unsatisfiable set like any unparseable value.
+                switch prefix {
+                case .before, .after, .on, .last:
+                    invalidDateTokens.append(
+                        Token(prefix: prefix, value: raw, range: token.range))
+                default:
+                    break
+                }
                 recognized.append(Token(prefix: prefix, value: raw, range: token.range))
                 continue
             }

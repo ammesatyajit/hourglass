@@ -125,10 +125,24 @@ public enum DateParser {
         // delta. Year shortcuts get first dibs on 4-digit numbers in the
         // realistic-year band.
         if lower.count == 4, lower.allSatisfy({ $0.isNumber }),
-           let yearValue = Int(lower), yearValue > 1900 && yearValue < 2200 {
+           let yearValue = Int(lower), yearValue >= 1900 && yearValue < 2200 {
+            // `>= 1900`, not `>` — the strict bound let "1900" fall through
+            // to the relative-delta parser as a count of DAYS (a 5.2-year
+            // lookback window; codex round-9 P2, 2026-12-11).
             if let range = year(yearValue, calendar: cal) {
                 return .range(range)
             }
+        }
+
+        // MARK: strict ISO-8601 timestamps → exact instants
+        //
+        // `after:`/`before:` with a full timestamp bound the range at the
+        // instant itself — the day-name forms can only speak in civil days,
+        // which forced the "See all" escalation to widen rolling windows
+        // outward (codex round-9 P2, 2026-12-11). Strict: whole-string,
+        // real components, bounded offset.
+        if let instant = parseStrictTimestamp(trimmed) {
+            return .instant(instant)
         }
 
         // MARK: relative deltas (e.g. "7d", "24h", "2w", "3mo", "1y")
@@ -406,6 +420,88 @@ public enum DateParser {
 
     // MARK: - Numeric parsers
 
+    /// Strict ISO-8601 timestamp: WHOLE string, REAL components, bounded
+    /// offset — `YYYY-MM-DDTHH:MM:SS[.f{1,9}](Z|±HH:MM)`. Returns the exact
+    /// instant (fractional seconds preserved). Two codex round-9 P2 lessons
+    /// live here (2026-12-11):
+    /// - Lenient parsers normalized "2024-02-31T…" to March 2 and accepted
+    ///   the date prefix of "…Tgarbage"; components are validated here
+    ///   before any formatter sees the string, including the OFFSET
+    ///   ("+05:99" parsed as a real zone).
+    /// - Validation composes the civil date in the timestamp's OWN
+    ///   fixed-offset zone, never the process zone: Pacific/Apia skipped
+    ///   Dec 30 2011 as a LOCAL day, but "2011-12-30T12:00:00Z" is a real
+    ///   UTC instant and must parse.
+    public static func parseStrictTimestamp(_ s: String) -> Date? {
+        let pattern = #"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:Z|([+-])(\d{2}):(\d{2}))$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
+        else { return nil }
+        func group(_ i: Int) -> String? {
+            Range(m.range(at: i), in: s).map { String(s[$0]) }
+        }
+        func int(_ i: Int) -> Int? { group(i).flatMap(Int.init) }
+        guard let y = int(1), let mo = int(2), let d = int(3),
+              let h = int(4), let mi = int(5), let se = int(6),
+              h < 24, mi < 60, se < 60 else { return nil }
+        var offsetSeconds = 0
+        if let sign = group(8) {
+            guard let oh = int(9), let om = int(10), oh <= 14, om < 60 else { return nil }
+            offsetSeconds = (oh * 3600 + om * 60) * (sign == "-" ? -1 : 1)
+        }
+        guard let zone = TimeZone(secondsFromGMT: offsetSeconds) else { return nil }
+        var greg = Calendar(identifier: .gregorian)
+        greg.locale = Locale(identifier: "en_US_POSIX")
+        greg.timeZone = zone
+        guard dateFrom(year: y, month: mo, day: d, calendar: greg) != nil else { return nil }
+        var comps = DateComponents()
+        comps.year = y; comps.month = mo; comps.day = d
+        comps.hour = h; comps.minute = mi; comps.second = se
+        guard let base = greg.date(from: comps) else { return nil }
+        let fraction = group(7).flatMap { Double("0.\($0)") } ?? 0
+        return base.addingTimeInterval(fraction)
+    }
+
+    /// Exact ISO-8601 UTC serialization of an instant — the wire form for
+    /// ROLLING windows and timestamped operators. Fractional seconds carry
+    /// enough digits (up to ns) to survive the round trip: millisecond
+    /// truncation moved a microsecond-precision bound and changed window
+    /// membership (codex round-9 P2, 2026-12-11). Whole seconds keep the
+    /// compact form; fractions print at least millisecond width.
+    public static func instantName(_ date: Date) -> String {
+        let df = ISO8601DateFormatter()
+        df.formatOptions = [.withInternetDateTime]
+        df.timeZone = TimeZone(identifier: "UTC")
+        let t = date.timeIntervalSinceReferenceDate
+        var whole = t.rounded(.down)
+        var frac = t - whole
+        if String(format: "%.9f", frac).hasPrefix("1") {
+            // The fraction rounds UP to a full second even at 9 digits.
+            whole += 1
+            frac = 0
+        }
+        let baseDate = Date(timeIntervalSinceReferenceDate: whole)
+        let base = df.string(from: baseDate)
+        guard frac > 0 else { return base }
+        // SHORTEST digits that round-trip to the same Date: ms, then µs,
+        // then ns ("12:00:00.123456" serialized as ".123456001" when the
+        // raw 9-digit print exposed binary noise beyond the Date's own
+        // resolution). At 9 digits the printed decimal is within half an
+        // ulp of the stored Double, so the loop always terminates exactly.
+        var digits = ""
+        for width in [3, 6, 9] {
+            var candidate = String(format: "%.\(width)f", frac)
+            guard !candidate.hasPrefix("1") else { continue } // carried up
+            candidate.removeFirst(2) // "0."
+            digits = candidate
+            if let value = Double("0.\(candidate)"),
+               baseDate.addingTimeInterval(value) == date { break }
+        }
+        while digits.count > 3, digits.hasSuffix("0") { digits.removeLast() }
+        guard digits.contains(where: { $0 != "0" }) else { return base }
+        return base.replacingOccurrences(of: "Z", with: ".\(digits)Z")
+    }
+
     static func parseISO(_ s: String, calendar cal: Calendar) -> Date? {
         let parts = s.split(separator: "-")
         guard parts.count == 3,
@@ -522,15 +618,16 @@ public enum DateParser {
         gregorian(matching: cal).component(.year, from: date)
     }
 
-    /// Keyword-grammar operators reproducing `[lower, upper)` — for the
-    /// "See all in keyword search" escalation, whose saved query DROPPED
+    /// Keyword-grammar operators reproducing `[lower, upper)` EXACTLY — for
+    /// the "See all in keyword search" escalation, whose saved query DROPPED
     /// the date filter and searched all history (codex round-7 P2,
-    /// 2026-12-10). `after:X` means [X's next day start, ∞) and `before:Y`
-    /// means (−∞, Y's first instant), so day-aligned bounds reproduce
-    /// exactly; mid-day bounds (rolling windows) widen OUTWARD to whole
-    /// civil days — never inward, so nothing the Ask answer counted is
-    /// missing from the keyword view. An EMPTY window reproduces as an
-    /// empty operator pair.
+    /// 2026-12-10). Day-aligned bounds use the readable day-name forms
+    /// (`after:X` = [X's next day start, ∞), `before:Y` = (−∞, Y's first
+    /// instant)); mid-day bounds use strict ISO-8601 timestamps, which the
+    /// grammar resolves to exact instants (`after:T` = [T, ∞), `before:T` =
+    /// (−∞, T)) — the previous outward day-widening admitted rows OUTSIDE
+    /// the requested window (codex round-9 P2, 2026-12-11; round 8 flagged
+    /// the inward cut). An EMPTY window reproduces as a contradictory pair.
     static func keywordDateOperators(
         reproducing range: ClosedRange<Date>, calendar cal: Calendar = .current
     ) -> String? {
@@ -542,10 +639,13 @@ public enum DateParser {
             let name = gregorianDayName(loDay.start, calendar: cal)
             return "after:\(name) before:\(name)"
         }
-        let afterName = gregorianDayName(loDay.start.addingTimeInterval(-1), calendar: cal)
-        let beforeRef = range.upperBound == hiDay.start ? hiDay.start : hiDay.end
-        let beforeName = gregorianDayName(beforeRef, calendar: cal)
-        return "after:\(afterName) before:\(beforeName)"
+        let afterPart = range.lowerBound == loDay.start
+            ? "after:\(gregorianDayName(loDay.start.addingTimeInterval(-1), calendar: cal))"
+            : "after:\(instantName(range.lowerBound))"
+        let beforePart = range.upperBound == hiDay.start
+            ? "before:\(gregorianDayName(hiDay.start, calendar: cal))"
+            : "before:\(instantName(range.upperBound))"
+        return "\(afterPart) \(beforePart)"
     }
 
     /// Gregorian `YYYY-MM-DD` name of the civil day containing `date`

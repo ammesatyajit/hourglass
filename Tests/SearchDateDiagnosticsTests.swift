@@ -81,12 +81,17 @@ final class SearchDateDiagnosticsTests: XCTestCase {
         }
     }
 
-    /// `on:` with NO value stays the documented no-op (not an error).
-    func testEmptyDateValueRemainsHarmlessNoOp() {
+    /// `on:` with NO value is a RECOGNIZED date constraint that cannot be
+    /// read — unsatisfiable, like any unparseable value. The old "harmless
+    /// no-op" doctrine ran `rent on:""` across all history (codex round-9
+    /// P2, 2026-12-11). People/chat operators keep the graceful no-op.
+    func testEmptyDateValueIsUnsatisfiable() {
         let p = parse("pizza on:")
-        XCTAssertTrue(p.invalidDateTokens.isEmpty)
-        XCTAssertFalse(p.dateConstraintIsEmpty)
+        XCTAssertEqual(p.invalidDateTokens.count, 1)
+        XCTAssertTrue(p.dateConstraintIsEmpty)
         XCTAssertNil(p.dateRange)
+        XCTAssertFalse(parse("pizza from:").dateConstraintIsEmpty,
+                       "people operators stay graceful no-ops")
     }
 
     // MARK: - Operator boundary semantics (parse level)
@@ -1011,7 +1016,11 @@ final class SearchDateReviewRound7Tests: XCTestCase {
     /// backslash), so a valid ordinal date resolved to NIL and the tool
     /// call went out unfiltered.
     func testOrdinalDayResolvesLikeItsPlainForm() throws {
-        let cal = Calendar.current
+        // Gregorian digits with the user's zone — composing the fixture via
+        // the raw process calendar read 2024 as an ERA year under a
+        // Japanese/Coptic process calendar, so the EXPECTATION (not the
+        // code) was wrong (codex round-9 P3, 2026-12-11).
+        let cal = DateParser.gregorian(matching: .current)
         let now = cal.date(from: DateComponents(year: 2024, month: 4, day: 6, hour: 12))!
 
         let (sOrdinal, rOrdinal) = needleWindow(
@@ -1253,7 +1262,11 @@ final class SearchDateReviewRound8Tests: XCTestCase {
     /// constraint), and "after A through B" lost after-exclusivity to the
     /// generic connected matcher.
     func testReversedClauseOrderAndThroughKeepBoundedSemantics() throws {
-        let cal = Calendar.current
+        // Gregorian digits with the user's zone — composing the fixture via
+        // the raw process calendar read 2024 as an ERA year under a
+        // Japanese/Coptic process calendar, so the EXPECTATION (not the
+        // code) was wrong (codex round-9 P3, 2026-12-11).
+        let cal = DateParser.gregorian(matching: .current)
         let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
 
         let (s1, r1) = needleWindow(
@@ -1276,7 +1289,11 @@ final class SearchDateReviewRound8Tests: XCTestCase {
     /// unfiltered), and an endpoint that genuinely cannot resolve becomes
     /// an EMPTY window rather than a half-reparsed or dropped constraint.
     func testSeptAbbreviationAndUnresolvableEndpoints() throws {
-        let cal = Calendar.current
+        // Gregorian digits with the user's zone — composing the fixture via
+        // the raw process calendar read 2024 as an ERA year under a
+        // Japanese/Coptic process calendar, so the EXPECTATION (not the
+        // code) was wrong (codex round-9 P3, 2026-12-11).
+        let cal = DateParser.gregorian(matching: .current)
         let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
 
         let (sept, rSept) = needleWindow("top contacts on Sept 1st", now: now)
@@ -1301,7 +1318,11 @@ final class SearchDateReviewRound8Tests: XCTestCase {
     /// A two-digit US year is an explicit year: "between 12/20/21 and 1/5"
     /// used to infer 2023 for the lower and resolve the upper in 2024.
     func testTwoDigitExplicitYearGuidesTheOtherEndpoint() throws {
-        let cal = Calendar.current
+        // Gregorian digits with the user's zone — composing the fixture via
+        // the raw process calendar read 2024 as an ERA year under a
+        // Japanese/Coptic process calendar, so the EXPECTATION (not the
+        // code) was wrong (codex round-9 P3, 2026-12-11).
+        let cal = DateParser.gregorian(matching: .current)
         let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
         let (s, r) = needleWindow("messages between 12/20/21 and 1/5", now: now)
         XCTAssertEqual(s, "2021-12-20..2022-01-05")
@@ -1733,7 +1754,10 @@ final class SearchDateReviewRound9Tests: XCTestCase {
                    "limit": .int(80)],
             userQuery: "what did sam and i talk about last week",
             now: now)
-        XCTAssertTrue(q.contains("with:\"Sam Rivera\""), "got \(q)")
+        // `in:` (the 1:1 conversation), not `with:` — round 10 narrowed the
+        // escalation to the same direct chat `readMessages` resolved (codex
+        // round-9 P2, 2026-12-11).
+        XCTAssertTrue(q.contains("in:\"Sam Rivera\""), "got \(q)")
         XCTAssertTrue(q.contains("after:") && q.contains("before:"), "got \(q)")
         XCTAssertFalse(q.contains("talk about"),
                        "the raw question is not the query — got \(q)")
@@ -1781,5 +1805,291 @@ final class SearchDateReviewRound9Tests: XCTestCase {
         let week = NLAgent.bestEffortKeywordQuery(from: "photos last week")
         XCTAssertTrue(week.contains("last week"), "got \(week)")
         XCTAssertNil(week.range(of: #"\bend\b"#, options: .regularExpression))
+    }
+}
+
+// MARK: - Codex review round 10 (2026-12-11)
+
+private struct Round10InertRuntime: LLMRuntime {
+    func respond(systemPrompt: String, userPrompt: String, maxTokens: Int) async throws -> String { "" }
+    var isReady: Bool { get async { false } }
+    var modelLabel: String { "inert" }
+}
+
+/// Captures the bounds the friends aggregate actually receives.
+private final class Round10FriendsSpyTools: NLAgentTools, @unchecked Sendable {
+    var captured: [(cutoff: Date, until: Date?)] = []
+    func friendsMadeSince(
+        _ cutoff: Date, until: Date?, minAfter: Int, minAfterShare: Double,
+        maxBefore: Int, limit: Int
+    ) async throws -> [NewFriend] {
+        captured.append((cutoff, until))
+        return []
+    }
+    func search(
+        query: String, dateRange: ClosedRange<Date>?, limit: Int?,
+        order: MessageSearch.SortOrder
+    ) async throws -> [MessageSearch.Result] { [] }
+    func oldestMatching(query: String) async throws -> MessageSearch.Result? { nil }
+    func context(forGUID: String, before: Int, after: Int) async throws -> [MessageSearch.Result] { [] }
+}
+
+/// Pins for the round-9 review findings: zone-honest strict timestamps,
+/// full wire precision, EXACT keyword reproduction, year-grammar edges,
+/// "but" connectors, constraint intersection, body text vs date spans,
+/// empty operator values, scoped operator precedence, and the friends
+/// executor's bounded window.
+final class SearchDateReviewRound10Tests: XCTestCase {
+
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+
+    private func needleWindow(
+        _ query: String, now: Date
+    ) -> (serialized: String?, resolved: ClosedRange<Date>?) {
+        let args = NeedleCallValidator.arguments(
+            for: NeedleCallValidator.highSignalTool(for: query) ?? "countMessages",
+            query: query, modelArgs: [:], contactNames: [], now: now)
+        return (args["in"]?.asString, NLAgent.resolveDateArg(args, now: now))
+    }
+
+    /// P2: strict timestamps validate in the timestamp's OWN fixed-offset
+    /// zone (Pacific/Apia skipped Dec 30 2011 as a LOCAL day — the UTC
+    /// instant is real), and the offset is a real offset ("+05:99" was
+    /// accepted and silently normalized).
+    func testStrictTimestampsValidateInTheirOwnZone() throws {
+        let parsed = try XCTUnwrap(
+            DateParser.parseStrictTimestamp("2011-12-30T12:00:00Z"),
+            "a real UTC instant must parse regardless of the process zone")
+        XCTAssertEqual(parsed,
+                       utc.date(from: DateComponents(year: 2011, month: 12, day: 30, hour: 12))!)
+
+        XCTAssertNil(DateParser.parseStrictTimestamp("2024-03-30T12:00:00+05:99"),
+                     "offset minutes must be real")
+        XCTAssertNil(DateParser.parseStrictTimestamp("2024-03-30T12:00:00+15:00"),
+                     "offset hours are bounded")
+        let offset = try XCTUnwrap(DateParser.parseStrictTimestamp("2024-03-30T12:00:00+05:30"))
+        XCTAssertEqual(offset,
+                       utc.date(from: DateComponents(year: 2024, month: 3, day: 30, hour: 6, minute: 30))!)
+
+        // A malformed-offset bound is a RECOGNIZED constraint → EMPTY.
+        let now = utc.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+        let r = try XCTUnwrap(NLAgent.resolveDateArg(
+            ["in": .string("2024-03-01..2024-03-30T12:00:00+05:99")], now: now))
+        XCTAssertEqual(r.lowerBound, r.upperBound)
+    }
+
+    /// P2: rolling bounds survive the wire at full precision — millisecond
+    /// truncation moved a microsecond bound and changed membership at both
+    /// edges.
+    func testInstantWirePrecisionSurvivesMicroseconds() throws {
+        let whole = utc.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+        let now = whole.addingTimeInterval(0.123456)
+
+        let s = DateParser.instantName(now)
+        XCTAssertTrue(s.hasSuffix(".123456Z"), "got \(s)")
+        XCTAssertEqual(DateParser.parseStrictTimestamp(s), now, "wire round trip is exact")
+        XCTAssertEqual(DateParser.instantName(whole), "2024-09-18T12:00:00Z",
+                       "whole seconds stay compact")
+
+        let (serialized, resolved) = needleWindow("messages from the past 7 days", now: now)
+        XCTAssertTrue(serialized?.contains(".123456Z") == true, "got \(serialized ?? "nil")")
+        XCTAssertEqual(try XCTUnwrap(resolved).upperBound, now)
+    }
+
+    /// P2: `keywordDateOperators` reproduces mid-day bounds EXACTLY via
+    /// timestamped operators — outward day-widening admitted rows outside
+    /// the requested window (round 8 had flagged the inward cut; neither
+    /// direction is right).
+    func testKeywordOperatorsReproduceMidDayBoundsExactly() throws {
+        let cal = utc
+        let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+        let rolling = cal.date(byAdding: .day, value: -7, to: now)!...now
+        let ops = try XCTUnwrap(DateParser.keywordDateOperators(
+            reproducing: rolling, calendar: cal))
+        XCTAssertTrue(ops.contains("after:2024-09-11T12:00:00Z"), "got \(ops)")
+        XCTAssertTrue(ops.contains("before:2024-09-18T12:00:00Z"), "got \(ops)")
+        let parsed = MessageSearch.parseQuery("x \(ops)", contacts: nil, now: now, calendar: cal)
+        XCTAssertEqual(parsed.dateRange, rolling, "EXACT reproduction — got \(ops)")
+
+        // Day-aligned windows keep the readable day-name forms.
+        let dayAligned = try XCTUnwrap(DateParser.previousWeek(now: now, calendar: cal))
+        let dayOps = try XCTUnwrap(DateParser.keywordDateOperators(
+            reproducing: dayAligned, calendar: cal))
+        XCTAssertFalse(dayOps.contains("T"), "day-aligned stays day-named — got \(dayOps)")
+        XCTAssertEqual(MessageSearch.parseQuery(
+            "x \(dayOps)", contacts: nil, now: now, calendar: cal).dateRange, dayAligned)
+    }
+
+    /// P2: year-grammar edges — "1900" is a YEAR (the strict `> 1900` band
+    /// made it a 1900-DAY lookback), "before 1999" is a valid open range
+    /// (the 2001 reference-epoch floor made it reversed/empty), and
+    /// "2024-2-31" is a recognized-but-invalid DATE (the bare-year
+    /// alternative consumed its prefix and searched all of 2024).
+    func testYearGrammarEdges() throws {
+        let now = utc.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+
+        guard case .range(let y1900)? = DateParser.parse("1900", now: now, calendar: utc) else {
+            return XCTFail("1900 is a YEAR, not a count of days")
+        }
+        XCTAssertEqual(y1900.lowerBound,
+                       utc.date(from: DateComponents(year: 1900, month: 1, day: 1))!)
+        XCTAssertEqual(needleWindow("messages in 1900", now: now).serialized,
+                       "1900-01-01..1900-12-31")
+
+        let (before1999, r) = needleWindow("messages before 1999", now: now)
+        XCTAssertEqual(before1999, "0001-01-01..1998-12-31")
+        let window = try XCTUnwrap(r)
+        XCTAssertLessThan(window.lowerBound, window.upperBound,
+                          "a valid request, not a reversed/empty range")
+
+        let (s2, invalid) = needleWindow("how many photos on 2024-2-31", now: now)
+        let empty = try XCTUnwrap(invalid, "got \(s2 ?? "nil")")
+        XCTAssertEqual(empty.lowerBound, empty.upperBound,
+                       "'2024-2-31' is no date — and not all of 2024: \(s2 ?? "nil")")
+        XCTAssertEqual(needleWindow("messages on 2024-2-15", now: now).serialized,
+                       "2024-02-15..2024-02-15")
+    }
+
+    /// P2: "but" joins a bounded pair ("after X but before Y" reparsed as
+    /// the standalone `after`, dropping the contradiction), and EVERY
+    /// recognized constraint applies ("recently in 1999" counted all of
+    /// 1999; the intersection is empty).
+    func testButConnectorAndRecentlyIntersection() throws {
+        let now = utc.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+
+        let (s1, r1) = needleWindow(
+            "how many photos after 2024-04-05 but before 2024-03-29", now: now)
+        let contradiction = try XCTUnwrap(r1, "got \(s1 ?? "nil")")
+        XCTAssertEqual(contradiction.lowerBound, contradiction.upperBound,
+                       "recognized contradiction is EMPTY — got \(s1 ?? "nil")")
+
+        let (s2, r2) = needleWindow("how many photos recently in 1999", now: now)
+        let disjoint = try XCTUnwrap(r2, "got \(s2 ?? "nil")")
+        XCTAssertEqual(disjoint.lowerBound, disjoint.upperBound,
+                       "recently ∩ 1999 = ∅ — got \(s2 ?? "nil")")
+
+        let (_, r3) = needleWindow("how many photos recently in 2024", now: now)
+        let recent = try XCTUnwrap(r3)
+        XCTAssertEqual(recent.upperBound, now)
+        XCTAssertEqual(recent.lowerBound,
+                       Calendar.current.date(byAdding: .day, value: -30, to: now)!)
+    }
+
+    /// P2: recognized date SPANS leave the body text, and genuine body
+    /// tokens that merely look date-ish survive — "mentioned 1st last week"
+    /// must require the text "1st"; "photos on 6/12/1999" must not require
+    /// the date as text.
+    func testDateSpansLeaveBodyTextAlone() {
+        let now = utc.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+        let mentioned = NeedleCallValidator.arguments(
+            for: "search_messages",
+            query: "how many messages mentioned 1st last week",
+            modelArgs: [:], contactNames: [], now: now)
+        XCTAssertNotNil(mentioned["in"])
+        XCTAssertTrue(mentioned["query"]?.asString?.contains("1st") == true,
+                      "'1st' is BODY text here — got \(mentioned["query"]?.asString ?? "nil")")
+
+        let photos = NeedleCallValidator.arguments(
+            for: "search_messages",
+            query: "how many photos on 6/12/1999",
+            modelArgs: [:], contactNames: [], now: now)
+        XCTAssertNotNil(photos["in"])
+        XCTAssertFalse(photos["query"]?.asString?.contains("6/12") ?? false,
+                       "a date span must not become required text — got \(photos["query"]?.asString ?? "nil")")
+    }
+
+    /// P2: a date operator with an EMPTY value is a recognized constraint —
+    /// `rent on:""` ran across all history.
+    func testEmptyDateOperatorValueIsUnsatisfiable() {
+        let parsed = MessageSearch.parseQuery("rent on:\"\"", contacts: nil, now: Date())
+        XCTAssertTrue(parsed.dateConstraintIsEmpty,
+                      "a recognized date operator with no value cannot vanish")
+        XCTAssertEqual(parsed.freeText, "rent")
+        XCTAssertFalse(
+            MessageSearch.parseQuery("rent from:\"\"", contacts: nil, now: Date()).dateConstraintIsEmpty,
+            "people operators stay graceful no-ops")
+    }
+
+    /// P2: scoped operator expressions outrank coarse phrases ("after
+    /// February 31 and before today" read TODAY), "last weekend" is not
+    /// "last week", and US slash dates resolve (valid) or go EMPTY
+    /// (invalid) instead of nil.
+    func testScopedOperatorPrecedenceAndCalendarPhrases() throws {
+        let now = utc.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+
+        let (invalid, invalidLabel) = ScopedPersonQuery.parseWindow(
+            from: "what did we discuss after february 31 and before today with sam", now: now)
+        let w = try XCTUnwrap(invalid, "recognized constraint must not vanish")
+        XCTAssertEqual(w.lowerBound, w.upperBound,
+                       "February 31 is no date — 'today' must NOT win (label: \(invalidLabel))")
+
+        let (weekend, weekendLabel) = ScopedPersonQuery.parseWindow(
+            from: "photos with sam last weekend", now: now)
+        XCTAssertNil(weekend, "'last weekend' is not 'last week' — got \(weekendLabel)")
+
+        let (usInvalid, usLabel) = ScopedPersonQuery.parseWindow(
+            from: "dinner with sam on 2/31/2024", now: now)
+        let usW = try XCTUnwrap(usInvalid, "US slash dates are recognized")
+        XCTAssertEqual(usW.lowerBound, usW.upperBound, "label: \(usLabel)")
+
+        let (usValid, _) = ScopedPersonQuery.parseWindow(
+            from: "dinner with sam on 6/12/1999", now: now)
+        guard case .range(let day)? = DateParser.parse(
+            "6/12/1999", now: now, calendar: Calendar.current) else {
+            return XCTFail("reference parse failed")
+        }
+        XCTAssertEqual(usValid, day)
+    }
+
+    /// P2: the friends executor applies BOTH window bounds and refuses to
+    /// substitute anything for a recognized-but-unresolvable `since` —
+    /// since=September inside in=March queried the full March window, an
+    /// invalid since was normalized or defaulted.
+    func testFriendsExecutorBoundsAndHonestEmpties() async throws {
+        let now = utc.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+        let spy = Round10FriendsSpyTools()
+        let agent = NLAgent(runtime: Round10InertRuntime(), tools: spy)
+        var cands: [MessageSearch.Result] = []
+        var contacts: [DashboardStats.ContactStat] = []
+
+        // Window + later `since`: no intersection → honest zero, NO query.
+        let disjoint = await agent.executeReActTool(
+            call: NLToolCall(tool: "friendsMadeSince", args: [
+                "in": .string("2024-03-01..2024-03-31"),
+                "since": .string("2024-09-01"),
+            ]),
+            now: now, maxCandidates: 5,
+            lastCandidates: &cands, lastContacts: &contacts)
+        XCTAssertTrue(spy.captured.isEmpty, disjoint.observation)
+        XCTAssertFalse(disjoint.failed)
+        XCTAssertTrue(disjoint.observation.contains("0 new friends"), disjoint.observation)
+
+        // Invalid `since` ("2024-02-31" was lenient-normalized to March 2;
+        // "invalid" fell back to the one-year default): honest zero, NO query.
+        for bad in ["2024-02-31", "invalid"] {
+            let obs = await agent.executeReActTool(
+                call: NLToolCall(tool: "friendsMadeSince", args: ["since": .string(bad)]),
+                now: now, maxCandidates: 5,
+                lastCandidates: &cands, lastContacts: &contacts)
+            XCTAssertTrue(spy.captured.isEmpty, "\(bad): \(obs.observation)")
+            XCTAssertTrue(obs.observation.contains("0 new friends"), obs.observation)
+        }
+
+        // A plain window reaches the aggregate with BOTH bounds.
+        _ = await agent.executeReActTool(
+            call: NLToolCall(tool: "friendsMadeSince",
+                             args: ["in": .string("2024-03-01..2024-03-31")]),
+            now: now, maxCandidates: 5,
+            lastCandidates: &cands, lastContacts: &contacts)
+        let expected = try XCTUnwrap(NLAgent.resolveDateArg(
+            ["in": .string("2024-03-01..2024-03-31")], now: now))
+        XCTAssertEqual(spy.captured.count, 1)
+        XCTAssertEqual(spy.captured.first?.cutoff, expected.lowerBound)
+        XCTAssertEqual(spy.captured.first?.until, expected.upperBound)
     }
 }

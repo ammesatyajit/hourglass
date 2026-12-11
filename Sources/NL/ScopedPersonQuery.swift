@@ -276,6 +276,20 @@ public enum ScopedPersonQuery {
 
         let lower = query.lowercased()
 
+        // 1b. Operator-bounded expressions delegate to the needle's ONE
+        // parser — and they run BEFORE the coarse phrases: "after February
+        // 31 and before today" let the substring "today" win and read
+        // TODAY instead of rejecting the invalid date (codex round-9 P2,
+        // 2026-12-11; the bridge itself is codex round-8 P2). Resolution
+        // goes through `resolveDateArg` so a contradictory or unresolvable
+        // expression arrives as the EMPTY window, never a dropped filter.
+        let operatorKeywords = #"(?i)\b(between|after|before|since|until|through|thru)\b"#
+        if query.range(of: operatorKeywords, options: .regularExpression) != nil,
+           let serialized = NeedleCallValidator.explicitWindow(in: query, now: now),
+           let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
+            return (r, boundedWindowLabel(for: r, serialized: serialized))
+        }
+
         // 2. Coarse relative phrases.
         func range(daysBack: Int) -> ClosedRange<Date>? {
             guard let lo = cal.date(byAdding: .day, value: -daysBack, to: now) else { return nil }
@@ -303,11 +317,13 @@ public enum ScopedPersonQuery {
         // 2026-12-10).
         for phrase in ["last month", "this month", "last week", "this week",
                        "last year", "this year", "yesterday", "today"] {
-            if lower.contains(phrase), let r = calendarPhrase(phrase) {
+            if containsWholePhrase(lower, phrase), let r = calendarPhrase(phrase) {
                 return (r, phrase)
             }
         }
-        if lower.contains("recently"), let r = range(daysBack: 30) { return (r, "recently") }
+        if containsWholePhrase(lower, "recently"), let r = range(daysBack: 30) {
+            return (r, "recently")
+        }
 
         // 2b. "next week/month/year" — real calendar windows. These used to
         // fall through to a NIL window labeled "recently", so the direct-
@@ -315,23 +331,10 @@ public enum ScopedPersonQuery {
         let nextPhrases: [(String, Calendar.Component)] = [
             ("next week", .weekOfYear), ("next month", .month), ("next year", .year),
         ]
-        for (phrase, unit) in nextPhrases where lower.contains(phrase) {
+        for (phrase, unit) in nextPhrases where containsWholePhrase(lower, phrase) {
             if let r = DateParser.nextPeriod(of: unit, now: now, calendar: cal) {
                 return (r, phrase)
             }
-        }
-
-        // 2c. Operator-bounded expressions delegate to the needle's ONE
-        // parser: "after 2024-03-29" used to grab the bare date and search
-        // March 29 ITSELF, and "between A and B" kept only its first date
-        // (codex round-8 P2, 2026-12-10). Resolution goes through
-        // `resolveDateArg` so a contradictory or unresolvable expression
-        // arrives as the EMPTY window, never a dropped filter.
-        let operatorKeywords = #"(?i)\b(between|after|before|since|until|through|thru)\b"#
-        if query.range(of: operatorKeywords, options: .regularExpression) != nil,
-           let serialized = NeedleCallValidator.explicitWindow(in: query, now: now),
-           let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
-            return (r, boundedWindowLabel(for: r, serialized: serialized))
         }
 
         // 2d. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
@@ -349,6 +352,15 @@ public enum ScopedPersonQuery {
 
         // No time hint.
         return (nil, "recently")
+    }
+
+    /// WORD-bounded phrase membership — plain substring matching turned
+    /// "with Sam last weekend" into the whole previous WEEK (codex round-9
+    /// P2, 2026-12-11).
+    private static func containsWholePhrase(_ haystack: String, _ phrase: String) -> Bool {
+        let pattern = "\\b\(NSRegularExpression.escapedPattern(for: phrase))\\b"
+        return haystack.range(
+            of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// Label for a needle-bridged window: honest and compact. An EMPTY
@@ -383,11 +395,27 @@ public enum ScopedPersonQuery {
         // the EMPTY window, never nil — "on 2024-02-31" produced a nil
         // window labeled "recently" and "on February 31" fell through to
         // the WHOLE month of February (codex round-8 P2, 2026-12-10).
-        if let iso = captures(#"\b((?:19|20)\d{2}-\d{2}-\d{2})\b"#)?.first {
+        if let iso = captures(#"\b((?:19|20)\d{2}-\d{1,2}-\d{1,2})\b"#)?.first {
             guard case .range(let r)? = DateParser.parse(iso, now: now, calendar: cal) else {
                 return (now...now, "in an empty date window")
             }
             return (r, "on \(iso)")
+        }
+        // US slash dates — "on 2/31/2024" passed a NIL window to the reader
+        // and the valid "on 6/12/1999" did too (codex round-9 P2,
+        // 2026-12-11). Two-digit years expand the way the keyword grammar
+        // does (>= 70 → 19xx).
+        if let us = captures(#"\b(\d{1,2}/\d{1,2}/(?:\d{2}|(?:19|20)\d{2}))\b"#)?.first {
+            var normalized = us
+            let parts = us.split(separator: "/")
+            if parts.count == 3, parts[2].count == 2, let short = Int(parts[2]) {
+                let year = short >= 70 ? 1900 + short : 2000 + short
+                normalized = "\(parts[0])/\(parts[1])/\(year)"
+            }
+            guard case .range(let r)? = DateParser.parse(normalized, now: now, calendar: cal) else {
+                return (now...now, "in an empty date window")
+            }
+            return (r, "on \(us)")
         }
         let month = "(?:january|february|march|april|august|september|october|"
             + "november|december|june|july|jan|feb|mar|apr|may|jun|jul|aug|"

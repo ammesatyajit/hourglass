@@ -548,10 +548,18 @@ extension NLAgent {
         }
 
         let scopeLabel = resolvedChat?.resolvedName ?? request.person
+        // The saved "See all" query must carry the DATE constraint the
+        // retrieval honored — the conflict-recall route saved the bare
+        // recall query, so older arguments qualified in the keyword view
+        // (codex round-9 P2, 2026-12-11). `keywordDateOperators` reproduces
+        // [lower, upper) exactly (timestamped operators for mid-day bounds).
+        let fallbackQuery = dateRange
+            .flatMap { DateParser.keywordDateOperators(reproducing: $0) }
+            .map { "\(query) \($0)" } ?? query
         return ConversationalConceptOutcome(
             candidates: Array(ordered.prefix(maxCandidates)),
             exchanges: exchanges,
-            fallbackQuery: query,
+            fallbackQuery: fallbackQuery,
             scopeLabel: scopeLabel,
             windowCount: rankedWindows.count,
             anchorCount: selectedWindows.count,

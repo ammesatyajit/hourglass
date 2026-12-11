@@ -670,7 +670,7 @@ final class NeedleRoutingTests: XCTestCase {
             ),
             Case(
                 query: "messages with Mom before May 8",
-                expected: ["with": .string("Mom"), "in": .string("2001-01-01..2026-05-07")],
+                expected: ["with": .string("Mom"), "in": .string("0001-01-01..2026-05-07")],
                 absent: ["query"]
             ),
             Case(
@@ -782,7 +782,7 @@ final class NeedleRoutingTests: XCTestCase {
             ("messages with Annika May 1 - June 15", "2026-05-01..2026-06-15"),
             ("messages with Annika after May 1 and before June 15", "2026-05-02..2026-06-14"),
             ("messages with Annika since May 1", "2026-05-01..2026-08-14"),
-            ("messages with Annika until June 15", "2001-01-01..2026-06-15"),
+            ("messages with Annika until June 15", "0001-01-01..2026-06-15"),
             ("messages with Annika from May through July", "2026-05-01..2026-07-31"),
             ("messages with Annika in June 2025", "2025-06-01..2025-06-30"),
         ]

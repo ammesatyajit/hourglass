@@ -1057,13 +1057,43 @@ public extension NLAgent {
                     failed: false
                 )
             }
-            // The RESOLVED window outranks the day-named `since` echo:
-            // rolling windows carry exact instants the day name would
-            // truncate (codex round-8 P2, 2026-12-10).
-            let cutoff = dateRange?.lowerBound
-                ?? call.args["since"]?.asString
-                    .flatMap { Self.localDayStart($0) ?? NLAgent.parseISODate($0) }
+            // BOTH recognized constraints apply (codex round-9 P2,
+            // 2026-12-11): the cutoff is the LATER of the window's lower
+            // bound and the `since` date, and a `since` that doesn't parse
+            // strictly ("invalid", "2024-02-31" — which the lenient
+            // fallback normalized to March 2) is a recognized constraint
+            // that resolves to zero, never the one-year default.
+            var sinceInvalid = false
+            var sinceCutoff: Date? = nil
+            if let s = call.args["since"]?.asString, !s.isEmpty,
+               s.lowercased() != "all_time" {
+                if let d = Self.localDayStart(s) ?? DateParser.parseStrictTimestamp(s) {
+                    sinceCutoff = d
+                } else {
+                    sinceInvalid = true
+                }
+            }
+            if sinceInvalid {
+                lastCandidates = []
+                lastContacts = []
+                return ToolObservation(
+                    observation: "The 'since' date could not be read as a real calendar date — 0 new friends (the date filter cannot be honored).",
+                    summary: "unresolvable since date",
+                    failed: false
+                )
+            }
+            let cutoff = [dateRange?.lowerBound, sinceCutoff].compactMap { $0 }.max()
                 ?? Calendar.current.date(byAdding: .year, value: -1, to: now)!
+            if let until = dateRange?.upperBound, cutoff >= until {
+                // since=September inside in=March: no intersection.
+                lastCandidates = []
+                lastContacts = []
+                return ToolObservation(
+                    observation: "The 'since' date and the date window do not intersect — 0 new friends in that (empty) span.",
+                    summary: "empty date window",
+                    failed: false
+                )
+            }
             if cutoff > now {
                 // A FUTURE cutoff can only come from the model (the needle
                 // resolves month names to their most recent PAST
@@ -1750,27 +1780,19 @@ public extension NLAgent {
         // STRICT: the lenient parsers behind `parseISODate` normalized
         // "2024-02-31T12:00:00Z" to March 2 and accepted the date PREFIX of
         // "2024-03-30Tgarbage" — malformed bounds executed as something the
-        // model never said (codex round-8 P2, 2026-12-10).
-        guard isStrictISO8601Timestamp(s) else { return nil }
-        return NLAgent.parseISODate(s)
+        // model never said (codex round-8 P2, 2026-12-10). The strict parser
+        // ALSO returns the exact instant (fractional seconds preserved) and
+        // validates in the timestamp's OWN zone — the process-zone check
+        // rejected a real UTC instant on Apia's skipped civil day, and the
+        // offset "+05:99" slipped past the clock-only validation (codex
+        // round-9 P2, 2026-12-11).
+        return DateParser.parseStrictTimestamp(s)
     }
 
-    /// Whole-string ISO-8601 timestamp with REAL components:
-    /// `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`. The calendar-valid date check
-    /// goes through the same strict Gregorian composer the wire format uses.
+    /// Whole-string ISO-8601 timestamp with REAL components — see
+    /// `DateParser.parseStrictTimestamp`.
     static func isStrictISO8601Timestamp(_ s: String) -> Bool {
-        let pattern = #"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
-              m.numberOfRanges >= 7 else { return false }
-        func intGroup(_ i: Int) -> Int? {
-            Range(m.range(at: i), in: s).flatMap { Int(s[$0]) }
-        }
-        guard let y = intGroup(1), let mo = intGroup(2), let d = intGroup(3),
-              let h = intGroup(4), let mi = intGroup(5), let se = intGroup(6),
-              h < 24, mi < 60, se < 60 else { return false }
-        return DateParser.dateFrom(year: y, month: mo, day: d,
-                                   calendar: Calendar(identifier: .gregorian)) != nil
+        DateParser.parseStrictTimestamp(s) != nil
     }
 
     /// Parse a date arg from the LLM. Accepts BOTH:

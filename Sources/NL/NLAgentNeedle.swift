@@ -184,9 +184,18 @@ enum NeedleCallValidator {
             } else if indicatesSentByUser(q) {
                 structured["from"] = .string("me")
             }
+            // Body terms come from the query WITHOUT its recognized date
+            // spans: blanket-filtering date-SHAPED tokens both leaked spans
+            // the filter didn't know ("6/12/1999") and deleted genuine body
+            // text ("how many messages mentioned 1st last week" counted
+            // EVERY message that week) — codex round-9 P2, 2026-12-11.
+            let builtForBody = date == nil ? built
+                : RuleBasedQueryBuilder.build(
+                    from: strippedOfDateSpans(query, now: now),
+                    contactNames: contactNames, now: now)
             if let bodyQuery = bodyQuery(
                 original: query,
-                built: built,
+                built: builtForBody,
                 modelArgs: modelArgs,
                 person: person,
                 hasMedia: media != nil,
@@ -261,7 +270,11 @@ enum NeedleCallValidator {
             if genericBodyWords.contains(c) { return false }
             if hasMedia && mediaWords.contains(c) { return false }
             if hasReaction && reactionWords.contains(c) { return false }
-            if hasDate && (temporalBodyWords.contains(c) || looksDateLike(c)) { return false }
+            // Temporal vocabulary is a backstop only; date-SHAPED tokens are
+            // NOT blanket-filtered here any more — the caller strips the
+            // recognized date spans first, so a surviving "1st" is genuine
+            // body text ("mentioned 1st last week"; codex round-9 P2).
+            if hasDate && temporalBodyWords.contains(c) { return false }
             return person.map { normalized($0).contains(c) } != true
         }
         if !filtered.isEmpty {
@@ -357,6 +370,37 @@ enum NeedleCallValidator {
         return nil
     }
 
+    /// Remove every RECOGNIZED date span from the query — the body-text
+    /// extractor works on what remains, so date vocabulary ("on March 1st",
+    /// "6/12/1999") stays out of the body query while a genuine body token
+    /// that merely LOOKS date-ish survives ("how many messages mentioned
+    /// 1st last week" must require the text "1st"; codex round-9 P2,
+    /// 2026-12-11). The pattern list mirrors `dateArgument`'s recognizers:
+    /// pairs strip before singles so "after A and before B" vanishes whole.
+    static func strippedOfDateSpans(_ query: String, now: Date) -> String {
+        let e = dateEndpointPattern
+        let number = "(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
+        let patterns: [String] = [
+            "(?i)\\ball\\s+time\\b",
+            "(?i)\\bbetween\\s+(?:\(e))\\s+and\\s+(?:\(e))\\b",
+            "(?i)\\b(?:since|after)\\s+(?:\(e))[\\s,;]+(?:(?:and|but)\\s+)?(?:before|until|through|thru|to)\\s+(?:\(e))\\b",
+            "(?i)\\b(?:before|until|through|thru)\\s+(?:\(e))[\\s,;]+(?:(?:and|but)\\s+)?(?:since|after)\\s+(?:\(e))\\b",
+            "(?i)\\b(?:\(e))\\s*(?:\\.\\.|to|through|thru|until|[-–—])\\s*(?:\(e))\\b",
+            "(?i)\\b(?:since|after|before|until|on|in|during)\\s+(?:\(e))\\b",
+            "(?i)\\b(?:about|around|maybe|approximately|roughly)?\\s*\(number)\\s+(?:day|week|month|year)s?\\s+(?:ago|back)\\b",
+            "(?i)\\b(?:last|past|previous|recent)\\s+\(number)\\s+(?:day|week|month|year)s?\\b",
+            "(?i)\\b(?:in|during)\\s+(?:19|20)\\d{2}\\b",
+            "(?i)\\bnext\\s+(?:week|month|year)\\b",
+            "(?i)\\b(?:today|yesterday|this\\s+week|last\\s+week|this\\s+month|last\\s+month|this\\s+year|last\\s+year|recently)\\b",
+        ]
+        var out = query
+        for pattern in patterns {
+            out = out.replacingOccurrences(
+                of: pattern, with: " ", options: .regularExpression)
+        }
+        return out.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
     private static func dateArgument(_ query: String, now: Date) -> String? {
         let q = normalized(query)
         if containsPhrase(q, "all time") { return "all_time" }
@@ -365,7 +409,21 @@ enum NeedleCallValidator {
         // This keeps "between May 1 and June 15" from collapsing to a single
         // named month and ensures every emitted value is executable by
         // NLAgent.resolveDateArg.
-        if let explicit = explicitDateWindow(in: query, now: now) { return explicit }
+        if let explicit = explicitDateWindow(in: query, now: now) {
+            // EVERY recognized constraint applies: "recently in 1999"
+            // counted all of 1999, dropping the rolling 30-day constraint
+            // whose intersection with 1999 is EMPTY (codex round-9 P2,
+            // 2026-12-11).
+            if containsPhrase(q, "recently"),
+               let recentLower = Calendar.current.date(byAdding: .day, value: -30, to: now),
+               let resolved = NLAgent.resolveDateArg(["in": .string(explicit)], now: now) {
+                let lo = max(resolved.lowerBound, recentLower)
+                let hi = min(resolved.upperBound, now)
+                guard lo < hi else { return unresolvableWindow(now: now) }
+                return "\(isoInstant(lo))..\(isoInstant(hi))"
+            }
+            return explicit
+        }
 
         let named: [(String, String)] = [
             ("today", "today"), ("yesterday", "yesterday"),
@@ -487,12 +545,12 @@ enum NeedleCallValidator {
         // round-8 P2). The reversed opener set matches the forward CLOSER
         // set ("through X and after Y" discarded its upper bound when the
         // reversed pattern knew only before|until).
-        let bounded = "(?i)\\b(since|after)\\s+(\(endpoint))[\\s,;]+(?:and\\s+)?(before|until|through|thru|to)\\s+(\(endpoint))\\b"
+        let bounded = "(?i)\\b(since|after)\\s+(\(endpoint))[\\s,;]+(?:(?:and|but)\\s+)?(before|until|through|thru|to)\\s+(\(endpoint))\\b"
         if let values = captures(bounded, in: query), values.count == 4 {
             return boundedWindow(lowerOp: values[0], lowerRaw: values[1],
                                  upperOp: values[2], upperRaw: values[3], now: now)
         }
-        let boundedReversed = "(?i)\\b(before|until|through|thru)\\s+(\(endpoint))[\\s,;]+(?:and\\s+)?(since|after)\\s+(\(endpoint))\\b"
+        let boundedReversed = "(?i)\\b(before|until|through|thru)\\s+(\(endpoint))[\\s,;]+(?:(?:and|but)\\s+)?(since|after)\\s+(\(endpoint))\\b"
         if let values = captures(boundedReversed, in: query), values.count == 4 {
             return boundedWindow(lowerOp: values[2], lowerRaw: values[3],
                                  upperOp: values[0], upperRaw: values[1], now: now)
@@ -534,7 +592,11 @@ enum NeedleCallValidator {
             let inclusive = values[0].lowercased() == "before"
                 ? bounds.lower.addingTimeInterval(-1)
                 : bounds.upper
-            return "2001-01-01..\(isoDate(inclusive))"
+            // Floor at year 1, NOT the 2001 reference epoch — "before
+            // 1999" serialized "2001-01-01..1998-12-31", a reversed (empty)
+            // range for a perfectly valid request (codex round-9 P2,
+            // 2026-12-11).
+            return "0001-01-01..\(isoDate(inclusive))"
         }
 
         let single = "(?i)\\b(?:on|in|during)\\s+(\(endpoint))\\b"
@@ -604,8 +666,14 @@ enum NeedleCallValidator {
         func quoted(_ value: String) -> String {
             value.contains(where: { $0.isWhitespace }) ? "\"\(value)\"" : value
         }
-        if let with = args["with"]?.asString, !with.isEmpty, !base.contains("with:") {
-            parts.append("with:\(quoted(with))")
+        if let with = args["with"]?.asString, !with.isEmpty,
+           !base.contains("with:"), !base.contains("in:") {
+            // `in:` (the 1:1 conversation), NOT `with:` (the person across
+            // ALL chats): a read_conversation escalation resolved the
+            // direct chat's row IDs, but `with:Sam` also selected Sam's
+            // group chats — broader than what the Ask answer read (codex
+            // round-9 P2, 2026-12-11).
+            parts.append("in:\(quoted(with))")
         }
         if let chat = args["chat"]?.asString, !chat.isEmpty,
            !base.contains("chat:"), !base.contains("in:") {
@@ -636,12 +704,12 @@ enum NeedleCallValidator {
 
     private static var dateEndpointPattern: String {
         let month = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        let iso = "(?:19|20)\\d{2}-\\d{2}-\\d{2}"
+        let iso = "(?:19|20)\\d{2}-\\d{1,2}-\\d{1,2}"
         let us = "\\d{1,2}/\\d{1,2}(?:/(?:(?:19|20)\\d{2}|\\d{2}))?"
         let namedDay = "\(month)\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+(?:19|20)\\d{2})?"
         let namedMonth = "\(month)(?:\\s+(?:19|20)\\d{2})?"
         let relative = "(?:today|yesterday|this\\s+week|last\\s+week|this\\s+month|last\\s+month|this\\s+year|last\\s+year)"
-        return "(?:\(iso)|\(us)|\(namedDay)|\(namedMonth)|(?:19|20)\\d{2}|\(relative))"
+        return "(?:\(iso)|\(us)|\(namedDay)|\(namedMonth)|(?:19|20)\\d{2}(?![-/\\d])|\(relative))"
     }
 
     private static func canonicalRange(from lowerRaw: String, through upperRaw: String, now: Date) -> String? {
@@ -771,20 +839,11 @@ enum NeedleCallValidator {
 
     /// Full ISO-8601 UTC instant for ROLLING windows — see
     /// `rollingDateWindow`. Calendar-free: an instant is an instant.
-    /// Fractional seconds included WHEN PRESENT: whole-second truncation
-    /// moved both bounds of "past 7 days" issued at 12:00:00.750 by
-    /// 0.750 s, changing membership at both edges (codex round-8 P3,
-    /// 2026-12-10). Whole-second instants keep the compact form.
+    /// `DateParser.instantName` carries fractional seconds at full wire
+    /// precision — millisecond truncation moved a µs bound (codex round-9
+    /// P2, 2026-12-11).
     private static func isoInstant(_ date: Date) -> String {
-        let df = ISO8601DateFormatter()
-        let hasFraction =
-            date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: 1) != 0
-        df.formatOptions = hasFraction
-            ? [.withInternetDateTime, .withFractionalSeconds]
-            : [.withInternetDateTime]
-        df.timeZone = TimeZone(identifier: "UTC")
-        return df.string(from: date)
+        DateParser.instantName(date)
     }
 
     private static func nextCalendarWindow(in q: String, now: Date) -> String? {
