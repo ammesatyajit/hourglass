@@ -286,7 +286,14 @@ struct TopListRowContent: View {
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        // MIDDLE truncation: two long DIFFERENT names can
+                        // differ only near the end ("… Montgomery Senior" /
+                        // "… Montgomery Junior") — tail truncation rendered
+                        // them pixel-identically at narrow widths (codex
+                        // round 8). Keeping both ends preserves the suffix
+                        // that tells them apart; same-name pairs are the
+                        // hint's job, different-name pairs are the name's.
+                        .truncationMode(.middle)
                     // Same-name collision hint — its OWN text slot with
                     // raised layout priority, so a long name tail-truncates
                     // BEFORE the hint disappears. The hint is the only

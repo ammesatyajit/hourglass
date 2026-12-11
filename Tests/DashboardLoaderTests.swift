@@ -849,6 +849,37 @@ final class DashboardLoaderTests: XCTestCase {
         // The width unit itself: narrow glyphs cost 1, wide glyphs 2.
         XCTAssertEqual(DashboardLoader.displayWidth("abc"), 3)
         XCTAssertEqual(DashboardLoader.displayWidth("東京"), 4)
+
+        // Codex round 8: VS16-forced emoji ("❤️" = U+2764 + U+FE0F) sit
+        // outside every emoji BLOCK and report no Emoji_Presentation on
+        // either scalar — yet render double-width. Undercounting let an
+        // emoji-heavy 18-"unit" hint overflow its point budget and lose
+        // its one distinguishing letter to view truncation at 320 pt.
+        XCTAssertEqual(DashboardLoader.displayWidth("❤️"), 2)
+        XCTAssertEqual(DashboardLoader.displayWidth("🙂"), 2)
+
+        // The round-8 repro: local parts ❤️❤️❤️❤️mmmm + a/b + mmmm❤️❤️❤️.
+        let hearts = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:hearts-a", displayName: "Alex Lee",
+                sent: 2, received: 2, total: 4,
+                handles: ["❤️❤️❤️❤️mmmmammmm❤️❤️❤️@example.com"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:hearts-b", displayName: "Alex Lee",
+                sent: 1, received: 1, total: 2,
+                handles: ["❤️❤️❤️❤️mmmmbmmmm❤️❤️❤️@example.com"]
+            ),
+        ])
+        let e0 = try XCTUnwrap(hearts[0].disambiguator)
+        let e1 = try XCTUnwrap(hearts[1].disambiguator)
+        XCTAssertNotEqual(e0, e1)
+        XCTAssertTrue(e0.contains("a") && e1.contains("b"),
+                      "The one differing letter must survive emoji-heavy "
+                      + "capping (got '\(e0)' / '\(e1)').")
+        for h in [e0, e1] {
+            XCTAssertLessThanOrEqual(DashboardLoader.displayWidth(h), bound)
+        }
     }
 
     /// Codex round 7 (P3 on d22d5d9): a U+200B zero-width space inside
@@ -899,6 +930,36 @@ final class DashboardLoaderTests: XCTestCase {
         XCTAssertNotNil(names[0].disambiguator,
                         "Pixel-identical names are an on-screen collision.")
         XCTAssertNotNil(names[1].disambiguator)
+
+        // Codex round 8: the invisible must also be exercised INSIDE the
+        // local part — that is what defeats the SHORT-hint comparison
+        // ("al…ex@…" vs "alex@…" compare unequal, so neither escalates
+        // to its domain). And Cf/Cc alone was not enough: U+FE0F
+        // (variation selector) and U+034F (combining grapheme joiner)
+        // are NONSPACING MARKS, render as nothing, and slipped through.
+        for invisible in ["\u{FE0F}", "\u{034F}", zwsp] {
+            let pair = DashboardLoader.applyContactDisambiguators([
+                DashboardStats.ContactStat(
+                    key: "person:org", displayName: "Alex Lee",
+                    sent: 2, received: 2, total: 4, handles: ["alex@example.org"]
+                ),
+                DashboardStats.ContactStat(
+                    key: "person:net", displayName: "Alex Lee",
+                    sent: 1, received: 1, total: 2,
+                    handles: ["al\(invisible)ex@example.net"]
+                ),
+            ])
+            let p0 = try XCTUnwrap(pair[0].disambiguator)
+            let p1 = try XCTUnwrap(pair[1].disambiguator)
+            XCTAssertNotEqual(p0, p1)
+            XCTAssertTrue(
+                p0.hasSuffix(".org") && p1.hasSuffix(".net"),
+                "A local-part invisible (U+\(String(format: "%04X", invisible.unicodeScalars.first!.value))) "
+                + "must not suppress domain escalation (got '\(p0)' / '\(p1)')."
+            )
+            XCTAssertFalse(p1.contains(invisible),
+                           "Emitted hints carry no invisible characters.")
+        }
     }
 
     // MARK: - Tapback exclusion

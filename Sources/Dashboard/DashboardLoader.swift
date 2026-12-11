@@ -482,7 +482,21 @@ public enum DashboardLoader {
     }
 
     private static func isWide(_ c: Character) -> Bool {
-        if c.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }) {
+        // Emoji render double-width regardless of code-block ranges:
+        // VS16-forced presentation ("❤️" is U+2764 + U+FE0F — neither
+        // scalar reports Emoji_Presentation, codex round 8), default-emoji
+        // scalars, and any emoji-class base outside ASCII-ish territory
+        // (macOS renders many default-TEXT emoji scalars emoji-style
+        // anyway, so overcounting their width is the safe direction —
+        // a too-short hint still renders whole; a too-long one truncates
+        // away its distinguisher).
+        if c.unicodeScalars.contains(where: {
+            $0.properties.isEmojiPresentation || $0.value == 0xFE0F
+        }) {
+            return true
+        }
+        if let first = c.unicodeScalars.first,
+           first.properties.isEmoji, first.value >= 0x2190 {
             return true
         }
         guard let u = c.unicodeScalars.first?.value else { return false }
@@ -513,6 +527,15 @@ public enum DashboardLoader {
     /// collision check against `alex@example.org`). Hint derivation and
     /// comparison run on the folded form; identity keys and share handles
     /// keep the original strings.
+    ///
+    /// The predicate is Unicode's own Default_Ignorable_Code_Point —
+    /// "rendered invisible when unsupported" — plus Cf/Cc. Cf alone
+    /// missed the NONSPACING-MARK invisibles: U+FE0F (variation selector)
+    /// and U+034F (combining grapheme joiner) are category Mn, slipped
+    /// through, and defeated the short-hint comparison from inside a
+    /// local part (codex round 8). Ordinary combining accents are NOT
+    /// default-ignorable and survive — folding must never change what a
+    /// legitimately accented hint shows.
     static func strippingInvisibles(_ s: String) -> String {
         guard s.unicodeScalars.contains(where: isInvisible) else { return s }
         return String(String.UnicodeScalarView(
@@ -521,6 +544,7 @@ public enum DashboardLoader {
     }
 
     private static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isDefaultIgnorableCodePoint { return true }
         let category = scalar.properties.generalCategory
         return category == .format || category == .control
     }
