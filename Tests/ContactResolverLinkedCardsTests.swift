@@ -65,7 +65,8 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
         _ records: [FixtureRecord],
         includeLinkColumn: Bool = true,
         includeDisplayFlagsColumn: Bool = true,
-        includeImageColumns: Bool = true
+        includeImageColumns: Bool = true,
+        lowercaseVariantColumns: Bool = false
     ) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appending(path: "LinkedCardsTests-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -82,8 +83,15 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
                     ZCONTAINERWHERECONTACTISME INTEGER
                 """
             if includeImageColumns { recordColumns += ", ZTHUMBNAILIMAGEDATA BLOB, ZIMAGEDATA BLOB" }
-            if includeLinkColumn { recordColumns += ", ZLINKID VARCHAR" }
-            if includeDisplayFlagsColumn { recordColumns += ", ZDISPLAYFLAGS INTEGER" }
+            // A foreign store may DECLARE mixed-case column names; SQLite
+            // queries them case-insensitively, and so must the resolver's
+            // schema probe.
+            if includeLinkColumn {
+                recordColumns += lowercaseVariantColumns ? ", zLinkId VARCHAR" : ", ZLINKID VARCHAR"
+            }
+            if includeDisplayFlagsColumn {
+                recordColumns += lowercaseVariantColumns ? ", zDisplayFlags INTEGER" : ", ZDISPLAYFLAGS INTEGER"
+            }
             try db.execute(sql: "CREATE TABLE ZABCDRECORD (\(recordColumns))")
             try db.execute(sql: "CREATE TABLE ZABCDPHONENUMBER (ZOWNER INTEGER, ZFULLNUMBER VARCHAR)")
             try db.execute(sql: "CREATE TABLE ZABCDEMAILADDRESS (ZOWNER INTEGER, ZADDRESS VARCHAR)")
@@ -408,6 +416,31 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
                        "Names/handles/links survive an avatar query failure")
         XCTAssertEqual(resolved.allContacts.first?.handles.count, 2)
         XCTAssertNil(resolved.allContacts.first?.avatarData)
+    }
+
+    func testLowercaseDeclaredColumnsStillProbeAndFilter() throws {
+        // Codex round-3 finding 2: a foreign store declaring `zLinkId` /
+        // `zDisplayFlags` is still queryable by the uppercase SQL, so the
+        // probe must find the columns case-insensitively — otherwise the
+        // resolver would run the UNFILTERED link query and admit the
+        // hidden card (which then donates the name via lower pk).
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Vesper", last: "Hale",
+                          phones: ["+15550000211"], linkID: "L-LC", displayFlags: 256),
+            FixtureRecord(pk: 2, first: "Vesper", last: "Hollis",
+                          phones: ["+15550000212"], linkID: "L-LC", displayFlags: 0),
+            FixtureRecord(pk: 3, first: "Vesper", last: "Hollis",
+                          phones: ["+15550000213"], linkID: "L-LC", displayFlags: 0),
+        ], lowercaseVariantColumns: true)
+        let resolved = resolve([db])
+
+        XCTAssertEqual(resolved.allContacts.count, 2,
+                       "Visible pair links; the hidden card stays out despite lowercase declarations")
+        let visible = resolved.contact(for: Handle(raw: "+15550000212"))
+        XCTAssertEqual(visible?.displayName, "Vesper Hollis",
+                       "The hidden lower-pk card must not donate the name")
+        XCTAssertEqual(visible?.handles,
+                       [Handle(raw: "+15550000212"), Handle(raw: "+15550000213")])
     }
 
     func testStoreWithoutLinkColumnDegradesToHandleUnions() throws {

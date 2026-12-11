@@ -211,31 +211,38 @@ public enum ContactResolver {
                 // Column variance is resolved by PROBING the schema, never
                 // by catch-and-retry: an incidental error on the filtered
                 // query must NOT fall back to the unfiltered one (that
-                // would admit hidden cards). Columns absent → degrade; a
-                // query error with columns present → NO link edges for
-                // this source (handles stay intact).
-                func columnExists(_ name: String) -> Bool {
-                    (try? Bool.fetchOne(db, sql: """
-                        SELECT COUNT(*) > 0 FROM pragma_table_info('ZABCDRECORD')
-                        WHERE name = ?
-                    """, arguments: [name])) ?? false
-                }
+                // would admit hidden cards). ONE throwing `table_xinfo`
+                // inventory (includes generated columns, unlike
+                // `table_info`), compared case-insensitively (SQLite
+                // queries the column either way; a foreign store may
+                // declare `zDisplayFlags`). The flag-less query runs only
+                // for a CONFIRMED missing flags column; a failed inventory
+                // or a failed link query yields NO link edges for this
+                // source (handles stay intact) — never a laxer branch
+                // (codex round-3, both P3s).
                 let linkRows: [Row]
-                if !columnExists("ZLINKID") {
-                    linkRows = []
-                } else if columnExists("ZDISPLAYFLAGS") {
-                    linkRows = (try? Row.fetchAll(db, sql: """
-                        SELECT Z_PK AS pk, ZLINKID AS linkid
-                        FROM ZABCDRECORD
-                        WHERE ZLINKID IS NOT NULL
-                          AND (ZDISPLAYFLAGS & 256) = 0
-                    """)) ?? []
+                if let columnNames = try? String.fetchAll(db, sql: """
+                    SELECT name FROM pragma_table_xinfo('ZABCDRECORD')
+                """) {
+                    let columns = Set(columnNames.map { $0.uppercased() })
+                    if !columns.contains("ZLINKID") {
+                        linkRows = []
+                    } else if columns.contains("ZDISPLAYFLAGS") {
+                        linkRows = (try? Row.fetchAll(db, sql: """
+                            SELECT Z_PK AS pk, ZLINKID AS linkid
+                            FROM ZABCDRECORD
+                            WHERE ZLINKID IS NOT NULL
+                              AND (ZDISPLAYFLAGS & 256) = 0
+                        """)) ?? []
+                    } else {
+                        linkRows = (try? Row.fetchAll(db, sql: """
+                            SELECT Z_PK AS pk, ZLINKID AS linkid
+                            FROM ZABCDRECORD
+                            WHERE ZLINKID IS NOT NULL
+                        """)) ?? []
+                    }
                 } else {
-                    linkRows = (try? Row.fetchAll(db, sql: """
-                        SELECT Z_PK AS pk, ZLINKID AS linkid
-                        FROM ZABCDRECORD
-                        WHERE ZLINKID IS NOT NULL
-                    """)) ?? []
+                    linkRows = []
                 }
 
                 // Avatar failure must not take names/handles/links down
