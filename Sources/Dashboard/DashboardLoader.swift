@@ -463,40 +463,77 @@ public enum DashboardLoader {
     ///
     /// When plain capping makes two hints equal (long addresses that
     /// differ only in their middles, e.g. `…@office-a.….org` vs the
-    /// `office-b` twin — codex round 3 on e0d0860), the colliding
-    /// subgroup re-derives its hints from each string's DIVERGENCE
-    /// WINDOW: the characters outside the group's common prefix/suffix,
-    /// plus a little context, ellipsis-affixed (`…office-a.inter…`).
-    /// For a two-string subgroup the window starts AT the first
-    /// differing character, so the capped windows are distinct at any
-    /// cap — and always short, so the view never has to truncate the
-    /// distinguishing part away again. Only a 3+-way collision whose
-    /// windows re-collide under the cap falls back to the full strings
-    /// (distinct by construction; astronomically rare).
+    /// `office-b` twin — codex round 3 on e0d0860), colliding CLUSTERS
+    /// re-derive their hints from each string's DIVERGENCE WINDOW: the
+    /// characters outside the cluster's common prefix/suffix, plus a
+    /// little context, ellipsis-affixed (`…ice-a.int…`).
+    ///
+    /// Uniqueness is validated GLOBALLY and the window pass runs up to
+    /// twice (codex round 5 on 741c060): a 3-way cluster can leave two
+    /// members colliding after the first pass (their shared prefix runs
+    /// deeper than the cluster-wide one — the second pass re-anchors at
+    /// THEIR divergence), and two independently-windowed pairs can
+    /// produce the same hints as each other (both pairs differ at
+    /// `office-a`/`office-b`). Anything still colliding after two
+    /// passes gets a deterministic ` #n` ordinal (ordered by final
+    /// leaderboard position, identical across the snapshot and
+    /// aggregate paths) — a BOUNDED last-resort discriminator. The view
+    /// never receives an over-long hint: every output is within the
+    /// display cap plus the ellipsis/ordinal affixes. (At the
+    /// production cap the two-string window keeps its first differing
+    /// character inside the kept head; the ordinal backstop covers any
+    /// capping pathology regardless.)
     static func uniqueCompactHints(_ hints: [Int: String]) -> [Int: String] {
         var out = hints.mapValues { middleEllipsized($0, max: hintDisplayCap) }
-        let collidedGroups = Dictionary(grouping: hints.keys) { out[$0] ?? "" }
-            .values.filter { $0.count > 1 }
-        for group in collidedGroups {
-            let keys = group.sorted()
-            let strings = keys.map { hints[$0] ?? "" }
-            let windows = divergenceWindows(for: strings)
-                .map { middleEllipsized($0, max: hintDisplayCap) }
-            if Set(windows).count == strings.count {
-                for (i, key) in keys.enumerated() { out[key] = windows[i] }
-            } else {
-                for key in keys { out[key] = hints[key] }
+
+        // Up to two global window passes. Each pass re-derives every
+        // currently-colliding cluster from its members' FULL strings —
+        // the second pass anchors at a deeper divergence than the first
+        // wherever a sub-cluster survived it.
+        for _ in 0..<2 {
+            let clusters = duplicateHintClusters(in: out)
+            if clusters.isEmpty { return out }
+            for cluster in clusters {
+                let keys = cluster.sorted()
+                let windows = divergenceWindows(for: keys.map { hints[$0] ?? "" })
+                for (i, key) in keys.enumerated() {
+                    out[key] = middleEllipsized(windows[i], max: hintDisplayCap)
+                }
+            }
+        }
+
+        // Bounded last-resort discriminator for whatever still collides
+        // (pathological near-identical address families). Never the full
+        // strings — handing the view 50+ char hints is exactly the
+        // rendering bug this pipeline exists to prevent. The " #" marker
+        // cannot itself collide with a capped handle: normalized handles
+        // never contain spaces.
+        for cluster in duplicateHintClusters(in: out) {
+            for (n, key) in cluster.sorted().enumerated() {
+                out[key] = "\(out[key] ?? "") #\(n + 1)"
             }
         }
         return out
     }
 
+    /// Key groups whose current candidate hints are identical (and
+    /// non-empty) — the clusters that still need disambiguation work.
+    private static func duplicateHintClusters(in candidates: [Int: String]) -> [[Int]] {
+        Dictionary(grouping: candidates.keys) { candidates[$0] ?? "" }
+            .filter { !$0.key.isEmpty && $0.value.count > 1 }
+            .values.map(Array.init)
+    }
+
     /// For a set of DISTINCT strings, the per-string substring spanning
     /// everything outside the group's longest common prefix and suffix,
-    /// padded with up to 4 characters of shared context on each side and
-    /// ellipsis-affixed where trimmed. Equal windows imply equal strings,
-    /// so windows are pairwise distinct; for two strings the window
-    /// begins at their first differing character.
+    /// padded with up to `context` characters of shared context on each
+    /// side and ellipsis-affixed where trimmed. Equal windows imply equal
+    /// strings, so UNCAPPED windows are pairwise distinct; for two
+    /// strings the window starts `context` characters BEFORE their first
+    /// differing character, so after capping the differing character is
+    /// only guaranteed inside the kept head when the cap comfortably
+    /// exceeds the context (true at `hintDisplayCap`; the ordinal
+    /// backstop in `uniqueCompactHints` covers everything else).
     static func divergenceWindows(for strings: [String], context: Int = 4) -> [String] {
         guard strings.count > 1,
               let minCount = strings.map(\.count).min(), minCount > 0 else {

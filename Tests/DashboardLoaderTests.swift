@@ -711,11 +711,63 @@ final class DashboardLoaderTests: XCTestCase {
         XCTAssertEqual(
             DashboardLoader.middleEllipsized("abcdefghijklmnopqrstuvwxyz", max: 11).count, 11
         )
-        // Divergence windows anchor AT the first differing character for
-        // a two-string group, so they stay distinct under any cap.
+        // Divergence windows keep the differing character in view for a
+        // two-string group at the production cap.
         let windows = DashboardLoader.divergenceWindows(for: [officeA, officeB])
         XCTAssertEqual(windows.count, 2)
         XCTAssertNotEqual(windows[0], windows[1])
+    }
+
+    /// Codex round-5 repros (741c060): hint uniqueness must hold across
+    /// the WHOLE group, and NOTHING may fall back to unbounded full
+    /// strings — the view renders whatever this returns verbatim.
+    func testHintUniquenessIsGlobalAndAlwaysBounded() throws {
+        let bound = DashboardLoader.hintDisplayCap + 8 // ellipses + " #n" affixes
+
+        // (1) Three siblings: the first window pass separates branch-c
+        // but leaves office-a/office-b colliding — the SECOND pass must
+        // re-anchor at their deeper divergence instead of dumping full
+        // 50+ char addresses on the row.
+        let three = DashboardLoader.uniqueCompactHints([
+            0: "alexandria.montgomery@office-a.international.example.org",
+            1: "alexandria.montgomery@office-b.international.example.org",
+            2: "alexandria.montgomery@branch-c.regional.example.org",
+        ])
+        XCTAssertEqual(Set(three.values).count, 3, "All three must be distinct.")
+        for h in three.values {
+            XCTAssertLessThanOrEqual(h.count, bound,
+                                     "No hint may escape the display bound (got '\(h)').")
+        }
+        let a3 = try XCTUnwrap(three[0])
+        let b3 = try XCTUnwrap(three[1])
+        XCTAssertTrue(a3.contains("-a") && b3.contains("-b"),
+                      "The office twins keep their distinguishing characters visible.")
+
+        // (2) Two pairs that EACH window to the same '…ice-a/b…' hints:
+        // per-subgroup validation alone produced four people with two
+        // labels. The global pass + bounded ordinal backstop must yield
+        // four distinct, display-bounded labels.
+        let four = DashboardLoader.uniqueCompactHints([
+            0: "alexandria.montgomery@office-a.international.example.org",
+            1: "alexandria.montgomery@office-b.international.example.org",
+            2: "a.montgomery@office-a.international.example.org",
+            3: "a.montgomery@office-b.international.example.org",
+        ])
+        XCTAssertEqual(Set(four.values).count, 4,
+                       "Four people must never share labels (pre-fix: two labels).")
+        for h in four.values {
+            XCTAssertLessThanOrEqual(h.count, bound)
+        }
+
+        // Determinism: identical input (same final-leaderboard indexes)
+        // yields identical output on every call — the snapshot and
+        // aggregate paths must agree on ordinals too.
+        XCTAssertEqual(four, DashboardLoader.uniqueCompactHints([
+            0: "alexandria.montgomery@office-a.international.example.org",
+            1: "alexandria.montgomery@office-b.international.example.org",
+            2: "a.montgomery@office-a.international.example.org",
+            3: "a.montgomery@office-b.international.example.org",
+        ]))
     }
 
     // MARK: - Tapback exclusion
