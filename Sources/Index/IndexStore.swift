@@ -63,6 +63,15 @@ public final class IndexStore: @unchecked Sendable {
         /// sampling verifier can see. The next sync tick honors the flag
         /// with a full rebuild; the wipe clears it atomically.
         case rebuildRequested = "rebuild_requested"
+        /// `"<device>:<inode>"` of the chat.db FILE the mirror was built
+        /// from, stamped when a full build completes. Catch-up compares it
+        /// against a fresh stat: a mismatch means the file was replaced —
+        /// possibly while the app was NOT RUNNING, which no live
+        /// displacement hook can see — and a restored backup can pass
+        /// every content probe while interior same-GUID bodies differ.
+        /// File identity is still never used for serving verdicts; it is
+        /// evidence for scheduling a rebuild.
+        case sourceFileIdentity = "source_file_identity"
         /// Version of the window-construction algorithm that produced the
         /// persisted conversation windows. Missing or older than
         /// `ConversationWindowIndexer.algorithmVersion` means the windows may
@@ -93,6 +102,52 @@ public final class IndexStore: @unchecked Sendable {
     /// sync loop, the search path, and hybrid retrieval.
     private let verificationLock = NSLock()
     private var verificationCache: VerificationSnapshot?
+
+    /// In-memory shadow of `StateKey.rebuildRequested`. The disk flag can
+    /// fail to write (mirror lock held by a builder batch at exactly the
+    /// displacement moment); the request must survive that — a dropped
+    /// request leaves a provenance-suspect mirror serving indefinitely.
+    /// Guarded by `verificationLock`.
+    private var rebuildRequestedInMemory = false
+
+    /// Record that the mirror's provenance is suspect (chat.db file was
+    /// replaced under a live handle). Never lost: the in-memory shadow is
+    /// set even when the disk write fails, and `freshness` refuses the
+    /// mirror while either is set.
+    public func requestRebuild() {
+        verificationLock.lock()
+        rebuildRequestedInMemory = true
+        verificationLock.unlock()
+        try? setState(.rebuildRequested, value: "1")
+    }
+
+    /// Whether a rebuild request is pending (memory OR disk).
+    public func isRebuildRequested() -> Bool {
+        verificationLock.lock()
+        let inMemory = rebuildRequestedInMemory
+        verificationLock.unlock()
+        if inMemory { return true }
+        return (try? state(.rebuildRequested)) == "1"
+    }
+
+    /// Called by the builder after the wipe (which clears the disk flag
+    /// atomically with the rebuild it satisfies) to release the shadow.
+    public func clearInMemoryRebuildRequest() {
+        verificationLock.lock()
+        rebuildRequestedInMemory = false
+        verificationLock.unlock()
+    }
+
+    /// Whether the mirror's stamped source-file identity is compatible
+    /// with the given live handle's identity. Vacuously true when either
+    /// side is unknown (legacy store without a stamp, or an unstattable
+    /// handle) — the content verifier still stands on its own then.
+    public func sourceFileIdentityMatches(_ handleIdentity: String?) -> Bool {
+        guard let handleIdentity, !handleIdentity.isEmpty else { return true }
+        guard let stamped = try? state(.sourceFileIdentity),
+              !stamped.isEmpty else { return true }
+        return stamped == handleIdentity
+    }
 
     private struct VerificationSnapshot {
         /// Mirror message checkpoint the verdict was computed for. The
@@ -437,6 +492,19 @@ extension IndexStore {
     public func freshness(against chatDB: ChatDatabase) throws -> Freshness {
         let last = try lastIndexedROWID()
         if last == 0 { return .missing }
+        // A pending rebuild request means the mirror's provenance is
+        // suspect in a way content probes cannot see (same-GUID bodies of
+        // a restored backup). Refuse to serve until the rebuild lands —
+        // this makes the request effective at SERVING time, not only at
+        // the next sync tick.
+        if isRebuildRequested() { return .stale }
+        // Same at the FILE level: a mirror stamped with one file's identity
+        // must not serve against a handle opened on a different file. This
+        // is the cold-launch half of displacement — the swap happened while
+        // the app was closed, so no live hook ever fired, and a restored
+        // backup can agree on every content probe. Legacy stores (no
+        // stamp yet) adopt at the next catch-up instead.
+        if !sourceFileIdentityMatches(chatDB.openedFileIdentity) { return .stale }
         // MAX(ROWID) and the identity probes share ONE read transaction:
         // read separately, a rollback landing between them yields a verdict
         // about a max that no longer exists (Codex round 2 #4 — transient
@@ -882,12 +950,31 @@ extension IndexStore {
     /// zero/absent checkpoint (missing or mid-wipe index).
     public static func verifyAttachedSourceIdentity(
         _ db: Database,
-        schema: String = "idx"
+        schema: String = "idx",
+        handleIdentity: String? = nil
     ) throws -> Bool {
         let lastIndexed = try Int64.fetchOne(db, sql: """
             SELECT CAST(value AS INTEGER) FROM \(schema).index_state WHERE key = ?
             """, arguments: [StateKey.lastIndexedROWID.rawValue]) ?? 0
         if lastIndexed == 0 { return false }
+        // A pending (disk-recorded) rebuild request refuses serving here
+        // too — the in-memory shadow is covered by the freshness pre-filter.
+        if try String.fetchOne(db, sql: """
+            SELECT value FROM \(schema).index_state WHERE key = ?
+            """, arguments: [StateKey.rebuildRequested.rawValue]) == "1" {
+            return false
+        }
+        // File-identity binding: the mirror was built FROM a specific file;
+        // a caller serving through a handle opened on a DIFFERENT file (a
+        // swap while the app was closed) must not join this mirror's bodies
+        // to that source, even when every content probe agrees.
+        if let handleIdentity, !handleIdentity.isEmpty,
+           let stamped = try String.fetchOne(db, sql: """
+               SELECT value FROM \(schema).index_state WHERE key = ?
+               """, arguments: [StateKey.sourceFileIdentity.rawValue]),
+           !stamped.isEmpty, stamped != handleIdentity {
+            return false
+        }
         let liveMax = try Int64.fetchOne(
             db, sql: "SELECT MAX(ROWID) FROM main.message"
         ) ?? 0

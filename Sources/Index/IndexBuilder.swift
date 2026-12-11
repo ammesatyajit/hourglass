@@ -212,6 +212,16 @@ public enum IndexBuilder {
         _ = try ConversationWindowIndexer.rebuildAll(store: store)
         let iso = ISO8601DateFormatter().string(from: Date())
         try store.setState(.lastFullReindexAt, value: iso)
+        // Bind the mirror to the FILE it was just built from. Catch-up
+        // compares this against a fresh stat and rebuilds on mismatch —
+        // the only way to notice a replacement that happened while the
+        // app was NOT RUNNING (no live displacement hook ever saw it).
+        if let identity = Self.sourceFileIdentity(of: chatDBURL) {
+            try store.setState(.sourceFileIdentity, value: identity)
+        }
+        // This build satisfies any pending provenance-suspect request
+        // (the wipe cleared the disk flag; release the in-memory shadow).
+        store.clearInMemoryRebuildRequest()
 
         // Mirror now describes the source we just read; drop any verdict
         // cached mid-build so the next check verifies the finished state.
@@ -247,10 +257,43 @@ public enum IndexBuilder {
         // probe — same endpoints, same max — while an interior same-GUID
         // body differs, and rows below the checkpoint never re-ingest.
         // Only a rebuild restores the guarantee.
-        if try store.state(.rebuildRequested) == "1" {
+        if store.isRebuildRequested() {
             return try buildFullIndex(
                 chatDBURL: chatDBURL, store: store, progress: progress
             )
+        }
+
+        // File-identity binding, for replacements NO live hook ever saw
+        // (the swap happened while the app was closed, or before this
+        // store existed). The identity is provenance EVIDENCE, not a
+        // verdict: a restored IDENTICAL backup, or a tool rewriting the
+        // same bytes at a new inode, must not torch the dense-vector
+        // corpus (the expensive part of a rebuild — round-1's
+        // identical-content guarantee). So a mismatch triggers a full
+        // CONTENT comparison through the exact ingestion transform:
+        // byte-for-byte equivalent mirrors adopt the new identity in
+        // place; ANY divergence — including the round-6 interior
+        // same-GUID body swap that sampling provably cannot see —
+        // rebuilds from scratch. Until one or the other happens, serving
+        // refuses the mirror (freshness/attached-gate check the stamp).
+        // Legacy stores without a stamp adopt the current file once —
+        // their content was already verified by the probes.
+        if let current = sourceFileIdentity(of: chatDBURL) {
+            let stamped = try store.state(.sourceFileIdentity)
+            if let stamped, !stamped.isEmpty, stamped != current {
+                if try sourceMatchesMirror(
+                    chatDBURL: chatDBURL, store: store, upTo: last
+                ) {
+                    try store.setState(.sourceFileIdentity, value: current)
+                } else {
+                    return try buildFullIndex(
+                        chatDBURL: chatDBURL, store: store, progress: progress
+                    )
+                }
+            }
+            if stamped == nil || stamped?.isEmpty == true {
+                try store.setState(.sourceFileIdentity, value: current)
+            }
         }
 
         var srcConfig = Configuration()
@@ -650,6 +693,174 @@ public enum IndexBuilder {
     }
 
     // MARK: - Per-batch write
+
+    /// `"<device>:<inode>"` of the file at `url`, following symlinks, or
+    /// nil when it can't be statted. Used ONLY as provenance evidence for
+    /// scheduling rebuilds — never for serving verdicts.
+    static func sourceFileIdentity(of url: URL) -> String? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return "\(UInt64(bitPattern: Int64(st.st_dev))):\(st.st_ino)"
+    }
+
+    /// Dry-run content comparison: does the mirror EXACTLY describe the
+    /// source's rows up to the checkpoint, through the same ingestion
+    /// transform a rebuild would apply (same SELECT, same join-collapse,
+    /// same body decode)? Streams the source in ROWID order, compares in
+    /// chunks against `message_meta` + `messages_fts`, and exits early on
+    /// the first divergence. Ineligible rows (NULL date) are skipped on
+    /// both sides, exactly as ingestion skips them; a final count check
+    /// catches mirror rows the source no longer has.
+    static func sourceMatchesMirror(
+        chatDBURL: URL,
+        store: IndexStore,
+        upTo lastIndexed: Int64
+    ) throws -> Bool {
+        guard lastIndexed > 0 else { return !(try store.hasMirrorRows()) }
+        var srcConfig = Configuration()
+        srcConfig.readonly = true
+        srcConfig.busyMode = .timeout(2.0)
+        let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
+        let hasAttachJoin = sourceHasAttachmentJoin(src)
+        let hasBalloonBundle = sourceHasBalloonBundle(src)
+        let hasAttachExpr = hasAttachJoin
+            ? """
+              COALESCE((
+                  SELECT 1 FROM message_attachment_join mj
+                  WHERE mj.message_id = m.ROWID
+                  LIMIT 1
+              ), 0)
+              """
+            : "0"
+        let balloonExpr = hasBalloonBundle ? "m.balloon_bundle_id" : "NULL"
+
+        let mirrorCount: Int64 = try store.dbQueue.read { db in
+            try Int64.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta") ?? 0
+        }
+
+        /// Mirror rows for one chunk of ROWIDs: rowid → everything a
+        /// rebuild would have written.
+        struct MirrorRow {
+            let guid: String?
+            let body: String?
+            let date: Int64
+            let isFromMe: Int
+            let chatID: Int64?
+            let handleID: Int64?
+            let amt: Int
+            let balloonID: String?
+            let hasAttachment: Int
+        }
+        func mirrorChunk(_ ids: [Int64]) throws -> [Int64: MirrorRow] {
+            let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+            return try store.dbQueue.read { db in
+                var out: [Int64: MirrorRow] = [:]
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT meta.rowid AS rowid, meta.guid AS guid,
+                           meta.date AS date, meta.is_from_me AS is_from_me,
+                           meta.chat_id AS chat_id, meta.handle_id AS handle_id,
+                           meta.associated_message_type AS amt,
+                           meta.has_attachment AS has_attachment,
+                           meta.balloon_bundle_id AS balloon_bundle_id,
+                           (SELECT body FROM messages_fts f WHERE f.rowid = meta.rowid) AS body
+                    FROM message_meta meta
+                    WHERE meta.rowid IN (\(placeholders))
+                    """, arguments: StatementArguments(ids))
+                for row in rows {
+                    guard let rowid: Int64 = row["rowid"],
+                          let date: Int64 = row["date"] else { continue }
+                    out[rowid] = MirrorRow(
+                        guid: row["guid"] as String?,
+                        body: row["body"] as String?,
+                        date: date,
+                        isFromMe: (row["is_from_me"] as Int?) ?? 0,
+                        chatID: row["chat_id"] as Int64?,
+                        handleID: row["handle_id"] as Int64?,
+                        amt: (row["amt"] as Int?) ?? 0,
+                        balloonID: row["balloon_bundle_id"] as String?,
+                        hasAttachment: (row["has_attachment"] as Int?) ?? 0
+                    )
+                }
+                return out
+            }
+        }
+        func chunkMatches(_ chunk: [PendingRow]) throws -> Bool {
+            guard !chunk.isEmpty else { return true }
+            let mirror = try mirrorChunk(chunk.map(\.rowid))
+            guard mirror.count == chunk.count else { return false }
+            for r in chunk {
+                guard let m = mirror[r.rowid],
+                      m.guid == r.guid,
+                      m.body == r.body,
+                      m.date == r.date,
+                      m.isFromMe == r.isFromMe,
+                      m.chatID == r.chatID,
+                      m.handleID == r.handleID,
+                      m.amt == r.amt,
+                      m.balloonID == r.balloonID,
+                      m.hasAttachment == r.hasAttachment
+                else { return false }
+            }
+            return true
+        }
+
+        var eligibleSeen: Int64 = 0
+        var diverged = false
+        try src.read { srcDB in
+            let cursor = try Row.fetchCursor(
+                srcDB,
+                sql: """
+                SELECT
+                    m.ROWID                    AS message_id,
+                    m.guid                     AS guid,
+                    m.text                     AS text,
+                    m.attributedBody           AS attributedBody,
+                    m.date                     AS date,
+                    m.is_from_me               AS is_from_me,
+                    m.handle_id                AS handle_id,
+                    m.associated_message_type  AS associated_message_type,
+                    \(balloonExpr)             AS balloon_bundle_id,
+                    cmj.chat_id                AS chat_id,
+                    \(hasAttachExpr)           AS has_attachment
+                FROM message m
+                LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                WHERE m.ROWID <= ?
+                ORDER BY m.ROWID ASC
+                """,
+                arguments: [lastIndexed]
+            )
+            // Collapse multi-join fanout exactly like a build: the LAST
+            // join row per message ROWID is what writeBatch's
+            // INSERT OR REPLACE leaves behind.
+            var current: PendingRow?
+            var chunk: [PendingRow] = []
+            chunk.reserveCapacity(512)
+            func emit(_ row: PendingRow) throws {
+                eligibleSeen += 1
+                chunk.append(row)
+                if chunk.count >= 512 {
+                    if try !chunkMatches(chunk) { diverged = true }
+                    chunk.removeAll(keepingCapacity: true)
+                }
+            }
+            while let row = try cursor.next() {
+                guard let pr = PendingRow(from: row) else { continue }
+                if let held = current, held.rowid != pr.rowid {
+                    try emit(held)
+                }
+                current = pr
+                if diverged { break }
+            }
+            if !diverged, let held = current {
+                try emit(held)
+            }
+            if !diverged, try !chunkMatches(chunk) { diverged = true }
+        }
+        if diverged { return false }
+        // Any leftover mirror rows describe messages this source does not
+        // have (or has made ineligible) — that is divergence too.
+        return eligibleSeen == mirrorCount
+    }
 
     /// Insert one batch worth of snapshotted rows into the mirror. Returns
     /// the number indexed and the highest ROWID seen in the batch.

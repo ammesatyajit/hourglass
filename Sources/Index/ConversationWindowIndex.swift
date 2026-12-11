@@ -977,11 +977,26 @@ struct ConversationWindowSearchScope: Sendable, Equatable {
     }
 }
 
+/// Identity of a nominated window member, captured from the mirror in the
+/// SAME read that listed the window's members. The consumer pins each
+/// materialized source row against this — a mirror rebuilt (or a source
+/// replaced) between nomination and materialization then fails the pin
+/// instead of serving a different message under a recycled ROWID.
+struct ConversationWindowMember: Sendable, Equatable, Hashable {
+    let rowid: Int64
+    let guid: String?
+    let date: Int64?
+}
+
 struct ConversationWindowHit: Sendable, Equatable {
     let windowID: Int64
     let chatID: Int64
     let anchorRowID: Int64
     let memberRowIDs: [Int64]
+    /// Same rows as `memberRowIDs`, with their mirror-side identity.
+    /// An anchor-fallback entry (window_member rows missing) carries nil
+    /// identity — consumers treat that as unverifiable and drop the row.
+    let members: [ConversationWindowMember]
     let score: Double
 }
 
@@ -1115,11 +1130,14 @@ enum ConversationWindowIndex {
         }.prefix(max(1, limit))
         let memberMap = try members(for: selected.map(\.key), store: store)
         let hits = selected.map { id, value in
-            ConversationWindowHit(
+            let members = memberMap[id]
+                ?? [ConversationWindowMember(rowid: value.anchor, guid: nil, date: nil)]
+            return ConversationWindowHit(
                 windowID: id,
                 chatID: value.chatID,
                 anchorRowID: value.anchor,
-                memberRowIDs: memberMap[id] ?? [value.anchor],
+                memberRowIDs: members.map(\.rowid),
+                members: members,
                 score: value.score
             )
         }
@@ -1344,21 +1362,32 @@ enum ConversationWindowIndex {
     private static func members(
         for windowIDs: [Int64],
         store: IndexStore
-    ) throws -> [Int64: [Int64]] {
+    ) throws -> [Int64: [ConversationWindowMember]] {
         guard !windowIDs.isEmpty else { return [:] }
         let placeholders = Array(repeating: "?", count: windowIDs.count).joined(separator: ",")
         return try store.dbQueue.read { db in
+            // Join the mirror's identity columns IN THE NOMINATING READ —
+            // the (guid, date) pair rides with the membership so a mirror
+            // rebuilt a moment later cannot re-identify the nomination.
             let rows = try Row.fetchAll(db, sql: """
-                SELECT window_id, message_rowid
-                FROM window_member
-                WHERE window_id IN (\(placeholders))
-                ORDER BY window_id, ordinal
+                SELECT wm.window_id      AS window_id,
+                       wm.message_rowid  AS message_rowid,
+                       meta.guid         AS guid,
+                       meta.date         AS date
+                FROM window_member wm
+                LEFT JOIN message_meta meta ON meta.rowid = wm.message_rowid
+                WHERE wm.window_id IN (\(placeholders))
+                ORDER BY wm.window_id, wm.ordinal
             """, arguments: StatementArguments(windowIDs))
-            var output: [Int64: [Int64]] = [:]
+            var output: [Int64: [ConversationWindowMember]] = [:]
             for row in rows {
                 guard let windowID: Int64 = row["window_id"],
                       let messageID: Int64 = row["message_rowid"] else { continue }
-                output[windowID, default: []].append(messageID)
+                output[windowID, default: []].append(ConversationWindowMember(
+                    rowid: messageID,
+                    guid: row["guid"] as String?,
+                    date: row["date"] as Int64?
+                ))
             }
             return output
         }

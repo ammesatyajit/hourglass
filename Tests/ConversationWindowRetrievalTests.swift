@@ -1928,9 +1928,13 @@ final class ConversationWindowRetrievalTests: XCTestCase {
     }
 
     /// WAL checkpoint / VACUUM / a backup restore of IDENTICAL content all
-    /// re-home the same bytes to a new file identity. Content checkpoints
-    /// match, so the store must NOT invalidate — file identity is at most a
-    /// hint and is deliberately not consulted.
+    /// re-home the same bytes to a new file identity. Round 6 made the
+    /// identity stamp a SERVING gate (a cold swap must not serve before
+    /// verification), so freshness refuses until the next catch-up — but
+    /// that catch-up must prove the content identical through the full
+    /// ingestion-transform comparison and ADOPT the new identity in place:
+    /// no wipe, no re-ingest, and above all the dense-vector corpus (the
+    /// expensive part of any rebuild) survives untouched.
     func testIdenticalContentAtNewFileIdentityStaysVerified() throws {
         let (directory, sourceURL) = try makeSourceDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1968,13 +1972,20 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         XCTAssertNotEqual(inodeBefore, inodeAfter, "the file identity really did change")
 
         XCTAssertEqual(
-            try store.freshness(against: ChatDatabase(url: sourceURL)), .ready,
-            "identical content must stay verified across a file-identity change"
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .stale,
+            "an unverified file identity must refuse the mirror until catch-up adopts it"
         )
-        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+        XCTAssertEqual(
+            try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0,
+            "identical content adopts the new identity — no wipe, no re-ingest"
+        )
         XCTAssertEqual(
             try embedding(store: store, windowID: markerID), marker,
             "no rebuild may be triggered by a pure file-identity change"
+        )
+        XCTAssertEqual(
+            try store.freshness(against: ChatDatabase(url: sourceURL)), .ready,
+            "adoption re-arms the mirror for serving"
         )
     }
 
@@ -2421,6 +2432,186 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             "the wipe clears the flag atomically with the rebuild it satisfies"
         )
         XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+    }
+
+    /// Codex round-6 #4: a whole-file replacement WHILE THE APP WAS CLOSED
+    /// never fires any live displacement hook, and a restored pre-edit
+    /// backup can agree with the mirror on EVERY content probe — same max,
+    /// same endpoints, interior SAME-GUID body changed (sampling provably
+    /// cannot see it). The mirror is stamped with the FILE identity it was
+    /// built from; a handle opened on a different file must refuse serving
+    /// immediately, and the next catch-up must detect the content
+    /// divergence and rebuild.
+    func testColdLaunchFileSwapRefusesServingAndRebuilds() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+        try source.close()
+
+        // The swap, app "closed": a copy at a NEW inode whose only
+        // difference is one interior same-GUID body — the restored
+        // pre-edit backup shape.
+        let copyURL = directory.appending(path: "restored-backup.db")
+        try FileManager.default.copyItem(at: sourceURL, to: copyURL)
+        let copyQueue = try DatabaseQueue(path: copyURL.path)
+        try copyQueue.write { db in
+            try db.execute(
+                sql: "UPDATE message SET text = 'pre-edit interior body' WHERE ROWID = 3"
+            )
+        }
+        try copyQueue.close()
+        removeSourceFile(at: sourceURL)
+        try FileManager.default.moveItem(at: copyURL, to: sourceURL)
+
+        // "Next launch": a fresh handle on the swapped file.
+        let reopened = try ChatDatabase(url: sourceURL)
+        XCTAssertFalse(store.sourceFileIdentityMatches(reopened.openedFileIdentity))
+        XCTAssertEqual(
+            try store.freshness(against: reopened), .stale,
+            "serving must refuse the swapped file BEFORE any sync tick"
+        )
+
+        // Catch-up heals: the content comparison sees the interior body
+        // diverge, forces the full re-snapshot, and re-stamps the file.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try String.fetchOne(
+                    db, sql: "SELECT body FROM messages_fts WHERE rowid = 3"
+                )
+            },
+            "pre-edit interior body",
+            "the rebuild must re-snapshot the swapped file's actual content"
+        )
+        XCTAssertTrue(store.sourceFileIdentityMatches(reopened.openedFileIdentity))
+        XCTAssertEqual(try store.freshness(against: reopened), .ready)
+    }
+
+    /// Codex round-6 #4 (flag-write failure): if recording the rebuild
+    /// request on disk fails — another writer holding the mirror lock at
+    /// exactly the displacement moment — the request must survive in
+    /// memory, and freshness must honor it at SERVING time, not only at
+    /// the next sync tick.
+    func testARebuildRequestSurvivesAFailedDiskWrite() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        let chatDB = try ChatDatabase(url: sourceURL)
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready)
+
+        store.requestRebuild()
+        // Simulate the disk half having been lost: clear the persisted flag.
+        try store.setState(.rebuildRequested, value: "0")
+        XCTAssertTrue(
+            store.isRebuildRequested(),
+            "the in-memory shadow outlives the lost disk write"
+        )
+        XCTAssertEqual(
+            try store.freshness(against: chatDB), .stale,
+            "a pending request refuses the mirror at serving time"
+        )
+
+        XCTAssertEqual(
+            try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6,
+            "the surviving request must still force the full re-snapshot"
+        )
+        XCTAssertFalse(store.isRebuildRequested())
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready)
+    }
+
+    /// The query-time gate half of the file-identity binding: a mirror
+    /// stamped from another file must refuse to serve through this handle,
+    /// inside the serving transaction itself.
+    func testAttachedGateRefusesAMismatchedHandleIdentity() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<3 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        let indexPath = store.url.path
+        try chatDB.dbQueue.writeWithoutTransaction { db in
+            try db.execute(sql: "ATTACH DATABASE ? AS idx", arguments: [indexPath])
+            defer { try? db.execute(sql: "DETACH DATABASE idx") }
+            try db.inTransaction(.deferred) {
+                XCTAssertTrue(try IndexStore.verifyAttachedSourceIdentity(
+                    db, handleIdentity: chatDB.openedFileIdentity
+                ), "the matching handle serves")
+                XCTAssertFalse(try IndexStore.verifyAttachedSourceIdentity(
+                    db, handleIdentity: "999999:999999"
+                ), "a mirror stamped from another file must not serve here")
+                return .commit
+            }
+        }
+    }
+
+    /// Codex round-6 #1 (unscoped half): the hybrid pin must come from the
+    /// SAME mirror read that nominated the window — hits therefore carry
+    /// each member's (guid, date), and consumers never re-read identity
+    /// against a possibly-rebuilt mirror.
+    func testWindowHitsCarryMemberIdentityFromTheNominatingRead() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        let report = try ConversationWindowIndex.search(
+            semanticQuery: "alpha",
+            scope: ConversationWindowSearchScope(),
+            store: store,
+            encoder: TestEncoder()
+        )
+        guard let hit = report.hits.first else {
+            return XCTFail("expected a window hit over the alpha corpus")
+        }
+        XCTAssertEqual(hit.members.map(\.rowid), hit.memberRowIDs)
+        XCTAssertTrue(
+            hit.members.allSatisfy { $0.guid != nil && $0.date != nil },
+            "every nominated member must carry its identity: \(hit.members)"
+        )
     }
 
     /// Codex round-5 (round 4 #1): two NULL GUIDs prove nothing — a

@@ -23,12 +23,31 @@ extension MessageSearchTools {
         // so steady-state cost is one MAX(ROWID) lookup.
         guard let store = indexStore,
               (try? store.conversationWindowsAreReady()) == true,
+              // Provenance gates first: a pending rebuild request or a
+              // mirror stamped from a DIFFERENT file (cold-launch swap)
+              // disqualifies the window corpus no matter what the content
+              // probes say.
+              !store.isRebuildRequested(),
+              store.sourceFileIdentityMatches(chatDB.openedFileIdentity),
               (try? store.verifySourceIdentity(source: chatDB.dbQueue)) == true,
               !request.semanticQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
 
         let scopeResolution = try await resolveHybridScope(for: request)
         guard scopeResolution.isValid else {
+            return HybridMessageRetrievalOutcome(
+                candidates: [],
+                windowCount: 0,
+                exactCandidateCount: 0,
+                expandedCandidateCount: 0,
+                denseCandidateCount: 0
+            )
+        }
+        if let scopedIDs = scopeResolution.chatIDs, !scopedIDs.isEmpty,
+           scopeResolution.chatGUIDs?.isEmpty != false {
+            // Scoped, but no chat GUID was capturable (GUID-less chat
+            // rows): chat identity cannot be enforced at serve time, so
+            // fail CLOSED rather than admit candidates by recyclable ROWID.
             return HybridMessageRetrievalOutcome(
                 candidates: [],
                 windowCount: 0,
@@ -81,28 +100,22 @@ extension MessageSearchTools {
             if distinctHits.count == 12 { break }
         }
 
-        let allRowIDs = Array(Set(distinctHits.flatMap(\.memberRowIDs)))
-        let resultMap = try await materializeHybridResults(rowIDs: allRowIDs)
-
-        // Chat scope keys on the chats' GUIDs, captured when the user's
-        // words were resolved — numeric chat ROWIDs are allocation-order
-        // artifacts, and a database restored between resolution and
-        // materialization can hand the same ROWID to a DIFFERENT chat.
-        // A scoped Ask must never leak that chat's messages.
-        var allowedChatGUIDs: Set<String>?
-        if let chatIDs = scopeResolution.chatIDs, !chatIDs.isEmpty {
-            let chatDB = self.chatDB
-            allowedChatGUIDs = try? await Task.detached(priority: .userInitiated) {
-                let placeholders = Array(repeating: "?", count: chatIDs.count)
-                    .joined(separator: ",")
-                return try chatDB.dbQueue.read { db in
-                    Set(try String.fetchAll(db, sql: """
-                        SELECT guid FROM chat
-                        WHERE ROWID IN (\(placeholders)) AND guid IS NOT NULL
-                        """, arguments: StatementArguments(chatIDs)))
-                }
-            }.value
+        var nominatedMembers: [Int64: ConversationWindowMember] = [:]
+        for hit in distinctHits {
+            for member in hit.members where nominatedMembers[member.rowid] == nil {
+                nominatedMembers[member.rowid] = member
+            }
         }
+        let resultMap = try await materializeHybridResults(
+            members: Array(nominatedMembers.values)
+        )
+
+        // Chat scope keys on the chats' GUIDs, captured in the SAME reads
+        // that resolved the user's words — numeric chat ROWIDs are
+        // allocation-order artifacts, and a database restored between
+        // resolution and materialization can hand the same ROWID to a
+        // DIFFERENT chat. A scoped Ask must never leak that chat's messages.
+        let allowedChatGUIDs = scopeResolution.chatGUIDs
         let queryVector = encoder.vector(for: request.semanticQuery)
         let queryTerms = Set(AppleWordSemanticEncoder.contentTokens(in: request.semanticQuery))
         let expandedTerms = Set(report.expandedTerms).subtracting(queryTerms)
@@ -116,32 +129,29 @@ extension MessageSearchTools {
         var rankedWindows: [RankedWindow] = []
         rankedWindows.reserveCapacity(distinctHits.count)
 
-        let allowedChatIDs = scopeResolution.chatIDs.map(Set.init)
         for hit in distinctHits {
             // One membership per nominated message. Chat scope is
-            // RE-VALIDATED against the materialized SOURCE row — ROWID and
-            // GUID both — not trusted from the window's mirror-side chat:
-            // the mirror only nominates, and a row re-homed (or resolved
-            // under a mirror/database replaced between nomination and
-            // materialization) must not leak another chat's message into a
-            // scoped Ask.
+            // RE-VALIDATED against the materialized SOURCE row's chat GUID
+            // — never a numeric ROWID, which a restored database can hand
+            // to a different chat. Unscoped asks preserve the NOMINATING
+            // chat: a dual-homed message (several chat_message_join rows)
+            // must be presented in the chat whose window earned the hit,
+            // not whichever membership happened to materialize first —
+            // mixing memberships stitched a Third-Chat hero onto a
+            // Test-Group reply in Codex's round-6 repro.
             var window = hit.memberRowIDs.compactMap { rowID -> MessageSearch.Result? in
                 guard let memberships = resultMap[rowID], !memberships.isEmpty else {
                     return nil
                 }
-                guard let allowedChatIDs else {
-                    // Unscoped ask: any membership represents the message.
-                    return memberships.first
+                guard let allowedGUIDs = allowedChatGUIDs else {
+                    // Unscoped ask: prefer the nominating chat's
+                    // membership; fall back to the first only when the row
+                    // no longer joins that chat (re-homed since indexing).
+                    return memberships.first {
+                        $0.message.chatRowID == hit.chatID
+                    } ?? memberships.first
                 }
                 return memberships.first { candidate in
-                    guard allowedChatIDs.contains(candidate.message.chatRowID) else {
-                        return false
-                    }
-                    guard let allowedGUIDs = allowedChatGUIDs else {
-                        // GUID capture failed (shouldn't happen) — the
-                        // ROWID check above is the degraded fallback.
-                        return true
-                    }
                     guard let guid = candidate.chatGUID else { return false }
                     return allowedGUIDs.contains(guid)
                 }
@@ -258,6 +268,12 @@ extension MessageSearchTools {
 
     private struct HybridScopeResolution: Sendable {
         let chatIDs: [Int64]?
+        /// GUIDs of the scoped chats, captured AT RESOLUTION TIME, in the
+        /// same reads that resolved the user's words to chats. Chat ROWIDs
+        /// are allocation-order artifacts a restored database can hand to
+        /// a DIFFERENT chat; candidates are admitted by GUID. `nil` when
+        /// the request is unscoped.
+        let chatGUIDs: Set<String>?
         let fromMe: Bool?
         let senderHandleIDs: [Int64]
         let senderRawHandles: Set<String>
@@ -267,56 +283,66 @@ extension MessageSearchTools {
     private func resolveHybridScope(
         for request: HybridMessageRetrievalRequest
     ) async throws -> HybridScopeResolution {
-        var scopedChatIDs: Set<Int64>?
+        // id → guid: chat IDENTITY rides along from the moment the user's
+        // words are resolved.
+        var scopedChats: [Int64: String?]?
+
+        func invalid() -> HybridScopeResolution {
+            HybridScopeResolution(
+                chatIDs: [], chatGUIDs: [], fromMe: nil,
+                senderHandleIDs: [], senderRawHandles: [], isValid: false
+            )
+        }
+        func resolution(
+            fromMe: Bool?,
+            senderHandleIDs: [Int64],
+            senderRawHandles: Set<String>,
+            isValid: Bool
+        ) -> HybridScopeResolution {
+            HybridScopeResolution(
+                chatIDs: scopedChats.map { Array($0.keys) },
+                chatGUIDs: scopedChats.map { Set($0.values.compactMap { $0 }) },
+                fromMe: fromMe,
+                senderHandleIDs: senderHandleIDs,
+                senderRawHandles: senderRawHandles,
+                isValid: isValid
+            )
+        }
 
         if let person = request.withPerson, !person.isEmpty {
             guard let resolved = try await resolveScopedPersonChat(named: person) else {
-                return HybridScopeResolution(
-                    chatIDs: [], fromMe: nil, senderHandleIDs: [],
-                    senderRawHandles: [], isValid: false
-                )
+                return invalid()
             }
-            scopedChatIDs = Set(resolved.chatRowIDs)
+            scopedChats = try await chatGUIDs(forChatIDs: resolved.chatRowIDs)
         }
 
         if let chat = request.chat, !chat.isEmpty {
-            let chatIDs = Set(try await resolveHybridChatIDs(named: chat))
-            if let existing = scopedChatIDs { scopedChatIDs = existing.intersection(chatIDs) }
-            else { scopedChatIDs = chatIDs }
-            if scopedChatIDs?.isEmpty == true {
-                return HybridScopeResolution(
-                    chatIDs: [], fromMe: nil, senderHandleIDs: [],
-                    senderRawHandles: [], isValid: false
-                )
+            let chats = try await resolveHybridChats(named: chat)
+            if let existing = scopedChats {
+                scopedChats = existing.filter { chats.keys.contains($0.key) }
+            } else {
+                scopedChats = chats
             }
+            if scopedChats?.isEmpty == true { return invalid() }
         }
 
         guard let sender = request.fromSender, !sender.isEmpty else {
-            return HybridScopeResolution(
-                chatIDs: scopedChatIDs.map(Array.init),
-                fromMe: nil,
-                senderHandleIDs: [],
-                senderRawHandles: [],
+            return resolution(
+                fromMe: nil, senderHandleIDs: [], senderRawHandles: [],
                 isValid: true
             )
         }
         if sender.caseInsensitiveCompare("me") == .orderedSame {
-            return HybridScopeResolution(
-                chatIDs: scopedChatIDs.map(Array.init),
-                fromMe: true,
-                senderHandleIDs: [],
-                senderRawHandles: [],
+            return resolution(
+                fromMe: true, senderHandleIDs: [], senderRawHandles: [],
                 isValid: true
             )
         }
 
         let rawHandles = MessageSearch.resolveHandles(forFilter: sender, contacts: instr.contacts)
         guard !rawHandles.isEmpty else {
-            return HybridScopeResolution(
-                chatIDs: scopedChatIDs.map(Array.init),
-                fromMe: false,
-                senderHandleIDs: [],
-                senderRawHandles: [],
+            return resolution(
+                fromMe: false, senderHandleIDs: [], senderRawHandles: [],
                 isValid: false
             )
         }
@@ -329,24 +355,22 @@ extension MessageSearchTools {
             )
         }
         guard !handleIDs.isEmpty else {
-            return HybridScopeResolution(
-                chatIDs: scopedChatIDs.map(Array.init),
-                fromMe: false,
-                senderHandleIDs: [],
-                senderRawHandles: Set(rawHandles),
-                isValid: false
+            return resolution(
+                fromMe: false, senderHandleIDs: [],
+                senderRawHandles: Set(rawHandles), isValid: false
             )
         }
-        return HybridScopeResolution(
-            chatIDs: scopedChatIDs.map(Array.init),
-            fromMe: false,
-            senderHandleIDs: handleIDs,
-            senderRawHandles: Set(rawHandles),
-            isValid: true
+        return resolution(
+            fromMe: false, senderHandleIDs: handleIDs,
+            senderRawHandles: Set(rawHandles), isValid: true
         )
     }
 
-    private func resolveHybridChatIDs(named name: String) async throws -> [Int64] {
+    /// Resolve a chat name/handle filter to ROWID → GUID in ONE query —
+    /// the GUID is the chat's identity and is captured in the same read
+    /// that matched the user's words, so no later database swap can
+    /// repoint the scope.
+    private func resolveHybridChats(named name: String) async throws -> [Int64: String?] {
         let rawHandles = MessageSearch.resolveHandles(forFilter: name, contacts: instr.contacts)
         let chatDB = self.chatDB
         return try await chatDB.dbQueue.read { db in
@@ -363,11 +387,38 @@ extension MessageSearchTools {
                 """)
                 args.append(contentsOf: rawHandles)
             }
-            return try Int64.fetchAll(db, sql: """
-                SELECT DISTINCT ch.ROWID
+            var map: [Int64: String?] = [:]
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT DISTINCT ch.ROWID AS rowid, ch.guid AS guid
                 FROM chat ch
                 WHERE \(clauses.joined(separator: " OR "))
             """, arguments: StatementArguments(args))
+            for row in rows {
+                guard let id = row["rowid"] as Int64? else { continue }
+                map[id] = row["guid"] as String?
+            }
+            return map
+        }
+    }
+
+    /// ROWID → GUID for already-resolved chat IDs (the scoped-person path
+    /// resolves to ROWIDs through the protocol; identity is attached here,
+    /// still at resolution time, before any window search runs).
+    private func chatGUIDs(forChatIDs ids: [Int64]) async throws -> [Int64: String?] {
+        guard !ids.isEmpty else { return [:] }
+        let chatDB = self.chatDB
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        return try await chatDB.dbQueue.read { db in
+            var map: [Int64: String?] = [:]
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT ROWID AS rowid, guid AS guid FROM chat
+                WHERE ROWID IN (\(placeholders))
+            """, arguments: StatementArguments(ids))
+            for row in rows {
+                guard let id = row["rowid"] as Int64? else { continue }
+                map[id] = row["guid"] as String?
+            }
+            return map
         }
     }
 
@@ -377,44 +428,35 @@ extension MessageSearchTools {
     /// the duplicate key before any scope logic ran. The caller selects
     /// the membership that satisfies the request's scope.
     private func materializeHybridResults(
-        rowIDs: [Int64]
+        members: [ConversationWindowMember]
     ) async throws -> [Int64: [MessageSearch.Result]] {
-        guard !rowIDs.isEmpty else { return [:] }
-        let chatDB = self.chatDB
-        let contacts = instr.contacts
-        // GUID pinning (Codex round 3 #5): the hybrid identity check and
-        // this materialization are separate reads — a restore can land
-        // between them, and the saved ROWIDs would then resolve to a
-        // DIFFERENT database's rows (old window nominates rowid N, new
-        // source serves whatever now lives at N, under its new chat). Pin
-        // each nomination to the mirror's expected GUID and drop any source
-        // row that no longer IS that message. The mirror only NOMINATES;
-        // everything served (body, chat, sender) comes from the source row
-        // that proved its identity.
+        // GUID pinning (Codex rounds 3 and 6): the expected identity is NOT
+        // re-read here — it was captured in the SAME mirror read that
+        // nominated the windows, so a mirror rebuilt (or a source restored)
+        // between nomination and this materialization cannot re-identify
+        // the nomination. A member with no captured identity (anchor
+        // fallback, GUID-less and date-less) is unverifiable and dropped.
+        // The mirror only NOMINATES; everything served (body, chat,
+        // sender) comes from the source row that proved its identity.
         struct ExpectedIdentity {
             let guid: String?
             let rawDate: Int64?
         }
-        let expectedIdentities: [Int64: ExpectedIdentity] = try await {
-            guard let store = indexStore else { return [:] }
-            let placeholders = Array(repeating: "?", count: rowIDs.count).joined(separator: ",")
-            return try store.dbQueue.read { db in
-                var map: [Int64: ExpectedIdentity] = [:]
-                let rows = try Row.fetchAll(db, sql: """
-                    SELECT rowid, guid, date FROM message_meta
-                    WHERE rowid IN (\(placeholders))
-                    """, arguments: StatementArguments(rowIDs))
-                for row in rows {
-                    if let rowid: Int64 = row["rowid"] {
-                        map[rowid] = ExpectedIdentity(
-                            guid: row["guid"] as String?,
-                            rawDate: row["date"] as Int64?
-                        )
-                    }
-                }
-                return map
+        var identityByRow: [Int64: ExpectedIdentity] = [:]
+        for member in members where member.guid != nil || member.date != nil {
+            if identityByRow[member.rowid] == nil {
+                identityByRow[member.rowid] = ExpectedIdentity(
+                    guid: member.guid, rawDate: member.date
+                )
             }
-        }()
+        }
+        let rowIDs = Array(identityByRow.keys)
+        guard !rowIDs.isEmpty else { return [:] }
+        // Immutable binding — the detached materialization closure captures
+        // it, and a captured `var` is not Sendable.
+        let expectedIdentities = identityByRow
+        let chatDB = self.chatDB
+        let contacts = instr.contacts
         return try await Task.detached(priority: .userInitiated) {
             let placeholders = Array(repeating: "?", count: rowIDs.count).joined(separator: ",")
             var results: [MessageSearch.Result] = try chatDB.dbQueue.read { db in

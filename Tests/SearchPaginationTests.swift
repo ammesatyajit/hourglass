@@ -76,6 +76,8 @@ private func makePaginationFixtureDB(
                 handle_id INTEGER,
                 is_from_me INTEGER NOT NULL DEFAULT 0,
                 date INTEGER,
+                date_edited INTEGER NOT NULL DEFAULT 0,
+                date_retracted INTEGER NOT NULL DEFAULT 0,
                 associated_message_type INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
@@ -112,6 +114,19 @@ private func makePaginationFixtureDB(
     }
     try dq.close()
     return url
+}
+
+/// Synchronous writer for mid-test fixture mutation — top-level and
+/// nonisolated for the same reason as `makePaginationFixtureDB`: inside a
+/// `@MainActor` async test, `DatabaseQueue.write` resolves to GRDB's async
+/// overload whose Sendable closure can't capture test state.
+private func mutatePaginationFixtureDB(
+    at url: URL,
+    _ body: (Database) throws -> Void
+) throws {
+    let dq = try DatabaseQueue(path: url.path)
+    try dq.write(body)
+    try dq.close()
 }
 
 final class SearchPaginationTests: XCTestCase {
@@ -408,5 +423,169 @@ final class SearchViewModelPaginationTests: XCTestCase {
         await runToExhaustion(vm)
         let sharedDesc = (1000..<1501).map(Int64.init).reversed()
         assertFullCoverage(vm, expectedIDs: [900_000] + sharedDesc + [50])
+    }
+}
+
+// MARK: - Traversed-interval continuity (Codex round 6, 2026-12-10)
+//
+// THE GAP: the per-row `(ROWID, guid)` displayed-set check proves every
+// displayed row still EXISTS — it cannot see changes to QUERY MEMBERSHIP
+// inside the already-traversed interval. Codex's repros: a backup restore
+// adds matches BEHIND an ascending cursor (both engines stopped at
+// 505/510); an Apple edit-window edit removes one match and adds another
+// while every (ROWID, guid) survives (510/509 with hits from two
+// histories); a re-homed row keeps its stale chat label on screen.
+//
+// THE FIX under test: an interval checksum over the displayed date span —
+// COUNT + SUM(ROWID) (adds/removes), MAX(date_edited)/MAX(date_retracted)
+// (Messages-shaped edits), SUM(ROWID * chat_id) (re-homes) — recorded with
+// page one and re-verified before every append; any change restarts the
+// query from page one instead of extending a list from a dead history.
+@MainActor
+final class TraversedIntervalContinuityTests: XCTestCase {
+
+    private static let hourNS: Int64 = 3_600_000_000_000
+    private static let baseRaw: Int64 = 790_000_000_000_000_000
+
+    /// cap + 10 matches at DISTINCT ascending hourly timestamps.
+    private func makeFixtureURL(extraMatches: Int = 10) throws -> URL {
+        var rows: [(rowid: Int64, rawDate: Int64, text: String)] = []
+        let total = SearchViewModel.liveResultCap + extraMatches
+        for i in 0..<total {
+            rows.append((Int64(100 + i),
+                         Self.baseRaw + Int64(i) * Self.hourNS,
+                         "cactus row \(i)"))
+        }
+        return try makePaginationFixtureDB(rows: rows)
+    }
+
+    private func makeViewModel(url: URL, sortDescending: Bool) throws -> SearchViewModel {
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(try ChatDatabase(url: url))
+        vm.sortDescending = sortDescending
+        vm.query = "cactus"
+        return vm
+    }
+
+    private func drain(_ vm: SearchViewModel) async {
+        var safety = 0
+        while vm.canLoadOlder, safety < 8 {
+            await vm.loadOlderResults()
+            safety += 1
+        }
+    }
+
+    /// Restore-behind-the-cursor: rows matching the query appear at dates
+    /// INSIDE the traversed interval after page one. The strict keyset
+    /// cursor can never revisit them; without the interval check both
+    /// engines terminate short (Codex's 505/510). The checksum must force
+    /// a restart that picks them up.
+    func testRestoreBehindAnAscendingCursorRestartsInsteadOfUndercounting() async throws {
+        let url = try makeFixtureURL()
+        let vm = try makeViewModel(url: url, sortDescending: false)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        XCTAssertTrue(vm.canLoadOlder)
+
+        // "Restore": five matches reappear at early dates, behind the
+        // ascending cursor, with fresh ROWIDs (AUTOINCREMENT semantics).
+        let base = Self.baseRaw
+        let hour = Self.hourNS
+        try mutatePaginationFixtureDB(at: url) { db in
+            for i in 0..<5 as Range<Int64> {
+                try db.execute(sql: """
+                    INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                    VALUES (?, ?, ?, 1, 0, ?)
+                    """, arguments: [
+                        2000 + i, "RESTORED-\(i)", "cactus restored \(i)",
+                        base + (i * 2 + 1) * (hour / 16),
+                    ])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, ?)",
+                    arguments: [2000 + i]
+                )
+            }
+        }
+
+        await drain(vm)
+        let got = vm.results.map(\.message.id)
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 15,
+                       "all 510 originals plus the 5 restored matches — not 505/510")
+        XCTAssertTrue((2000..<2005).allSatisfy { got.contains(Int64($0)) },
+                      "the restored rows behind the cursor are reachable after the restart")
+        XCTAssertEqual(Set(got).count, got.count, "no duplicates across the restart")
+    }
+
+    /// Messages-shaped edit: the body changes so the row LEAVES the query,
+    /// `date_edited` is stamped (as Messages.app does), every (ROWID, guid)
+    /// survives. The next append must restart, not extend a list that
+    /// mixes pre- and post-edit history.
+    func testEditWindowEditTriggersARestartNotASplice() async throws {
+        let url = try makeFixtureURL()
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        let editedID = vm.results[10].message.id
+
+        let editStamp = Self.baseRaw
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'succulent (edited away)', date_edited = ?
+                WHERE ROWID = ?
+                """, arguments: [editStamp, editedID])
+        }
+
+        await drain(vm)
+        let got = vm.results.map(\.message.id)
+        XCTAssertFalse(got.contains(editedID),
+                       "a row edited out of the query must leave the list on restart")
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 9,
+                       "509 true matches — never 510 hits from two histories")
+    }
+
+    /// Re-home: a displayed row moves to another chat. Row existence and
+    /// GUID are untouched — only the chat-weighted checksum term sees it.
+    /// The restart must also refresh the displayed chat label.
+    func testRehomedDisplayedRowRestartsAndRefreshesItsChat() async throws {
+        let url = try makeFixtureURL()
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        let movedID = vm.results[3].message.id
+        XCTAssertEqual(
+            vm.results.first { $0.message.id == movedID }?.message.chatRowID, 1
+        )
+
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                INSERT INTO chat (ROWID, guid, style, display_name)
+                VALUES (2, 'iMessage;+;rehome-target', 43, 'Moved Here');
+                """)
+            try db.execute(
+                sql: "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (2, 1)"
+            )
+            try db.execute(
+                sql: "UPDATE chat_message_join SET chat_id = 2 WHERE message_id = ?",
+                arguments: [movedID]
+            )
+        }
+
+        await drain(vm)
+        XCTAssertEqual(
+            vm.results.first { $0.message.id == movedID }?.message.chatRowID, 2,
+            "after the restart the row is served under its REAL chat, not a stale label"
+        )
+        XCTAssertEqual(vm.results.map(\.message.id).count,
+                       Set(vm.results.map(\.message.id)).count)
+    }
+
+    /// Ordinary appends over an untouched source must pay the checksum and
+    /// still page to exhaustion — the detector must not false-positive.
+    func testQuietSourcePagesToExhaustionThroughTheChecksum() async throws {
+        let url = try makeFixtureURL()
+        let vm = try makeViewModel(url: url, sortDescending: false)
+        await vm.search()
+        await drain(vm)
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap + 10)
+        XCTAssertFalse(vm.canLoadOlder)
     }
 }

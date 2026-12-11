@@ -60,6 +60,15 @@ public final class ChatDatabase: @unchecked Sendable {
     /// detects that displacement (`isDisplaced`).
     private let openedIdentity: (device: UInt64, inode: UInt64)?
 
+    /// `"<device>:<inode>"` of the file THIS handle opened, in the same
+    /// format `IndexBuilder.sourceFileIdentity(of:)` stamps into the
+    /// mirror. Consumers compare the two to notice that the mirror was
+    /// built from a different file than the one being served — including
+    /// replacements that happened while the app was not running.
+    public var openedFileIdentity: String? {
+        openedIdentity.map { "\($0.device):\($0.inode)" }
+    }
+
     /// Default location of the user's chat.db.
     public static var defaultURL: URL {
         // TEST/BENCH SEAM (read-only): allow pointing the app at a copy of

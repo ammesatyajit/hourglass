@@ -317,6 +317,7 @@ public struct FTSSearcher: Sendable {
         if let candidateLimit { args.append(candidateLimit) }
 
         let indexPath = store.url.path
+        let handleIdentity = chatDB.openedFileIdentity
         var mirrorTrusted = true
         var rows: [Row] = []
         var snapshotHandles: [Int64: [Handle]] = [:]
@@ -336,7 +337,9 @@ public struct FTSSearcher: Sendable {
                 // must stay OUTSIDE the transaction (SQLite forbids them
                 // inside one).
                 try db.inTransaction(.deferred) {
-                    guard try IndexStore.verifyAttachedSourceIdentity(db) else {
+                    guard try IndexStore.verifyAttachedSourceIdentity(
+                        db, handleIdentity: handleIdentity
+                    ) else {
                         mirrorTrusted = false
                         return .commit
                     }
@@ -662,6 +665,7 @@ public struct FTSSearcher: Sendable {
         args.append(contentsOf: reactionsArgs)
 
         let indexPath = store.url.path
+        let handleIdentity = chatDB.openedFileIdentity
         do {
             return try chatDB.dbQueue.writeWithoutTransaction { db in
                 try db.execute(sql: "ATTACH DATABASE ? AS idx", arguments: [indexPath])
@@ -673,7 +677,9 @@ public struct FTSSearcher: Sendable {
                 // path".
                 var count: Int?
                 try db.inTransaction(.deferred) {
-                    guard try IndexStore.verifyAttachedSourceIdentity(db) else {
+                    guard try IndexStore.verifyAttachedSourceIdentity(
+                        db, handleIdentity: handleIdentity
+                    ) else {
                         count = nil
                         return .commit
                     }
