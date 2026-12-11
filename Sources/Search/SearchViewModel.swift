@@ -248,69 +248,83 @@ public final class SearchViewModel {
     /// holds, with pages from two histories. Chunked `(ROWID, guid)`
     /// VALUES join against the message PK: ~500 point lookups per loaded
     /// page, well under a millisecond, paid once per append.
-    private func displayedRowsStillCurrent() -> Bool {
-        guard let db = database else { return false }
-        let pairs = results.map { ($0.message.id, $0.message.guid) }
-        guard !pairs.isEmpty else { return true }
-        let chunkSize = 400   // 2 binds per row; stay far below variable limits
+    /// One displayed row's identity AND placement, as the UI shows it.
+    /// Verified inside the page-serving snapshot before every append.
+    private struct DisplayedRowKey: Sendable {
+        let rowid: Int64
+        let guid: String?
+        let chatRowID: Int64
+    }
+
+    /// Whether every displayed row still exists with the same GUID AND is
+    /// still a MEMBER of the chat it is displayed under. Existence alone
+    /// missed re-homes entirely, and the chat-weighted checksum term has
+    /// additive collisions an ordinary pair of re-homes can hit (Codex
+    /// round 9: moving 477+480 one way and 478+479 the other preserved the
+    /// sum). Runs INSIDE the serving snapshot via the engines' probe —
+    /// checked in any later read, two successive renames could sandwich
+    /// the page fetch and bless rows labeled from a state that no longer
+    /// exists.
+    private nonisolated static func displayedRowsCurrent(
+        in d: Database,
+        expected: [DisplayedRowKey]
+    ) -> Bool {
+        guard !expected.isEmpty else { return true }
+        let chunkSize = 300   // 3 binds per row; stay far below variable limits
         var index = 0
-        while index < pairs.count {
-            let chunk = Array(pairs[index ..< min(index + chunkSize, pairs.count)])
+        while index < expected.count {
+            let chunk = Array(expected[index ..< min(index + chunkSize, expected.count)])
             index += chunkSize
-            let values = Array(repeating: "(?, ?)", count: chunk.count)
+            let values = Array(repeating: "(?, ?, ?)", count: chunk.count)
                 .joined(separator: ",")
             var arguments: [DatabaseValueConvertible?] = []
-            arguments.reserveCapacity(chunk.count * 2)
-            for (rowid, guid) in chunk {
-                arguments.append(rowid)
-                arguments.append(guid)
+            arguments.reserveCapacity(chunk.count * 3)
+            for key in chunk {
+                arguments.append(key.rowid)
+                arguments.append(key.guid)
+                arguments.append(key.chatRowID)
             }
-            let matched: Int? = (try? db.dbQueue.read { d in
-                try Int.fetchOne(d, sql: """
-                    WITH expected(rowid, guid) AS (VALUES \(values))
-                    SELECT COUNT(*) FROM expected e
-                    JOIN message m ON m.ROWID = e.rowid AND m.guid IS e.guid
-                    """, arguments: StatementArguments(arguments))
-            }) ?? nil
+            // DISTINCT: chat_message_join can carry duplicate join rows —
+            // a plain COUNT could let one row's fanout mask another row's
+            // absence.
+            let matched: Int? = try? Int.fetchOne(d, sql: """
+                WITH expected(rowid, guid, chat) AS (VALUES \(values))
+                SELECT COUNT(DISTINCT e.rowid) FROM expected e
+                JOIN message m ON m.ROWID = e.rowid AND m.guid IS e.guid
+                JOIN chat_message_join c
+                    ON c.message_id = e.rowid AND c.chat_id = e.chat
+                """, arguments: StatementArguments(arguments))
             guard matched == chunk.count else { return false }
         }
         return true
     }
 
     /// Exact point check of every DISPLAYED chat's group label against the
-    /// live `chat.display_name`. This replaced a checksum hash term: any
-    /// cheap additive hash has collisions an ordinary rename can hit
-    /// (Codex round 8 renamed 'Old Name' → 'Old Game' — same length, same
-    /// first character), while the displayed-chat set is tiny, so the
-    /// exact comparison costs a handful of point lookups. NULL and ''
-    /// both mean "no group name" (1:1 labels come from contacts, not from
+    /// live `chat.display_name`, inside the SAME snapshot that supplies
+    /// the page. This replaced a checksum hash term (any cheap additive
+    /// hash has collisions an ordinary rename can hit — 'Old Name' →
+    /// 'Old Game'), and it must share the page's snapshot: checked in a
+    /// later read, rename A→B→A around the page fetch produced a list
+    /// labeled under two names at once (Codex round 9). NULL and '' both
+    /// mean "no group name" (1:1 labels come from contacts, not
     /// `display_name`, and are out of scope here).
-    private func displayedChatLabelsCurrent() -> Bool {
-        guard let db = database else { return false }
-        var expected: [Int64: String] = [:]
-        for r in results {
-            let chatID = r.message.chatRowID
-            if expected[chatID] == nil {
-                expected[chatID] = r.message.chatDisplayName ?? ""
-            }
-        }
+    private nonisolated static func displayedLabelsCurrent(
+        in d: Database,
+        expected: [Int64: String]
+    ) -> Bool {
         guard !expected.isEmpty else { return true }
         let ids = Array(expected.keys)
         let placeholders = Array(repeating: "?", count: ids.count)
             .joined(separator: ",")
-        let live: [Int64: String]? = (try? db.dbQueue.read { d in
-            let rows = try Row.fetchAll(d, sql: """
-                SELECT ROWID AS rowid, display_name AS name
-                FROM chat WHERE ROWID IN (\(placeholders))
-                """, arguments: StatementArguments(ids))
-            var out: [Int64: String] = [:]
-            for row in rows {
-                guard let rowid: Int64 = row["rowid"] else { continue }
-                out[rowid] = (row["name"] as String?) ?? ""
-            }
-            return out
-        }) ?? nil
-        guard let live else { return false }
+        guard let rows = try? Row.fetchAll(d, sql: """
+            SELECT ROWID AS rowid, display_name AS name
+            FROM chat WHERE ROWID IN (\(placeholders))
+            """, arguments: StatementArguments(ids)) else { return false }
+        var live: [Int64: String] = [:]
+        for row in rows {
+            guard let rowid: Int64 = row["rowid"] else { continue }
+            live[rowid] = (row["name"] as String?) ?? ""
+        }
         for (chatID, name) in expected {
             // A displayed chat that vanished outright is a bigger change
             // than a rename — same verdict.
@@ -335,9 +349,12 @@ public final class SearchViewModel {
         var rowSum: Int64 = 0
         var editCount: Int64 = 0
         var editModSum: Int64 = 0
+        var editMod2Sum: Int64 = 0
         var retractCount: Int64 = 0
         var retractModSum: Int64 = 0
+        var retractMod2Sum: Int64 = 0
         var homeSum: Int64 = 0
+        var homeProd: Int64 = 0
 
         /// Every term is a COUNT/SUM, so checksums over DISJOINT date
         /// ranges add — appends extend the recorded interval by verifying
@@ -349,9 +366,12 @@ public final class SearchViewModel {
                 rowSum: a.rowSum &+ b.rowSum,
                 editCount: a.editCount &+ b.editCount,
                 editModSum: a.editModSum &+ b.editModSum,
+                editMod2Sum: a.editMod2Sum &+ b.editMod2Sum,
                 retractCount: a.retractCount &+ b.retractCount,
                 retractModSum: a.retractModSum &+ b.retractModSum,
-                homeSum: a.homeSum &+ b.homeSum
+                retractMod2Sum: a.retractMod2Sum &+ b.retractMod2Sum,
+                homeSum: a.homeSum &+ b.homeSum,
+                homeProd: a.homeProd &+ b.homeProd
             )
         }
     }
@@ -417,7 +437,8 @@ public final class SearchViewModel {
     ///     sum collided on exactly that — Codex round 8; the mod keeps the
     ///     sum far from Int64 overflow while every nanosecond change
     ///     moves it);
-    ///   - homeSum (ROWID × chat): re-homes.
+    ///   - homeSum (ROWID × chat) + homeProd (ROWID² × chat): re-homes,
+    ///     including pairs of re-homes whose linear ROWID sums cancel.
     /// Group-rename detection is NOT a checksum term: displayed chat
     /// labels are point-checked exactly at append time (same-length
     /// same-first-char renames beat any cheap hash — Codex round 8).
@@ -439,14 +460,24 @@ public final class SearchViewModel {
         editColumns: (edited: Bool, retracted: Bool)
     ) -> IntervalChecksum? {
         guard loRaw <= hiRaw else { return IntervalChecksum() }
+        // TWO coprime moduli per stamp sum: a single modulus has a blind
+        // spot an ordinary re-edit can hit (one row's stamp advancing by
+        // exactly the modulus preserves the sum — Codex round 9 noted
+        // 1,000,000,007 ns ≈ a 1-second-later re-edit). Fooling both at
+        // once requires the stamp delta to be a multiple of their product
+        // (~10^18 ns ≈ 31 years), outside any realistic write.
         let editN = editColumns.edited
             ? "COUNT(CASE WHEN m.date_edited <> 0 THEN 1 END)" : "0"
         let editS = editColumns.edited
             ? "COALESCE(SUM(m.date_edited % 1000000007), 0)" : "0"
+        let editS2 = editColumns.edited
+            ? "COALESCE(SUM(m.date_edited % 998244353), 0)" : "0"
         let retractN = editColumns.retracted
             ? "COUNT(CASE WHEN m.date_retracted <> 0 THEN 1 END)" : "0"
         let retractS = editColumns.retracted
             ? "COALESCE(SUM(m.date_retracted % 1000000007), 0)" : "0"
+        let retractS2 = editColumns.retracted
+            ? "COALESCE(SUM(m.date_retracted % 998244353), 0)" : "0"
         // Legacy (pre-10.13) rows store `date` in SECONDS since 2001. A
         // seconds row s belongs to the nano interval iff s*1e9 does, i.e.
         // s ∈ [⌈loRaw/1e9⌉, ⌊hiRaw/1e9⌋] — ceil/floor EXACTLY, so adjacent
@@ -455,15 +486,27 @@ public final class SearchViewModel {
         // row and fake a restart).
         let loSec = (loRaw + 999_999_999) / 1_000_000_000
         let hiSec = hiRaw / 1_000_000_000
+        // homeProd is QUADRATIC in ROWID (ROWID² × chat, double-modded to
+        // stay far from overflow): the linear ROWID × chat sum alone has
+        // additive collisions two ordinary re-homes can hit — moving rows
+        // 477+480 one way and 478+479 the other preserves the sum (Codex
+        // round 9). Preserving both the linear and the quadratic term
+        // requires the swapped ROWID multisets to be equal, i.e. no swap
+        // at all.
         guard let row = try? Row.fetchOne(d, sql: """
             SELECT COUNT(*)                        AS n,
                    COALESCE(SUM(m.ROWID), 0)       AS rowsum,
                    \(editN)                        AS editn,
                    \(editS)                        AS editsum,
+                   \(editS2)                       AS editsum2,
                    \(retractN)                     AS retractn,
                    \(retractS)                     AS retractsum,
+                   \(retractS2)                    AS retractsum2,
                    COALESCE(SUM(m.ROWID * COALESCE(cmj.chat_id, 0)), 0)
-                                                   AS homesum
+                                                   AS homesum,
+                   COALESCE(SUM(((((m.ROWID % 1000003) * (m.ROWID % 1000003)) % 1000000007)
+                                 * (COALESCE(cmj.chat_id, 0) % 65521)) % 1000000007), 0)
+                                                   AS homeprod
             FROM message m
             LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
             WHERE (m.date > 1000000000000 AND m.date >= ? AND m.date <= ?)
@@ -474,9 +517,12 @@ public final class SearchViewModel {
             rowSum: (row["rowsum"] as Int64?) ?? 0,
             editCount: (row["editn"] as Int64?) ?? 0,
             editModSum: (row["editsum"] as Int64?) ?? 0,
+            editMod2Sum: (row["editsum2"] as Int64?) ?? 0,
             retractCount: (row["retractn"] as Int64?) ?? 0,
             retractModSum: (row["retractsum"] as Int64?) ?? 0,
-            homeSum: (row["homesum"] as Int64?) ?? 0
+            retractMod2Sum: (row["retractsum2"] as Int64?) ?? 0,
+            homeSum: (row["homesum"] as Int64?) ?? 0,
+            homeProd: (row["homeprod"] as Int64?) ?? 0
         )
     }
 
@@ -699,10 +745,30 @@ public final class SearchViewModel {
         // take hundreds of milliseconds and must not block the main actor.
         let recordedInterval = traversedInterval
         let knownEditColumns = sourceEditColumns
+        // Expectations about what is ON SCREEN, captured before the fetch
+        // and verified INSIDE the page's serving snapshot: row identity,
+        // the chat each row is displayed under, and each displayed chat's
+        // label. Verified in any later read, a pair of writes could
+        // sandwich the page fetch (rename A→B→A blessed a page labeled
+        // under B — Codex round 9).
+        let expectedRows = results.map {
+            DisplayedRowKey(
+                rowid: $0.message.id,
+                guid: $0.message.guid,
+                chatRowID: $0.message.chatRowID
+            )
+        }
+        var expectedLabelMap: [Int64: String] = [:]
+        for r in results where expectedLabelMap[r.message.chatRowID] == nil {
+            expectedLabelMap[r.message.chatRowID] = r.message.chatDisplayName ?? ""
+        }
+        let expectedLabels = expectedLabelMap
         struct PageOutcome: Sendable {
             let page: [MessageSearch.Result]
             let verdict: IntervalVerdict
             let detectedColumns: (edited: Bool, retracted: Bool)?
+            let displayedCurrent: Bool
+            let labelsCurrent: Bool
         }
         let pageTask = Task.detached(priority: .userInitiated) {
             do {
@@ -716,6 +782,8 @@ public final class SearchViewModel {
                 // the probe never runs and the verdict stays unverifiable,
                 // which disarms instead of extending.)
                 var verdict: IntervalVerdict = .unverifiable
+                var displayedCurrent = false
+                var labelsCurrent = false
                 var cols = knownEditColumns
                 let probe: (Database, [Int64]) throws -> Void = { d, dates in
                     let detected = cols ?? Self.detectEditColumns(in: d)
@@ -723,6 +791,12 @@ public final class SearchViewModel {
                     verdict = Self.verifyAndExtendInterval(
                         in: d, recorded: recordedInterval,
                         candidateRawDates: dates, editColumns: detected
+                    )
+                    displayedCurrent = Self.displayedRowsCurrent(
+                        in: d, expected: expectedRows
+                    )
+                    labelsCurrent = Self.displayedLabelsCurrent(
+                        in: d, expected: expectedLabels
                     )
                 }
                 let res: [MessageSearch.Result]
@@ -740,7 +814,9 @@ public final class SearchViewModel {
                     )
                 }
                 return Result<PageOutcome, Error>.success(PageOutcome(
-                    page: res, verdict: verdict, detectedColumns: cols
+                    page: res, verdict: verdict, detectedColumns: cols,
+                    displayedCurrent: displayedCurrent,
+                    labelsCurrent: labelsCurrent
                 ))
             } catch {
                 return .failure(error)
@@ -766,6 +842,11 @@ public final class SearchViewModel {
             // one failure no lower layer can see; restart instead.
             guard resultsSourceAnchor != nil,
                   currentSourceAnchor() == resultsSourceAnchor else {
+                // INTERNAL restart: keeps the sticky source-engine flag and
+                // the restart streak — a restore-shaped restart that reset
+                // them let the next page re-pick a stale `.ready` mirror
+                // mid-list (Codex round 9).
+                intervalRestartIsInternal = true
                 await search()
                 return
             }
@@ -776,6 +857,7 @@ public final class SearchViewModel {
             case .current:
                 break
             case .diverged:
+                intervalRestartIsInternal = true
                 await search()
                 return
             case .unverifiable:
@@ -784,20 +866,23 @@ public final class SearchViewModel {
                 canLoadOlder = false
                 return
             }
-            // Point samples passed — now the WHOLE displayed list: a backup
-            // restore can preserve anchor and boundary while deleting
-            // displayed rows (and resurrecting pruned ones), splicing two
-            // histories. If anything on screen is no longer in the source,
-            // restart rather than extend.
-            guard displayedRowsStillCurrent() else {
+            // Point samples passed — now the WHOLE displayed list, verified
+            // INSIDE the page's serving snapshot: every displayed row must
+            // still exist with its GUID AND still belong to the chat it is
+            // shown under. A restore can preserve anchor and boundary while
+            // deleting displayed rows; a re-home changes no row identity
+            // but every affected row's chat on screen is now wrong.
+            guard pageOutcome.displayedCurrent else {
+                intervalRestartIsInternal = true
                 await search()
                 return
             }
             // Labels too: a group rename changes no row identity, but
             // every displayed row of that chat now carries a stale name.
-            // Exact point check — restart through the budgeted continuity
-            // path (it is a detected CHANGE, not a restore).
-            guard displayedChatLabelsCurrent() else {
+            // Exact point check in the same snapshot — restart through the
+            // budgeted continuity path (it is a detected CHANGE, not a
+            // restore).
+            guard pageOutcome.labelsCurrent else {
                 await continuityRestart()
                 return
             }

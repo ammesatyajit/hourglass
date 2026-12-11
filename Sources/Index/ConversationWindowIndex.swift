@@ -339,6 +339,7 @@ enum ConversationWindowIndexer {
     /// `lastWindowedROWID` is advanced only after the final chat commits.
     static func rebuildAll(store: IndexStore, includeEmbeddings: Bool = false) throws -> Int64 {
         try store.dbQueue.write { db in
+            try IndexStore.bumpWindowGeneration(db: db)
             try db.execute(sql: "DELETE FROM window_member")
             try db.execute(sql: "DELETE FROM window_fts")
             try db.execute(sql: "DELETE FROM conversation_window")
@@ -437,6 +438,26 @@ enum ConversationWindowIndexer {
         let through = try store.lastIndexedROWID()
         try store.setState(.lastWindowedROWID, value: String(through))
         return total
+    }
+
+    /// Rebuild the windows of chats whose message BODIES changed in place
+    /// (edit/unsend reconciliation): the edited rows sit BELOW the window
+    /// checkpoint, so the tail rebuild never revisits them, and a stale
+    /// `window_fts` body keeps nominating a window by text that no longer
+    /// exists (Codex round 9). Reads the just-reconciled mirror; embeddings
+    /// are left to the utility backfill. Each per-chat transaction bumps
+    /// the window generation, so an in-flight ranking refuses to nominate
+    /// across the refresh.
+    static func refreshChatsAfterEdit(
+        _ chatIDs: Set<Int64>,
+        store: IndexStore
+    ) throws {
+        guard !chatIDs.isEmpty else { return }
+        for chatID in chatIDs.sorted() {
+            _ = try rebuildChat(
+                chatID, store: store, encoder: nil, deleteExisting: true
+            )
+        }
     }
 
     /// Fill a bounded number of nil vectors. Called by the existing utility-
@@ -551,6 +572,7 @@ enum ConversationWindowIndexer {
         }
         let windows = makeWindows(from: messages)
         try store.dbQueue.write { db in
+            try IndexStore.bumpWindowGeneration(db: db)
             if deleteExisting {
                 try db.execute(sql: """
                     DELETE FROM window_fts
@@ -916,6 +938,7 @@ enum ConversationWindowIndexer {
         db: Database,
         encoder: (any SemanticTextEncoding)?
     ) throws {
+        try IndexStore.bumpWindowGeneration(db: db)
         let windowStatement = try db.makeStatement(sql: """
             INSERT INTO conversation_window(
                 chat_id, start_date, end_date, anchor_rowid, message_count,
@@ -1044,6 +1067,15 @@ enum ConversationWindowIndex {
         encoder: any SemanticTextEncoding = AppleWordSemanticEncoder()
     ) throws -> ConversationWindowSearchReport {
         SemanticIndexWorkload.noteInteractiveSearch()
+        // Corpus generation BEFORE any ranking read. Member capture re-reads
+        // it in the nominating read and refuses on mismatch: ranking spans
+        // several reads, and a rebuild anywhere between the first candidate
+        // fetch and member capture can reuse window ids — even with every
+        // identity field intact (an ordinary full rebuild reproduces
+        // id/chat/anchor/span/count exactly; Codex round 9).
+        let generationAtStart = try store.dbQueue.read { db in
+            try IndexStore.windowGeneration(db: db)
+        }
         let exactTerms = AppleWordSemanticEncoder.contentTokens(in: semanticQuery)
             .filter { $0.count >= 3 }
         let expandedGroups = exactTerms.map { term in
@@ -1147,7 +1179,8 @@ enum ConversationWindowIndex {
         }.prefix(max(1, limit))
         let memberMap = try members(
             for: selected.map { _, value in value.key },
-            store: store
+            store: store,
+            expectedGeneration: generationAtStart
         )
         // A window whose members could not be verified against the SAME
         // chat + anchor + span + size ranking saw (rebuilt/reused ID)
@@ -1429,12 +1462,23 @@ enum ConversationWindowIndex {
     // member capture.
     static func members(
         for selected: [RankedWindowKey],
-        store: IndexStore
+        store: IndexStore,
+        expectedGeneration: Int64? = nil
     ) throws -> [Int64: [ConversationWindowMember]] {
         guard !selected.isEmpty else { return [:] }
         let byID = Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0) })
         let placeholders = Array(repeating: "?", count: selected.count).joined(separator: ",")
         return try store.dbQueue.read { db in
+            // Generation gate, in the SAME read as the membership: field
+            // comparisons below catch a window whose identity moved, but a
+            // full rebuild can reproduce every field with DIFFERENT
+            // members. Any corpus write since ranking began voids the
+            // nomination wholesale.
+            if let expectedGeneration {
+                guard try IndexStore.windowGeneration(db: db) == expectedGeneration else {
+                    return [:]
+                }
+            }
             // Join the mirror's identity columns IN THE NOMINATING READ —
             // the (guid, date) pair rides with the membership so a mirror
             // rebuilt a moment later cannot re-identify the nomination.

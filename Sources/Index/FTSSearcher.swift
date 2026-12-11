@@ -222,7 +222,6 @@ public struct FTSSearcher: Sendable {
         // The mirror tables are then addressed as `idx.messages_fts`,
         // `idx.message_meta`. Chat.db tables (`message`, `chat`, etc.) live
         // at the unqualified top.
-        let limitSQL = limit.map { _ in "LIMIT ?" } ?? ""
 
         // Note: FTS5 MATCH expressions are written with the UNQUALIFIED table
         // name even when the table is in an attached schema. SQLite resolves
@@ -292,7 +291,6 @@ public struct FTSSearcher: Sendable {
               \(editStampParityClause())
             ORDER BY meta.date \(order == .ascending ? "ASC" : "DESC"),
                      meta.rowid \(order == .ascending ? "ASC" : "DESC")
-            \(limitSQL)
             """
 
         let selectSQL = """
@@ -332,101 +330,25 @@ public struct FTSSearcher: Sendable {
         // rescans unbounded when refinement couldn't fill the cap from a
         // truncated candidate set.
         let candidateLimit = limit.map { $0 * 8 }
-        if let candidateLimit { args.append(candidateLimit) }
 
         let indexPath = store.url.path
         let handleIdentity = chatDB.openedFileIdentity
         let handleCounter = IndexBuilder.sourceChangeCounter(of: chatDB.url)
-        var mirrorTrusted = true
-        var rows: [Row] = []
         var snapshotHandles: [Int64: [Handle]] = [:]
-        do {
-            try chatDB.dbQueue.writeWithoutTransaction { db in
-                try db.execute(
-                    sql: "ATTACH DATABASE ? AS idx",
-                    arguments: [indexPath]
-                )
-                defer { try? db.execute(sql: "DETACH DATABASE idx") }
-                // Identity gate INSIDE the same transaction as the SELECT:
-                // SQLite gives one snapshot across main + attached schemas,
-                // so the verdict is about exactly the rows served — a
-                // replacement landing after the view model's freshness
-                // check (or between any two statements here) cannot splice
-                // old mirror bodies onto new chat membership. ATTACH/DETACH
-                // must stay OUTSIDE the transaction (SQLite forbids them
-                // inside one).
-                try db.inTransaction(.deferred) {
-                    guard try IndexStore.verifyAttachedSourceIdentity(
-                        db, handleIdentity: handleIdentity,
-                        handleChangeCounter: handleCounter
-                    ) else {
-                        mirrorTrusted = false
-                        return .commit
-                    }
-                    rows = try Row.fetchAll(
-                        db, sql: selectSQL, arguments: StatementArguments(args)
-                    )
-                    // Participant handles for every result chat, read in
-                    // the SAME snapshot as the messages: the `person`
-                    // filter and partner-name labels below depend on them,
-                    // and a chat whose membership changes right after this
-                    // transaction must not relabel or re-scope rows that
-                    // were served under the old membership.
-                    let chatIDs = Set(rows.compactMap { $0["chat_id"] as Int64? })
-                    for chatID in chatIDs {
-                        let raws = try String.fetchAll(db, sql: """
-                            SELECT h.id
-                            FROM chat_handle_join chj
-                            JOIN handle h ON h.ROWID = chj.handle_id
-                            WHERE chj.chat_id = ?
-                            """, arguments: [chatID])
-                        snapshotHandles[chatID] = raws.map { Handle(raw: $0) }
-                    }
-                    // Continuity probe, INSIDE the serving transaction —
-                    // `db` is the SOURCE connection (main schema) with the
-                    // mirror attached, and SQLite gives one snapshot across
-                    // both, so the caller's interval baseline/verification
-                    // describes exactly the state these rows were joined
-                    // against. See MessageSearch.search for why a later
-                    // read is too late.
-                    try inSnapshot?(db, rows.compactMap { $0["date"] as Int64? })
-                    return .commit
-                }
-            }
-        } catch let dbError as DatabaseError
-            where dbError.resultCode == .SQLITE_BUSY || dbError.resultCode == .SQLITE_LOCKED {
-            // The mirror file is mid-write (builder batch holding the
-            // rollback-journal lock past the busy timeout). The SOURCE is
-            // perfectly readable — don't surface an error for a query the
-            // INSTR path can serve.
-            mirrorTrusted = false
-        }
-        if !mirrorTrusted {
-            // The mirror does not match this connection's source snapshot
-            // (mid-rebuild, behind, or the source changed under us) or is
-            // too contended to read. Serve from the source directly — same
-            // results contract, no mirror rows.
-            let fallback = MessageSearch(database: chatDB, contacts: contacts)
-            // Forward the page cursor: this fallback serves CONTINUATIONS
-            // too, and resuming from page one would re-fetch rows the VM
-            // dedupes away — a mid-pagination gate refusal (ordinary append
-            // between preflight and ATTACH) would otherwise end the scroll
-            // early with rows missing.
-            return try fallback.search(
-                phrase: phrase, person: person, dateRange: dateRange,
-                limit: limit, now: now, caseSensitive: caseSensitive,
-                order: order, after: cursor, inSnapshot: inSnapshot
-            )
-        }
-
         // Materialize Result rows. Same body refinement + person check the
         // INSTR path does, for safety: if the FTS match returns a row whose
         // decoded body actually doesn't contain the needle (extraordinarily
         // rare given trigram precision), we drop it.
         var partnerNameCache: [Int64: String] = [:]
-        // Seeded from the serving snapshot — `handles(forChat:)` finds every
-        // result chat here and never re-queries the live connection.
-        var chatHandlesCache: [Int64: [Handle]] = snapshotHandles
+        // Re-seeded from the serving snapshot at every refine pass —
+        // `handles(forChat:)` finds every result chat there and never
+        // re-queries the live connection.
+        var chatHandlesCache: [Int64: [Handle]] = [:]
+
+        // Swift-side refinement of one candidate fetch — called again on
+        // the unbounded re-fetch below, INSIDE the same transaction.
+        func refine(_ rows: [Row]) throws -> [MessageSearch.Result] {
+        chatHandlesCache = snapshotHandles
         var results: [MessageSearch.Result] = []
         results.reserveCapacity(min(rows.count, 256))
 
@@ -534,23 +456,115 @@ public struct FTSSearcher: Sendable {
             // Enough MATCHES — stop hydrating candidates.
             if let limit, results.count >= limit { break }
         }
-
-        // Correctness guard for the candidate cap (see MessageSearch.search).
-        // The page cursor rides along so the unbounded rescan resumes from
-        // the same keyset position instead of the top of the sort order.
-        if let limit, let candidateLimit,
-           results.count < limit, rows.count >= candidateLimit {
-            return try search(
-                phrase: phrase,
-                person: person,
-                dateRange: dateRange,
-                limit: nil,
-                now: now,
-                caseSensitive: caseSensitive,
-                order: order,
-                after: cursor
-            ).prefix(limit).map { $0 }
+        return results
         }
+
+        var mirrorTrusted = true
+        var results: [MessageSearch.Result] = []
+        do {
+            try chatDB.dbQueue.writeWithoutTransaction { db in
+                try db.execute(
+                    sql: "ATTACH DATABASE ? AS idx",
+                    arguments: [indexPath]
+                )
+                defer { try? db.execute(sql: "DETACH DATABASE idx") }
+                // Identity gate INSIDE the same transaction as the SELECT:
+                // SQLite gives one snapshot across main + attached schemas,
+                // so the verdict is about exactly the rows served — a
+                // replacement landing after the view model's freshness
+                // check (or between any two statements here) cannot splice
+                // old mirror bodies onto new chat membership. ATTACH/DETACH
+                // must stay OUTSIDE the transaction (SQLite forbids them
+                // inside one).
+                try db.inTransaction(.deferred) {
+                    guard try IndexStore.verifyAttachedSourceIdentity(
+                        db, handleIdentity: handleIdentity,
+                        handleChangeCounter: handleCounter
+                    ) else {
+                        mirrorTrusted = false
+                        return .commit
+                    }
+                    func fetchPass(_ cap: Int?) throws -> [Row] {
+                        var passSQL = selectSQL
+                        var passArgs = args
+                        if let cap {
+                            passSQL += "\nLIMIT ?"
+                            passArgs.append(cap)
+                        }
+                        let fetched = try Row.fetchAll(
+                            db, sql: passSQL, arguments: StatementArguments(passArgs)
+                        )
+                        // Participant handles for every result chat, read
+                        // in the SAME snapshot as the messages: the
+                        // `person` filter and partner-name labels depend
+                        // on them, and a chat whose membership changes
+                        // right after this transaction must not relabel or
+                        // re-scope rows served under the old membership.
+                        let chatIDs = Set(fetched.compactMap { $0["chat_id"] as Int64? })
+                        for chatID in chatIDs where snapshotHandles[chatID] == nil {
+                            let raws = try String.fetchAll(db, sql: """
+                                SELECT h.id
+                                FROM chat_handle_join chj
+                                JOIN handle h ON h.ROWID = chj.handle_id
+                                WHERE chj.chat_id = ?
+                                """, arguments: [chatID])
+                            snapshotHandles[chatID] = raws.map { Handle(raw: $0) }
+                        }
+                        return fetched
+                    }
+                    // Overfetch, refine, and — when refinement couldn't
+                    // fill `limit` from a TRUNCATED candidate set —
+                    // re-fetch unbounded IN THIS SAME TRANSACTION and
+                    // refine again. The old recursive rescan opened a
+                    // second transaction: the page then came from a
+                    // snapshot the continuity probe never described, and a
+                    // stamped edit between the two left an edited-out hit
+                    // on screen through exhaustion (Codex round 9).
+                    var rows = try fetchPass(candidateLimit)
+                    results = try refine(rows)
+                    if let limit, let candidateLimit,
+                       results.count < limit, rows.count >= candidateLimit {
+                        rows = try fetchPass(nil)
+                        results = try refine(rows)
+                        if results.count > limit {
+                            results.removeLast(results.count - limit)
+                        }
+                    }
+                    // Continuity probe, INSIDE the serving transaction —
+                    // `db` is the SOURCE connection (main schema) with the
+                    // mirror attached, one snapshot across both — and
+                    // after the LAST fetch, so it describes the rows
+                    // actually served (rescan included).
+                    try inSnapshot?(db, rows.compactMap { $0["date"] as Int64? })
+                    return .commit
+                }
+            }
+        } catch let dbError as DatabaseError
+            where dbError.resultCode == .SQLITE_BUSY || dbError.resultCode == .SQLITE_LOCKED {
+            // The mirror file is mid-write (builder batch holding the
+            // rollback-journal lock past the busy timeout). The SOURCE is
+            // perfectly readable — don't surface an error for a query the
+            // INSTR path can serve.
+            mirrorTrusted = false
+        }
+        if !mirrorTrusted {
+            // The mirror does not match this connection's source snapshot
+            // (mid-rebuild, behind, or the source changed under us) or is
+            // too contended to read. Serve from the source directly — same
+            // results contract, no mirror rows.
+            let fallback = MessageSearch(database: chatDB, contacts: contacts)
+            // Forward the page cursor: this fallback serves CONTINUATIONS
+            // too, and resuming from page one would re-fetch rows the VM
+            // dedupes away — a mid-pagination gate refusal (ordinary append
+            // between preflight and ATTACH) would otherwise end the scroll
+            // early with rows missing.
+            return try fallback.search(
+                phrase: phrase, person: person, dateRange: dateRange,
+                limit: limit, now: now, caseSensitive: caseSensitive,
+                order: order, after: cursor, inSnapshot: inSnapshot
+            )
+        }
+
 
         // Splice in reactions + types — same batched approach as MessageSearch.search.
         let guids = results.compactMap { $0.message.guid }

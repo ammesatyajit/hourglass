@@ -273,7 +273,6 @@ public struct MessageSearch: Sendable {
         let (withSQL, withArgs) = Self.withClause(parsed.withFilters, contacts: contacts)
         let (reactionsSQL, reactionsArgs) = Self.reactionsClause(parsed.reactionFilters)
         let typeSQL = Self.typeClause(parsed.typeFilters)
-        let limitSQL = limit.map { _ in "LIMIT ?" } ?? ""
         let sql = """
             SELECT
                 m.ROWID                    AS rowid,
@@ -306,7 +305,6 @@ public struct MessageSearch: Sendable {
               \(typeSQL)
             ORDER BY m.date \(order == .ascending ? "ASC" : "DESC"),
                      m.ROWID \(order == .ascending ? "ASC" : "DESC")
-            \(limitSQL)
             """
 
         var args: [DatabaseValueConvertible] = dateArgs
@@ -327,38 +325,8 @@ public struct MessageSearch: Sendable {
         // the loop rescans unbounded if refinement couldn't fill the cap from
         // a truncated candidate set.
         let candidateLimit = limit.map { $0 * 8 }
-        if let candidateLimit { args.append(candidateLimit) }
 
         var snapshotHandles: [Int64: [Handle]] = [:]
-        let rows: [Row] = try database.dbQueue.read { db in
-            let fetched = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
-            // Participant handles for every result chat, read in the SAME
-            // transaction as the messages (mirrors the FTS path): the
-            // `person` filter and partner-name labels depend on them, and a
-            // chat whose membership changes right after this read must not
-            // re-scope or relabel rows served under the old membership.
-            let chatIDs = Set(fetched.compactMap { $0["chat_id"] as Int64? })
-            for chatID in chatIDs {
-                let raws = try String.fetchAll(db, sql: """
-                    SELECT h.id
-                    FROM chat_handle_join chj
-                    JOIN handle h ON h.ROWID = chj.handle_id
-                    WHERE chj.chat_id = ?
-                    """, arguments: [chatID])
-                snapshotHandles[chatID] = raws.map { Handle(raw: $0) }
-            }
-            // Continuity probe, INSIDE the serving snapshot: the caller's
-            // interval baseline/verification must describe exactly the
-            // data these rows came from. Computing it in any later read
-            // leaves a gap a concurrent edit can hide in — Codex round 8
-            // landed one 107 ms after the page read and 19 ms before an
-            // out-of-snapshot baseline, and the stale page then survived
-            // to exhaustion. Raw candidate dates (superset of the refined
-            // results) bound the span.
-            try inSnapshot?(db, fetched.compactMap { $0["date"] as Int64? })
-            return fetched
-        }
-
         // Cache: chat_id -> partner display name (for 1:1 we look up the
         // other participant; for groups we use the chat display_name).
         var partnerNameCache: [Int64: String] = [:]
@@ -366,8 +334,13 @@ public struct MessageSearch: Sendable {
         // sent messages — we need to know who you sent to). Seeded from the
         // serving snapshot — `handles(forChat:)` finds every result chat
         // here and never re-queries the live connection.
-        var chatHandlesCache: [Int64: [Handle]] = snapshotHandles
+        var chatHandlesCache: [Int64: [Handle]] = [:]
 
+        // Swift-side refinement of one candidate fetch. A pure function of
+        // the rows plus the snapshot-seeded caches — called again on the
+        // unbounded re-fetch below, INSIDE the same read transaction.
+        func refine(_ rows: [Row]) throws -> [Result] {
+        chatHandlesCache = snapshotHandles
         var results: [Result] = []
         results.reserveCapacity(min(rows.count, 256))
 
@@ -464,26 +437,64 @@ public struct MessageSearch: Sendable {
             // Enough MATCHES — stop hydrating candidates.
             if let limit, results.count >= limit { break }
         }
+        return results
+        }
 
-        // Correctness guard for the candidate cap: if refinement couldn't
-        // fill `limit` matches AND the candidate fetch itself was truncated,
-        // older matches may exist beyond the cap — rescan unbounded (still
-        // cancellable via the loop's checkCancellation) and trim. Dense
-        // queries never hit this; sparse ones pay the pre-cap cost but
-        // return the RIGHT rows. The page cursor MUST ride along or the
-        // rescan would restart from the top of the sort order.
-        if let limit, let candidateLimit,
-           results.count < limit, rows.count >= candidateLimit {
-            return try search(
-                phrase: phrase,
-                person: person,
-                dateRange: dateRange,
-                limit: nil,
-                now: now,
-                caseSensitive: caseSensitive,
-                order: order,
-                after: cursor
-            ).prefix(limit).map { $0 }
+        var results: [Result] = []
+        try database.dbQueue.read { db in
+            func fetchPass(_ cap: Int?) throws -> [Row] {
+                var passSQL = sql
+                var passArgs = args
+                if let cap {
+                    passSQL += "\nLIMIT ?"
+                    passArgs.append(cap)
+                }
+                let fetched = try Row.fetchAll(
+                    db, sql: passSQL, arguments: StatementArguments(passArgs)
+                )
+                // Participant handles for every result chat, read in the
+                // SAME transaction as the messages (mirrors the FTS path):
+                // the `person` filter and partner-name labels depend on
+                // them, and a chat whose membership changes right after
+                // this read must not re-scope or relabel rows served under
+                // the old membership.
+                let chatIDs = Set(fetched.compactMap { $0["chat_id"] as Int64? })
+                for chatID in chatIDs where snapshotHandles[chatID] == nil {
+                    let raws = try String.fetchAll(db, sql: """
+                        SELECT h.id
+                        FROM chat_handle_join chj
+                        JOIN handle h ON h.ROWID = chj.handle_id
+                        WHERE chj.chat_id = ?
+                        """, arguments: [chatID])
+                    snapshotHandles[chatID] = raws.map { Handle(raw: $0) }
+                }
+                return fetched
+            }
+
+            // Overfetch 8x (see candidateLimit above), refine, and — when
+            // refinement couldn't fill `limit` from a TRUNCATED candidate
+            // set — re-fetch unbounded IN THIS SAME SNAPSHOT and refine
+            // again. The old recursive rescan opened a second read: the
+            // page then came from a snapshot the continuity probe never
+            // described, and a stamped edit between the two left an
+            // edited-out hit on screen through exhaustion (Codex round 9).
+            var rows = try fetchPass(candidateLimit)
+            results = try refine(rows)
+            if let limit, let candidateLimit,
+               results.count < limit, rows.count >= candidateLimit {
+                rows = try fetchPass(nil)
+                results = try refine(rows)
+                if results.count > limit {
+                    results.removeLast(results.count - limit)
+                }
+            }
+            // Continuity probe, INSIDE the serving snapshot: the caller's
+            // interval baseline/verification must describe exactly the
+            // data these rows came from — including the rescan's, which is
+            // why the probe runs after the LAST fetch of the transaction.
+            // Raw candidate dates (superset of the refined results) bound
+            // the span.
+            try inSnapshot?(db, rows.compactMap { $0["date"] as Int64? })
         }
 
         // Batched post-processing — ONE SQL query each for reactions and for

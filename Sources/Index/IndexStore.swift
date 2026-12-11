@@ -107,6 +107,16 @@ public final class IndexStore: @unchecked Sendable {
         /// be misaligned or incomplete and get one rebuild from the message
         /// mirror — without invalidating the (expensive) message FTS.
         case windowAlgorithmVersion = "window_algorithm_version"
+        /// Monotonic counter bumped INSIDE every transaction that inserts
+        /// or deletes conversation-window rows. Window ranking captures it
+        /// when a search starts and member capture re-reads it in the
+        /// nominating read: any mismatch means the window corpus changed
+        /// under the ranking — including a full rebuild that reproduced
+        /// the SAME id/chat/anchor/span/count with different members
+        /// (Codex round 9: all six identity fields survived an ordinary
+        /// rebuild while the membership did not) — and the nomination
+        /// yields nothing instead of another corpus's rows.
+        case windowGeneration = "window_generation"
     }
 
     public enum OpenError: Error, CustomStringConvertible {
@@ -489,6 +499,25 @@ public final class IndexStore: @unchecked Sendable {
     /// Instance shorthand used in non-tx contexts.
     private func setState(db: Database, key: StateKey, value: String) throws {
         try Self.setState(db: db, key: key, value: value)
+    }
+
+    /// Window-corpus generation, read inside an existing transaction so it
+    /// shares the caller's snapshot. 0 for a store that has never written
+    /// windows (ranking against an empty corpus is trivially consistent).
+    static func windowGeneration(db: Database) throws -> Int64 {
+        let raw = try String.fetchOne(
+            db, sql: "SELECT value FROM index_state WHERE key = ?",
+            arguments: [StateKey.windowGeneration.rawValue]
+        )
+        return raw.flatMap(Int64.init) ?? 0
+    }
+
+    /// Advance the window-corpus generation. MUST be called inside every
+    /// transaction that inserts or deletes conversation-window rows (see
+    /// `StateKey.windowGeneration`).
+    static func bumpWindowGeneration(db: Database) throws {
+        let next = try windowGeneration(db: db) &+ 1
+        try setState(db: db, key: .windowGeneration, value: "\(next)")
     }
 
     // MARK: - Diagnostics

@@ -927,4 +927,114 @@ final class TraversedIntervalContinuityTests: XCTestCase {
             "cactus but reworded"
         )
     }
+
+    /// Codex round 9: two opposing re-homes whose ROWID sums cancel
+    /// (400+403 one way, 401+402 the other) leave the linear chat-weighted
+    /// checksum term unchanged, and all four displayed rows kept their
+    /// FORMER chats to exhaustion. The in-snapshot membership check (plus
+    /// the quadratic homeProd term) must force a restart that serves every
+    /// row under its real chat.
+    func testSumCancellingMembershipSwapStillRestarts() async throws {
+        let url = try makeFixtureURL()
+        // Before the search: a second chat exists and rows 401/402 live in
+        // it, so the swap below moves rows in BOTH directions.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                INSERT INTO chat (ROWID, guid, style, display_name)
+                VALUES (2, 'iMessage;+;swap-target', 43, 'Other Side');
+                """)
+            try db.execute(
+                sql: "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (2, 1)"
+            )
+            try db.execute(
+                sql: "UPDATE chat_message_join SET chat_id = 2 WHERE message_id IN (401, 402)"
+            )
+        }
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        let chatOf = { (id: Int64) in
+            vm.results.first { $0.message.id == id }?.message.chatRowID
+        }
+        XCTAssertEqual(chatOf(400), 1)
+        XCTAssertEqual(chatOf(401), 2)
+        XCTAssertEqual(chatOf(402), 2)
+        XCTAssertEqual(chatOf(403), 1)
+
+        // The sum-cancelling swap: 400+403 == 401+402, so the linear
+        // homeSum term does not move.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE chat_message_join SET chat_id = 2 WHERE message_id IN (400, 403)"
+            )
+            try db.execute(
+                sql: "UPDATE chat_message_join SET chat_id = 1 WHERE message_id IN (401, 402)"
+            )
+        }
+
+        await drain(vm)
+        XCTAssertEqual(chatOf(400), 2, "served under its REAL chat after the restart")
+        XCTAssertEqual(chatOf(401), 1)
+        XCTAssertEqual(chatOf(402), 1)
+        XCTAssertEqual(chatOf(403), 2)
+        let got = vm.results.map(\.message.id)
+        XCTAssertEqual(Set(got).count, got.count)
+    }
+
+    /// Codex round 9 (limits): the restart taken when a DISPLAYED row
+    /// vanishes went through the plain search path, which reset the sticky
+    /// source-engine flag — so the very next page could re-pick a `.ready`
+    /// mirror that still carries the deleted row. Restarts the view model
+    /// takes on its own must preserve the stickiness; only a USER search
+    /// re-evaluates the mirror.
+    func testDisplacedListRestartKeepsTheSourceEngineSticky() async throws {
+        let url = try makeFixtureURL()
+        let db = try ChatDatabase(url: url)
+        let storeURL = url.deletingLastPathComponent()
+            .appendingPathComponent("index.sqlite")
+        let store = try IndexStore(url: storeURL)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(db, store: store)
+        vm.sortDescending = true
+        vm.query = "cactus"
+        await vm.search()
+        XCTAssertTrue(vm.usingIndex)
+        let editedID = vm.results[10].message.id
+
+        // First change: an in-place edit (still matches) — the detected
+        // restart pins the list to the source engine.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'cactus but reworded', date_edited = ?
+                WHERE ROWID = ?
+                """, arguments: [Self.baseRaw, editedID])
+        }
+        await vm.loadOlderResults()
+        XCTAssertFalse(vm.usingIndex, "pinned to source after the first restart")
+
+        // Second change: a DISPLAYED row disappears outright. The mirror
+        // still holds it (deletion looks like retention pruning, which
+        // must not invalidate), so flipping back to the mirror would serve
+        // a message that no longer exists.
+        let deletedID = vm.results[20].message.id
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "DELETE FROM message WHERE ROWID = ?", arguments: [deletedID]
+            )
+            try db.execute(
+                sql: "DELETE FROM chat_message_join WHERE message_id = ?",
+                arguments: [deletedID]
+            )
+        }
+        await drain(vm)
+        XCTAssertFalse(
+            vm.usingIndex,
+            "the displaced-list restart is the view model's own — stickiness survives it"
+        )
+        XCTAssertFalse(
+            vm.results.map(\.message.id).contains(deletedID),
+            "a deleted row may not be resurrected by a mirror re-pick mid-list"
+        )
+    }
 }

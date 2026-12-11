@@ -189,6 +189,7 @@ public enum IndexBuilder {
         // Wipe and recreate so we get a clean ROWID match between source and
         // mirror. Use DELETE instead of DROP to keep schema/state.
         try store.dbQueue.write { db in
+            try IndexStore.bumpWindowGeneration(db: db)
             try db.execute(sql: "DELETE FROM messages_fts")
             try db.execute(sql: "DELETE FROM message_meta")
             try db.execute(sql: "DELETE FROM window_member")
@@ -499,6 +500,7 @@ public enum IndexBuilder {
         var provenanceViolation = false
         var snapshotWatermarks: SourceWatermarks?
         var editIngestAdvanced = false
+        var editAffectedChats: Set<Int64> = []
 
         // ONE source read transaction covers the identity gate AND the
         // ingest cursor. The gate (Codex audit P1 #3) must run BEFORE the
@@ -535,12 +537,25 @@ public enum IndexBuilder {
                         provenanceViolation = true
                         return
                     }
-                    if seqNow == stampedSeq,
-                       let stampedCount = store.stampedInt64(.sourceRowCount),
-                       watermarks.rowCount > stampedCount {
+                    // DELTA comparison, not just the stood-still case: the
+                    // row count may grow by AT MOST the sequence's growth.
+                    // Restoring one pruned row and appending one new one
+                    // moved both by compatible absolutes but count by +2
+                    // against sequence +1, and the old equality-only check
+                    // waved it through (Codex round 9).
+                    if let stampedCount = store.stampedInt64(.sourceRowCount),
+                       watermarks.rowCount - stampedCount > seqNow - stampedSeq {
                         provenanceViolation = true
                         return
                     }
+                } else if let stampedCount = store.stampedInt64(.sourceRowCount),
+                          watermarks.rowCount - stampedCount > max(0, liveMax - last) {
+                    // No AUTOINCREMENT sequence (foreign schema): bound the
+                    // growth by new ROWID headroom instead. Ordinary
+                    // appends allocate above MAX(ROWID); more new rows than
+                    // that means rows materialized below the checkpoint.
+                    provenanceViolation = true
+                    return
                 }
                 if watermarks.maxEditStamp < stampedEdit {
                     provenanceViolation = true
@@ -557,66 +572,123 @@ public enum IndexBuilder {
                 if !sameSource { return }
             }
 
-            // Re-ingest rows whose edit stamps advanced past the ingested
-            // watermark: Messages edits/unsends change bodies IN PLACE on
-            // rows below the checkpoint, which the tail cursor never
-            // revisits — and unlike the 30-day refresh, this keys on the
-            // STAMP, so an edit applied late (delayed iCloud sync) to an
-            // old message is still re-read. The serve path excludes
-            // stamped-newer rows until this runs, so skipping (mid window
-            // recovery) is sound, just briefly less complete.
-            if watermarks.maxEditStamp > stampedEdit,
-               editCols.edited || editCols.retracted {
+            // PER-ROW edit-stamp reconciliation: Messages edits/unsends
+            // change bodies IN PLACE on rows below the checkpoint, which
+            // the tail cursor never revisits. The old trigger compared only
+            // the GLOBAL max stamp, so a delayed iCloud edit whose stamp
+            // landed at or below the already-ingested maximum was never
+            // re-read — and the serve-path parity clause then dropped that
+            // row from mirror results FOREVER (Codex round 9: 24 of 25
+            // matches through three ticks). Reconcile per row instead:
+            // compare a cheap live signature of all stamped rows against
+            // the mirror's per-row stamps, and when they disagree re-ingest
+            // every mismatched row — stamps that advanced, stamps the
+            // mirror never saw, AND stamps that vanished live.
+            if editCols.edited || editCols.retracted {
                 let windowsSteady = (try store.lastWindowedROWID()) >= last
-                if windowsSteady {
-                    var conds: [String] = []
-                    if editCols.edited {
-                        conds.append("COALESCE(m.date_edited, 0) > \(stampedEdit)")
-                    }
-                    if editCols.retracted {
-                        conds.append("COALESCE(m.date_retracted, 0) > \(stampedEdit)")
-                    }
-                    let editCursor = try Row.fetchCursor(
-                        srcDB,
-                        sql: """
-                        SELECT
-                            m.ROWID                    AS message_id,
-                            m.guid                     AS guid,
-                            m.text                     AS text,
-                            m.attributedBody           AS attributedBody,
-                            m.date                     AS date,
-                            m.is_from_me               AS is_from_me,
-                            m.handle_id                AS handle_id,
-                            m.associated_message_type  AS associated_message_type,
-                            \(balloonExpr)             AS balloon_bundle_id,
-                            cmj.chat_id                AS chat_id,
-                            \(hasAttachExpr)           AS has_attachment,
-                            \(stampExpr)              AS edit_stamp
+                let liveSig = try Row.fetchOne(srcDB, sql: """
+                    SELECT COUNT(*)                             AS n,
+                           COALESCE(SUM(stamp % 1000000007), 0) AS s1,
+                           COALESCE(SUM(stamp % 998244353), 0)  AS s2
+                    FROM (
+                        SELECT \(stampExpr) AS stamp
                         FROM message m
-                        LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-                        WHERE m.ROWID <= ? AND (\(conds.joined(separator: " OR ")))
-                        ORDER BY m.ROWID ASC
-                        """,
-                        arguments: [last]
-                    )
-                    var editBatch: [PendingRow] = []
-                    while let row = try editCursor.next() {
-                        guard let pr = PendingRow(from: row) else { continue }
-                        if editBatch.count >= batchSize,
-                           editBatch.last?.rowid != pr.rowid {
-                            _ = try writeBatch(editBatch, store: store)
-                            editBatch.removeAll(keepingCapacity: true)
+                        WHERE m.ROWID <= \(last)
+                    ) WHERE stamp <> 0
+                    """)
+                let mirrorSig = try store.dbQueue.read { db in
+                    try Row.fetchOne(db, sql: """
+                        SELECT COUNT(*)                                  AS n,
+                               COALESCE(SUM(edit_stamp % 1000000007), 0) AS s1,
+                               COALESCE(SUM(edit_stamp % 998244353), 0)  AS s2
+                        FROM message_meta
+                        WHERE edit_stamp <> 0 AND rowid <= \(last)
+                        """)
+                }
+                let signaturesAgree =
+                    (liveSig?["n"] as Int64?) == (mirrorSig?["n"] as Int64?) &&
+                    (liveSig?["s1"] as Int64?) == (mirrorSig?["s1"] as Int64?) &&
+                    (liveSig?["s2"] as Int64?) == (mirrorSig?["s2"] as Int64?)
+                if signaturesAgree {
+                    editIngestAdvanced = true
+                } else if windowsSteady {
+                    // Mirror side: every stamped row's (rowid, stamp).
+                    // Edited/unsent messages are a sliver of any store, so
+                    // this stays small even on large archives.
+                    var mirrorStamps: [Int64: Int64] = try store.dbQueue.read { db in
+                        var out: [Int64: Int64] = [:]
+                        let rows = try Row.fetchCursor(db, sql: """
+                            SELECT rowid, edit_stamp FROM message_meta
+                            WHERE edit_stamp <> 0 AND rowid <= \(last)
+                            """)
+                        while let r = try rows.next() {
+                            out[r["rowid"]] = r["edit_stamp"]
                         }
-                        editBatch.append(pr)
+                        return out
                     }
-                    if !editBatch.isEmpty {
-                        _ = try writeBatch(editBatch, store: store)
+                    var mismatched: [Int64] = []
+                    let liveCursor = try Row.fetchCursor(srcDB, sql: """
+                        SELECT m.ROWID AS rowid, \(stampExpr) AS stamp
+                        FROM message m
+                        WHERE m.ROWID <= \(last) AND \(stampExpr) <> 0
+                        ORDER BY m.ROWID ASC
+                        """)
+                    while let r = try liveCursor.next() {
+                        let rowid: Int64 = r["rowid"]
+                        let stamp: Int64 = r["stamp"]
+                        if mirrorStamps.removeValue(forKey: rowid) != stamp {
+                            mismatched.append(rowid)
+                        }
+                    }
+                    // Left over: stamped in the mirror, no longer stamped
+                    // live — re-ingest resets their stamp (and body) too.
+                    mismatched.append(contentsOf: mirrorStamps.keys)
+                    var index = 0
+                    while index < mismatched.count {
+                        let chunk = mismatched[index ..< min(index + 400, mismatched.count)]
+                        index += 400
+                        let idList = chunk.map(String.init).joined(separator: ",")
+                        let editCursor = try Row.fetchCursor(
+                            srcDB,
+                            sql: """
+                            SELECT
+                                m.ROWID                    AS message_id,
+                                m.guid                     AS guid,
+                                m.text                     AS text,
+                                m.attributedBody           AS attributedBody,
+                                m.date                     AS date,
+                                m.is_from_me               AS is_from_me,
+                                m.handle_id                AS handle_id,
+                                m.associated_message_type  AS associated_message_type,
+                                \(balloonExpr)             AS balloon_bundle_id,
+                                cmj.chat_id                AS chat_id,
+                                \(hasAttachExpr)           AS has_attachment,
+                                \(stampExpr)              AS edit_stamp
+                            FROM message m
+                            LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                            WHERE m.ROWID IN (\(idList))
+                            ORDER BY m.ROWID ASC
+                            """
+                        )
+                        var editBatch: [PendingRow] = []
+                        while let row = try editCursor.next() {
+                            guard let pr = PendingRow(from: row) else { continue }
+                            if let chatID = pr.chatID {
+                                editAffectedChats.insert(chatID)
+                            }
+                            editBatch.append(pr)
+                        }
+                        if !editBatch.isEmpty {
+                            _ = try writeBatch(editBatch, store: store)
+                        }
                     }
                     editIngestAdvanced = true
                 }
+                // Windows mid-recovery with a pending mismatch: skip (the
+                // parity clause keeps serving sound, just less complete)
+                // and leave the watermark alone so nothing records this
+                // snapshot as reconciled.
             } else {
-                // Nothing stamped beyond the watermark — re-stamping the
-                // (equal) snapshot value is safe and keeps it fresh.
                 editIngestAdvanced = true
             }
 
@@ -735,6 +807,16 @@ public enum IndexBuilder {
             try stampSourceWatermarks(
                 snapshotWatermarks, store: store,
                 advanceEditIngest: editIngestAdvanced
+            )
+        }
+
+        // Window bodies for edited rows: the message mirror above is now
+        // current, but `window_fts` still carries the pre-edit text —
+        // leaving a window nominable by content that no longer exists.
+        // Rebuild the affected chats' windows from the reconciled mirror.
+        if !editAffectedChats.isEmpty {
+            try ConversationWindowIndexer.refreshChatsAfterEdit(
+                editAffectedChats, store: store
             )
         }
 
