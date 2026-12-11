@@ -290,10 +290,21 @@ enum NeedleCallValidator {
         // token is body text by construction.
         if hasDate {
             let have = Set(filtered.map(normalized))
-            for token in words(stripped)
-            where DateParser.monthIndex(token) != nil && !have.contains(normalized(token))
-                && person.map({ !normalized($0).contains(normalized(token)) }) ?? true {
-                filtered.append(token)
+            for raw in stripped.split(whereSeparator: { !$0.isLetter }) {
+                let token = String(raw)
+                let lower = token.lowercased()
+                guard DateParser.monthIndex(lower) != nil,
+                      !have.contains(normalized(token)),
+                      person.map({ !normalized($0).contains(normalized(token)) }) ?? true
+                else { continue }
+                // A month that doubles as an English FUNCTION word is body
+                // signal only when the user capitalized it: rescuing every
+                // "may" turned "may I see my messages from last week" into
+                // a content search for the word "may" (codex round-12 P2).
+                if ambiguousMonthWords.contains(lower), token.first?.isUppercase != true {
+                    continue
+                }
+                filtered.append(lower)
             }
         }
         if !filtered.isEmpty {
@@ -323,6 +334,10 @@ enum NeedleCallValidator {
         }
         return nil
     }
+
+    /// Month tokens that are also common English function words — the
+    /// rescue above requires the user's own capitalization for these.
+    private static let ambiguousMonthWords: Set<String> = ["may"]
 
     private static let genericBodyWords: Set<String> = [
         "message", "messages", "text", "texts", "find", "show", "sent", "send",
@@ -498,20 +513,30 @@ enum NeedleCallValidator {
             constraints.append("\(isoInstant(lower))..\(isoInstant(now))")
         }
 
-        // Center "N units ago" around its target rather than treating it as
-        // an ever-widening lookback from now — only when nothing firmer
-        // matched (the ago-window is deliberately fuzzy padding).
-        if constraints.isEmpty {
-            if let window = NLAgent.extractCenteredWindow(fromQuery: residual, now: now, padDays: 3),
+        // Center EVERY "N units ago" around its target — each one is a
+        // recognized constraint, so "today and 90 days ago" intersects to
+        // EMPTY instead of keeping today alone, and "3 weeks ago and
+        // 3 years ago" no longer keeps just the first (codex round-12 P2;
+        // the lone-ago fuzzy padding is unchanged).
+        for match in allCaptures(agoShapePattern, in: residual) {
+            guard let spanRange = Range(match.range, in: residual) else { continue }
+            let span = String(residual[spanRange])
+            // Honest arithmetic keeps the target in the PAST: a legitimate
+            // centered upper is at most target + 3 civil days ≈ now + 2 days;
+            // Calendar CLAMPED an Int.max-day subtraction to TOMORROW under
+            // a Japanese calendar, landing the "window" in the future.
+            if let window = NLAgent.extractCenteredWindow(fromQuery: span, now: now, padDays: 3),
                DateParser.gregorian(matching: Calendar.current)
-                   .component(.era, from: window.upper) == 1 {
+                   .component(.era, from: window.upper) == 1,
+               window.upper <= now.addingTimeInterval(270_000) {
                 constraints.append("\(isoDate(window.lower))..\(isoDate(window.upper))")
-            } else if residual.range(of: agoShapePattern, options: .regularExpression) != nil {
+            } else {
                 // The "N units ago" SHAPE matched but the count is
                 // unrepresentable (Calendar CLAMPS absurd subtractions into
-                // BCE instead of failing, and `isoDate` is era-less) —
-                // recognized, therefore EMPTY, never a vanished constraint
-                // (codex round-11 P1 family).
+                // BCE — or past NOW under some calendars — instead of
+                // failing, and `isoDate` is era-less) — recognized,
+                // therefore EMPTY, never a vanished constraint (codex
+                // rounds 11–12 P1).
                 constraints.append(unresolvableWindow(now: now))
             }
         }
@@ -529,9 +554,7 @@ enum NeedleCallValidator {
            let value = Int(year) {
             constraints.append(yearRange(value))
         }
-        if let future = nextCalendarWindow(in: q, now: now) {
-            constraints.append(future)
-        }
+        constraints.append(contentsOf: nextCalendarWindows(in: q, now: now))
 
         var seen = Set<String>()
         constraints = constraints.filter { seen.insert($0).inserted }
@@ -870,8 +893,8 @@ enum NeedleCallValidator {
         // bare-year alternative and "before 2024-123-01" meant everything
         // before 2024; "6/12/202" decayed to the yearless form (codex
         // rounds 10–11). Month/day take 1–4 digits; validation rejects.
-        let iso = "(?:19|20)\\d{2}-\\d{1,4}-\\d{1,4}"
-        let us = "\\d{1,2}/\\d{1,2}(?:/\\d{1,4})?(?![\\d/])"
+        let iso = "(?:19|20)\\d{2}-{1,2}\\d{1,6}-{1,2}\\d{1,6}"
+        let us = "\\d{1,2}/\\d{1,2}(?:/\\d{1,6})?(?![\\d/])"
         let namedDay = "\(month)\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+(?:19|20)\\d{2})?"
         let namedMonth = "\(month)(?:\\s+(?:19|20)\\d{2})?"
         let relative = "(?:today|yesterday|this\\s+week|last\\s+week|this\\s+month|last\\s+month|this\\s+year|last\\s+year)"
@@ -937,7 +960,7 @@ enum NeedleCallValidator {
         // Users commonly omit the year in compact ranges (`5/1 to 6/15`).
         // DateParser intentionally requires a year for US dates, so supply
         // the range-resolved year here before delegating to it.
-        if let values = captures(#"^(\d{1,2})/(\d{1,2})(?:/((?:19|20)\d{2}|\d{2}))?$"#, in: cleaned),
+        if let values = captures(#"^(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?$"#, in: cleaned),
            values.count >= 2 {
             let explicit: Int? = values.count == 3 ? Int(values[2]).map { value in
                 values[2].count == 2 ? (value >= 70 ? 1900 + value : 2000 + value) : value
@@ -1047,24 +1070,30 @@ enum NeedleCallValidator {
         DateParser.instantName(date)
     }
 
-    private static func nextCalendarWindow(in q: String, now: Date) -> String? {
+    private static func nextCalendarWindows(in q: String, now: Date) -> [String] {
         let cal = Calendar.current
-        let component: Calendar.Component
-        if containsPhrase(q, "next week") { component = .weekOfYear }
-        else if containsPhrase(q, "next month") { component = .month }
-        else if containsPhrase(q, "next year") { component = .year }
-        else { return nil }
-        // ONE derivation: `DateParser.nextPeriod` tiles with
-        // `currentPeriod` by construction — gap-proof anchors (Nuuk,
-        // codex round-5), a tiling exclusive upper from the following
-        // period's resolved start (Apia skipped civil day, codex round-6
-        // P3), and the forward walk past Foundation's stale preceding
-        // interval (Apia Friday-start weeks, codex round-7 P3). 1 s before
-        // the exclusive upper is inside the period's final civil day — the
-        // inclusive day name the canonical form wants.
-        guard let next = DateParser.nextPeriod(
-            of: component, now: now, calendar: cal) else { return nil }
-        return "\(isoDate(next.lowerBound))..\(isoDate(next.upperBound.addingTimeInterval(-1)))"
+        // EVERY matched next-period constrains — the first-match rule kept
+        // next week alone out of "next week and next year" even when their
+        // intersection is empty (codex round-12 P2).
+        let phrases: [(String, Calendar.Component)] = [
+            ("next week", .weekOfYear), ("next month", .month), ("next year", .year),
+        ]
+        var windows: [String] = []
+        for (phrase, component) in phrases where containsPhrase(q, phrase) {
+            // ONE derivation: `DateParser.nextPeriod` tiles with
+            // `currentPeriod` by construction — gap-proof anchors (Nuuk,
+            // codex round-5), a tiling exclusive upper from the following
+            // period's resolved start (Apia skipped civil day, codex
+            // round-6 P3), and the forward walk past Foundation's stale
+            // preceding interval (Apia Friday-start weeks, codex round-7
+            // P3). 1 s before the exclusive upper is inside the period's
+            // final civil day — the inclusive day name the canonical form
+            // wants.
+            guard let next = DateParser.nextPeriod(
+                of: component, now: now, calendar: cal) else { continue }
+            windows.append("\(isoDate(next.lowerBound))..\(isoDate(next.upperBound.addingTimeInterval(-1)))")
+        }
+        return windows
     }
 
     private static func explicitYear(in raw: String) -> Int? {

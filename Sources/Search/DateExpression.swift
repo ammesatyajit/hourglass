@@ -268,7 +268,25 @@ public enum DateParser {
             return nil
         }
 
-        guard let start = cal.date(byAdding: component, value: -value, to: now) else { return nil }
+        // Calendar CLAMPS unrepresentable subtractions instead of failing:
+        // `last:<Int.max>d` wrapped to TOMORROW under a Japanese calendar
+        // (then `start...now` trapped) and clamped to 4713 BCE under
+        // Gregorian (then matched all history). Cap the lookback at a
+        // horizon Foundation handles honestly (~300k years); a count past
+        // it is recognized but unresolvable, so the caller makes it EMPTY
+        // (codex round-12 P1).
+        let unitSeconds: Double
+        switch component {
+        case .minute: unitSeconds = 60
+        case .hour: unitSeconds = 3_600
+        case .day: unitSeconds = 86_400
+        case .weekOfYear: unitSeconds = 604_800
+        case .month: unitSeconds = 2_629_800
+        default: unitSeconds = 31_557_600
+        }
+        guard Double(value) * unitSeconds <= 1e13,
+              let start = cal.date(byAdding: component, value: -value, to: now),
+              start <= now else { return nil }
         return start...now
     }
 
@@ -449,7 +467,12 @@ public enum DateParser {
     public static func parseStrictTimestampBounds(
         _ s: String
     ) -> (floor: Date, ceil: Date, nearest: Date, ceilNanos: Int64)? {
-        let pattern = #"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,60}))?(?:Z|([+-])(\d{2}):(\d{2}))$"#
+        // ASCII digits ONLY: NSRegularExpression's \d matches every
+        // Unicode decimal digit, and `Character.wholeNumberValue` in the
+        // decimal complement read them too — "….١Z" parsed to −0.9 s while
+        // `Int64(nsDigits)` silently produced a DIFFERENT integer cutoff
+        // (codex round-12 P3).
+        let pattern = #"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,60}))?(?:Z|([+-])([0-9]{2}):([0-9]{2}))$"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
         else { return nil }
@@ -515,19 +538,34 @@ public enum DateParser {
     /// expresses both directions exactly, which Date (a binary Double with
     /// a ~119 ns ulp in the present era) cannot (codex round-11 P2).
     static func nanosCeil(wholeSeconds: Double, fractionDigits: String) -> Int64 {
-        guard wholeSeconds >= -9.3e9, wholeSeconds <= 9.2e9,
-              let whole = Int64(exactly: wholeSeconds) else {
+        guard let whole = Int64(exactly: wholeSeconds) else {
             return wholeSeconds < 0 ? Int64.min : Int64.max
         }
         let padded = fractionDigits.padding(toLength: max(9, fractionDigits.count), withPad: "0", startingAt: 0)
         let nsDigits = String(padded.prefix(9))
         var ns = Int64(nsDigits) ?? 0
         if padded.dropFirst(9).contains(where: { $0 != "0" }) { ns += 1 }
+        // Saturate ONLY beyond the representable range — the old magnitude
+        // guard clipped valid years near the Int64 horizon ("2293-01-01"
+        // returned Int64.max; its exact cutoff fits — codex round-12 P3).
+        // A negative whole second with a positive fraction can overflow the
+        // multiply even when the SUM fits; retry shifted by one second.
         let (scaled, overflow1) = whole.multipliedReportingOverflow(by: 1_000_000_000)
-        guard !overflow1 else { return whole < 0 ? Int64.min : Int64.max }
-        let (total, overflow2) = scaled.addingReportingOverflow(ns)
-        guard !overflow2 else { return Int64.max }
-        return total
+        if !overflow1 {
+            let (total, overflow2) = scaled.addingReportingOverflow(ns)
+            if !overflow2 { return total }
+            return whole < 0 ? Int64.min : Int64.max
+        }
+        let (shiftedWhole, carryOverflow) = whole.addingReportingOverflow(whole < 0 ? 1 : -1)
+        let (shiftedScaled, overflow3) = carryOverflow
+            ? (Int64(0), true)
+            : shiftedWhole.multipliedReportingOverflow(by: 1_000_000_000)
+        if !overflow3 {
+            let adjustment: Int64 = whole < 0 ? ns - 1_000_000_000 : ns + 1_000_000_000
+            let (total, overflow4) = shiftedScaled.addingReportingOverflow(adjustment)
+            if !overflow4 { return total }
+        }
+        return whole < 0 ? Int64.min : Int64.max
     }
 
     /// Sign-aware exact comparison of a Double against the decimal
@@ -618,52 +656,57 @@ public enum DateParser {
         df.formatOptions = [.withInternetDateTime]
         df.timeZone = TimeZone(identifier: "UTC")
         let t = date.timeIntervalSinceReferenceDate
-        let whole = t.rounded(.down)
-        let frac = t - whole // exact: whole and t share the binade
-        let baseDate = Date(timeIntervalSinceReferenceDate: whole)
-        let base = df.string(from: baseDate)
-        guard frac > 0 else { return base }
-        // EXACT decimal of the fraction — a Double is a dyadic rational and
-        // `%f` with enough digits prints its exact value. A shortest-round-
-        // trip serialization moved on the wire: execution reads the decimal
-        // DIRECTIONALLY (floor for lowers, ceiling for uppers), so a
-        // nearest-round-trip digit string put a generated rolling bound
-        // 119 ns away from the instant the window actually meant (codex
-        // round-11 P2); exactness also fixes the epoch-adjacent fractions
-        // that shortest-round-trip couldn't express (codex round-11 P3).
-        var digits = String(format: "%.140f", frac)
-        digits.removeFirst(2) // "0."
-        while digits.count > 3, digits.hasSuffix("0") { digits.removeLast() }
-        guard digits.contains(where: { $0 != "0" }) else { return base }
+        // EXACT decimal of t — a Double is a dyadic rational and `%f` with
+        // enough digits prints its exact value. NEVER Double subtraction
+        // for the fraction: near the epoch `t - floor(t)` rounds to 1.0
+        // and −1e-18 s serialized as the PREVIOUS whole second (codex
+        // round-12 P3). Execution reads the decimal DIRECTIONALLY (floor
+        // for lowers, ceiling for uppers), so a nearest-round-trip digit
+        // string also put a generated rolling bound 119 ns off (codex
+        // round-11 P2).
+        let parts = exactDecimalParts(t)
+        let intMagnitude = Double(parts.int) ?? t.rounded(.towardZero)
+        if parts.frac.isEmpty {
+            return df.string(from: date)
+        }
+        // Civil floor second + fractional digits. Negative values express
+        // the fraction as the decimal complement against the PRECEDING
+        // whole second (−0.25 s → 1999-12-31T23:59:59.75Z).
+        let whole: Double = parts.sign ? -(intMagnitude + 1) : intMagnitude
+        var digits = parts.sign ? decimalComplement(parts.frac) : parts.frac
+        let base = df.string(from: Date(timeIntervalSinceReferenceDate: whole))
         if digits.count > 60 {
             // Finer than the 60-digit wire grammar (a sub-attosecond
-            // residue near the epoch): round the decimal UP at the grammar
-            // boundary. Parsing is directional, so truncating would move
-            // the named instant EARLIER; the error here is below 1e-60 s.
-            var head = Array(digits.prefix(60))
-            var index = head.count - 1
-            var carry = true
-            while carry, index >= 0 {
-                let d = head[index].wholeNumberValue ?? 0
-                if d == 9 {
-                    head[index] = "0"
-                } else {
-                    head[index] = Character(String(d + 1))
-                    carry = false
-                }
-                index -= 1
-            }
-            if carry {
-                // Carried past the fraction entirely: next whole second.
-                return df.string(from: Date(timeIntervalSinceReferenceDate: whole + 1))
-            }
-            digits = String(head)
-            while digits.count > 3, digits.hasSuffix("0") { digits.removeLast() }
+            // residue near the epoch): TRUNCATE at the grammar boundary.
+            // Rounding up produced a wire instant whose parsed floor was
+            // LATER than the Date being named (1e-61 s named 1e-60 s —
+            // codex round-12 P3); truncation names an instant at most
+            // 1e-60 s EARLIER, which never excludes a row a lower bound
+            // owed or admits one an upper bound excluded by more than the
+            // sub-attosecond residue itself.
+            digits = String(digits.prefix(60))
+        }
+        while digits.count > 3, digits.hasSuffix("0") { digits.removeLast() }
+        // The wire convention keeps at least millisecond width (".750Z",
+        // never ".75Z") — exactDecimalParts hands back fully-trimmed digits.
+        while digits.count < 3 { digits.append("0") }
+        guard digits.contains(where: { $0 != "0" }) else {
+            // Everything inside the wire cap truncated away (|residue|
+            // below 1e-60 s, or beyond the 140-digit print for the
+            // sub-zeptosecond Dates): the floor second is the closest
+            // EARLIER instant the grammar can express.
+            return base
         }
         return base.replacingOccurrences(of: "Z", with: ".\(digits)Z")
     }
 
     static func parseISO(_ s: String, calendar cal: Calendar) -> Date? {
+        // SHAPE first: `split` omits empty subsequences, so "2024--03-01"
+        // read as March 2024 and "2024-001-01" accepted a three-digit
+        // month (codex round-12 P2). One dash between fields, 1-2 digit
+        // month and day — anything else is not this literal.
+        guard s.range(of: #"^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$"#,
+                      options: .regularExpression) != nil else { return nil }
         let parts = s.split(separator: "-")
         guard parts.count == 3,
               let y = Int(parts[0]), parts[0].count == 4,
@@ -813,14 +856,31 @@ public enum DateParser {
             // floor in every zone.
             afterPart = gregorian(matching: cal).component(.era, from: previousDay) == 1
                 ? "after:\(gregorianDayName(previousDay, calendar: cal))"
-                : "after:\(instantName(range.lowerBound))"
+                : "after:\(instantName(wireClamped(range.lowerBound)))"
         } else {
-            afterPart = "after:\(instantName(range.lowerBound))"
+            afterPart = "after:\(instantName(wireClamped(range.lowerBound)))"
         }
         let beforePart = range.upperBound == hiDay.start
             ? "before:\(gregorianDayName(hiDay.start, calendar: cal))"
-            : "before:\(instantName(range.upperBound))"
+            : "before:\(instantName(wireClamped(range.upperBound)))"
         return "\(afterPart) \(beforePart)"
+    }
+
+    /// The earliest instant the era-less wire grammar can express:
+    /// 0001-01-01T00:00:00Z. East of UTC, the LOCAL year-one floor is a
+    /// BCE instant in UTC; `instantName` formatted its year-of-era without
+    /// the era and the reparse landed a year LATE (codex round-12 P3).
+    /// Clamping forward loses only the sub-day BCE sliver, which precedes
+    /// every expressible wire time (and every real message by millennia).
+    static let wireFloorInstant: Date = {
+        var g = Calendar(identifier: .gregorian)
+        g.timeZone = TimeZone(identifier: "UTC") ?? g.timeZone
+        return g.date(from: DateComponents(era: 1, year: 1, month: 1, day: 1))
+            ?? Date(timeIntervalSinceReferenceDate: -63_113_904_000)
+    }()
+
+    static func wireClamped(_ date: Date) -> Date {
+        date < wireFloorInstant ? wireFloorInstant : date
     }
 
     /// Gregorian `YYYY-MM-DD` name of the civil day containing `date`

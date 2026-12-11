@@ -272,12 +272,15 @@ public enum ScopedPersonQuery {
                 let remainder = (query as NSString)
                     .replacingCharacters(in: m.range, with: " ")
                 if let target = cal.date(byAdding: .day, value: -totalDays, to: now),
+                   // Honest arithmetic keeps the target in the PAST.
+                   // Calendar CLAMPS absurd subtractions instead of
+                   // failing: "Int.max days ago" came back as a window
+                   // around 4713 BCE under Gregorian and around TOMORROW
+                   // under Japanese (codex rounds 11–12 P1). Either way
+                   // the recognized count is unresolvable — EMPTY below.
+                   target <= now,
                    let lo = cal.date(byAdding: .day, value: -pad, to: target),
                    let hi = cal.date(byAdding: .day, value: pad, to: target),
-                   // Calendar CLAMPS absurd subtractions instead of failing:
-                   // "Int.max days ago" came back as a real window around
-                   // 4713 BCE. A point-window before 1 AD matches nothing —
-                   // say so honestly (codex round-11 P1 family).
                    DateParser.gregorian(matching: cal).component(.era, from: hi) == 1 {
                     let label = "around \(n) \(unit)\(n == 1 ? "" : "s") ago"
                     // The ago span itself is EXCLUDED from the remainder:
@@ -305,12 +308,31 @@ public enum ScopedPersonQuery {
         // 2026-12-11; the bridge itself is codex round-8 P2). Resolution
         // goes through `resolveDateArg` so a contradictory or unresolvable
         // expression arrives as the EMPTY window, never a dropped filter.
-        let operatorKeywords = #"(?i)\b(between|after|before|since|until|through|thru)\b"#
-        if query.range(of: operatorKeywords, options: .regularExpression) != nil,
-           let serialized = NeedleCallValidator.explicitWindow(in: query, now: now),
-           let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
-            return constrained(r, label: boundedWindowLabel(for: r, serialized: serialized),
-                               remainder: query, now: now)
+        // "to" and ".." are range connectors too — without them the
+        // single-day branch consumed the FIRST endpoint of "May 1 to
+        // May 10" and of "2024-05-01..2024-05-04" (codex round-12 P2).
+        // Both are gated on the needle actually finding a window, so a
+        // conversational "talk to Sam" never reaches resolveDateArg.
+        let operatorKeywords = #"(?i)(\b(between|after|before|since|until|through|thru|to)\b|\.\.)"#
+        if query.range(of: operatorKeywords, options: .regularExpression) != nil {
+            if let serialized = NeedleCallValidator.explicitWindow(in: query, now: now),
+               let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
+                return constrained(r, label: boundedWindowLabel(for: r, serialized: serialized),
+                                   remainder: query, now: now)
+            }
+            // The canonical wire form itself ("2024-05-01..2024-05-04")
+            // is not part of the needle's prose grammar; resolve it
+            // directly rather than letting the single-day branch keep
+            // its first endpoint (codex round-12 P2).
+            let wirePair = #"\b((?:19|20)\d{2}-\d{1,2}-\d{1,2})\.\.((?:19|20)\d{2}-\d{1,2}-\d{1,2})\b"#
+            if let pairRange = query.range(of: wirePair, options: .regularExpression) {
+                let serialized = String(query[pairRange])
+                if let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
+                    return constrained(r, label: "in \(serialized)",
+                                       remainder: strippingAll(serialized, from: query),
+                                       now: now)
+                }
+            }
         }
 
         // 1c. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
@@ -327,7 +349,7 @@ public enum ScopedPersonQuery {
             // calendar, and self-intersection shifted injected-calendar
             // windows.
             return constrained(day.window, label: day.label,
-                               remainder: strippingFirst(day.matched, from: query), now: now)
+                               remainder: strippingAll(day.matched, from: query), now: now)
         }
 
         // 2. Coarse relative phrases.
@@ -359,12 +381,12 @@ public enum ScopedPersonQuery {
                        "last year", "this year", "yesterday", "today"] {
             if containsWholePhrase(lower, phrase), let r = calendarPhrase(phrase) {
                 return constrained(r, label: phrase,
-                                   remainder: strippingFirst(phrase, from: query), now: now)
+                                   remainder: strippingAll(phrase, from: query), now: now)
             }
         }
         if containsWholePhrase(lower, "recently"), let r = range(daysBack: 30) {
             return constrained(r, label: "recently",
-                               remainder: strippingFirst("recently", from: query), now: now)
+                               remainder: strippingAll("recently", from: query), now: now)
         }
 
         // 2b. "next week/month/year" — real calendar windows. These used to
@@ -376,17 +398,26 @@ public enum ScopedPersonQuery {
         for (phrase, unit) in nextPhrases where containsWholePhrase(lower, phrase) {
             if let r = DateParser.nextPeriod(of: unit, now: now, calendar: cal) {
                 return constrained(r, label: phrase,
-                                   remainder: strippingFirst(phrase, from: query), now: now)
+                                   remainder: strippingAll(phrase, from: query), now: now)
             }
         }
 
         // 3. "in <Month> [<Year>]".
         if let monthRange = parseNamedMonth(from: query, now: now, calendar: cal) {
-            let monthSpan = #"(?i)\b(?:in\s+|during\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\s*(?:\d{4})?"#
+            // Strip the FIRST month span's text (and its duplicates) only —
+            // the global replace also erased "in June" from "in May and in
+            // June" before the intersection could see it (codex round-12
+            // P2). parseNamedMonth resolves the first month token, so the
+            // first regex match is the branch's own span.
+            let monthSpan = #"(?i)\b(?:in\s+|during\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b(?:\s+\d{4})?"#
+            var remainder = query
+            if let first = query.range(of: monthSpan, options: .regularExpression) {
+                remainder = strippingAll(
+                    String(query[first]).trimmingCharacters(in: .whitespaces),
+                    from: query)
+            }
             return constrained(monthRange.0, label: monthRange.1,
-                               remainder: query.replacingOccurrences(
-                                   of: monthSpan, with: " ", options: .regularExpression),
-                               now: now)
+                               remainder: remainder, now: now)
         }
 
         // 4. Anything the needle's FULL recognizer still finds — "in 1999",
@@ -420,16 +451,17 @@ public enum ScopedPersonQuery {
     /// same zone) the intersection is the identity, so existing windows and
     /// labels are untouched; a disjoint extra constraint yields the honest
     /// EMPTY window.
-    /// `query` with the first word-bounded occurrence of `phrase` removed —
+    /// `query` with EVERY word-bounded occurrence of `phrase` removed —
     /// each branch excludes its OWN span before asking the needle for
     /// REMAINING constraints (self-intersection shifted injected-calendar
-    /// windows by the zone difference).
-    private static func strippingFirst(_ phrase: String, from query: String) -> String {
+    /// windows by the zone difference, and a repeated identical span is
+    /// the SAME constraint, not a second one — "on May 1 and on May 1"
+    /// intersected the supplied calendar's day with the process
+    /// calendar's and returned an eight-hour slice; codex round-12 P3).
+    private static func strippingAll(_ phrase: String, from query: String) -> String {
         let pattern = "(?i)\\b\(NSRegularExpression.escapedPattern(for: phrase))\\b"
-        guard let range = query.range(of: pattern, options: .regularExpression) else {
-            return query
-        }
-        return query.replacingCharacters(in: range, with: " ")
+        return query.replacingOccurrences(
+            of: pattern, with: " ", options: .regularExpression)
     }
 
     private static func constrained(

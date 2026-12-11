@@ -223,6 +223,8 @@ public struct MessageSearch: Sendable {
         phrase: String,
         person: Contact? = nil,
         dateRange: ClosedRange<Date>? = nil,
+        dateLowerNanos: Int64? = nil,
+        dateUpperNanos: Int64? = nil,
         limit: Int? = nil,
         now: Date = Date(),
         caseSensitive: Bool = false,
@@ -249,14 +251,20 @@ public struct MessageSearch: Sendable {
         let combinedConstraint = Self.intersectConstraint(dateRange, parsed.dateRange)
         if case .empty = combinedConstraint { return [] }
 
-        let (dateSQL, dateArgs) = Self.dateClause(constraint: combinedConstraint)
+        let (exactLo, exactHi) = Self.exactBounds(
+            for: combinedConstraint,
+            parsedLower: parsed.exactNanoLower, parsedUpper: parsed.exactNanoUpper,
+            rangeLowerNanos: dateLowerNanos, rangeUpperNanos: dateUpperNanos)
+        let (dateSQL, dateArgs) = Self.dateClause(
+            constraint: combinedConstraint,
+            exactLowerNanos: exactLo, exactUpperNanos: exactHi)
         let (cursorSQL, cursorArgs) = Self.pageCursorClause(
             cursor, order: order, dateColumn: "m.date", rowIDColumn: "m.ROWID"
         )
         let (phraseSQL, phraseArgs) = Self.phraseClause(ast: phraseAST, caseSensitive: caseSensitive)
         let (exactSQL, exactArgs) = Self.exactInstantClause(
             dateColumn: "m.date",
-            lowerNanos: parsed.exactNanoLower, upperNanos: parsed.exactNanoUpper)
+            lowerNanos: exactLo, upperNanos: exactHi)
         let (chatSQL, chatArgs) = Self.chatClause(parsed.chatFilters, contacts: contacts)
         let (chatIDSQL, chatIDArgs) = Self.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = Self.fromClause(parsed.fromFilters, contacts: contacts)
@@ -531,6 +539,8 @@ public struct MessageSearch: Sendable {
         phrase: String,
         person: Contact? = nil,
         dateRange: ClosedRange<Date>? = nil,
+        dateLowerNanos: Int64? = nil,
+        dateUpperNanos: Int64? = nil,
         now: Date = Date(),
         caseSensitive: Bool = false
     ) throws -> Int? {
@@ -552,10 +562,16 @@ public struct MessageSearch: Sendable {
         // Same WHERE clause builders + arg order as `search()`. The phrase
         // clause is empty (AST is empty) so it contributes nothing — identical
         // to `search`'s emitted SQL minus the SELECT/ORDER/LIMIT.
-        let (dateSQL, dateArgs) = Self.dateClause(constraint: combinedConstraint)
+        let (exactLo, exactHi) = Self.exactBounds(
+            for: combinedConstraint,
+            parsedLower: parsed.exactNanoLower, parsedUpper: parsed.exactNanoUpper,
+            rangeLowerNanos: dateLowerNanos, rangeUpperNanos: dateUpperNanos)
+        let (dateSQL, dateArgs) = Self.dateClause(
+            constraint: combinedConstraint,
+            exactLowerNanos: exactLo, exactUpperNanos: exactHi)
         let (exactSQL, exactArgs) = Self.exactInstantClause(
             dateColumn: "m.date",
-            lowerNanos: parsed.exactNanoLower, upperNanos: parsed.exactNanoUpper)
+            lowerNanos: exactLo, upperNanos: exactHi)
         let (chatSQL, chatArgs) = Self.chatClause(parsed.chatFilters, contacts: contacts)
         let (chatIDSQL, chatIDArgs) = Self.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = Self.fromClause(parsed.fromFilters, contacts: contacts)
@@ -1061,6 +1077,17 @@ public struct MessageSearch: Sendable {
             } else {
                 combined = r
             }
+        }
+
+        // Snap the exact cutoffs to the FINAL combined bounds: when a
+        // whole-second range bound (a day edge, a sentinel) won the
+        // intersection, the exact conjunct must carry THAT bound, so the
+        // engines can substitute the exact values for the rounded Date
+        // conversion wholesale — the rounded conversion of `before:T`'s
+        // ceil dropped the final eligible nanosecond (codex round-12 P2).
+        if !contradictory, let c = combined {
+            if let lo = exactNanoLower { exactNanoLower = snappedExactLower(c.lowerBound, instantNanos: lo) }
+            if let hi = exactNanoUpper { exactNanoUpper = snappedExactUpper(c.upperBound, instantNanos: hi) }
         }
 
         return ParsedQuery(
@@ -2166,7 +2193,59 @@ public struct MessageSearch: Sendable {
     /// whole-second calendar bounds EXACTLY (its old Double product was up
     /// to ±64 ns off, enough to strand an exactly-midnight ns row on the
     /// wrong side of this cutoff).
-    static func dateClause(constraint: DateConstraint) -> (String, [DatabaseValueConvertible]) {
+    /// The exact integer-ns value of a FINAL combined lower bound. A
+    /// whole-second Date converts exactly; take the stricter of it and the
+    /// instant cutoff (an `after:` whose floor TIES the whole second can
+    /// still owe one more nanosecond). A non-whole bound can only be an
+    /// instant's own Date, whose exact value IS `instantNanos`.
+    static func snappedExactLower(_ bound: Date, instantNanos: Int64) -> Int64 {
+        let t = bound.timeIntervalSinceReferenceDate
+        guard t == t.rounded() else { return instantNanos }
+        return max(MessageDate.nanosecondsSinceMacEpoch(from: bound), instantNanos)
+    }
+
+    static func snappedExactUpper(_ bound: Date, instantNanos: Int64) -> Int64 {
+        let t = bound.timeIntervalSinceReferenceDate
+        guard t == t.rounded() else { return instantNanos }
+        return min(MessageDate.nanosecondsSinceMacEpoch(from: bound), instantNanos)
+    }
+
+    /// Final exact ns cutoffs for a combined constraint: the strictest of
+    /// the parsed instants' cutoffs, the programmatic range's cutoffs (the
+    /// Ask pipeline's timestamped windows — codex round-12 P2), and the
+    /// winning whole-second Date bound. nil on a side with no exact source;
+    /// the rounded Date conversion then stands (its bounds are whole-second
+    /// or legacy-caller supplied).
+    static func exactBounds(
+        for constraint: DateConstraint,
+        parsedLower: Int64?, parsedUpper: Int64?,
+        rangeLowerNanos: Int64? = nil, rangeUpperNanos: Int64? = nil
+    ) -> (Int64?, Int64?) {
+        guard case .range(let r) = constraint else { return (nil, nil) }
+        var lo: Int64? = nil
+        for cand in [parsedLower, rangeLowerNanos].compactMap({ $0 }) {
+            lo = max(lo ?? Int64.min, cand)
+        }
+        if let l = lo { lo = snappedExactLower(r.lowerBound, instantNanos: l) }
+        var hi: Int64? = nil
+        for cand in [parsedUpper, rangeUpperNanos].compactMap({ $0 }) {
+            hi = min(hi ?? Int64.max, cand)
+        }
+        if let h = hi { hi = snappedExactUpper(r.upperBound, instantNanos: h) }
+        return (lo, hi)
+    }
+
+    static func exactCeilSeconds(_ nanos: Int64) -> Int64 {
+        let q = nanos / 1_000_000_000
+        let r = nanos % 1_000_000_000
+        return r > 0 ? q + 1 : q
+    }
+
+    static func dateClause(
+        constraint: DateConstraint,
+        exactLowerNanos: Int64? = nil,
+        exactUpperNanos: Int64? = nil
+    ) -> (String, [DatabaseValueConvertible]) {
         switch constraint {
         case .unbounded:
             return ("", [])
@@ -2177,10 +2256,18 @@ public struct MessageSearch: Sendable {
         case .range(let range):
             let lo = range.lowerBound
             let hi = range.upperBound
-            let loNS = MessageDate.nanosecondsSinceMacEpoch(from: lo)
-            let hiNS = MessageDate.nanosecondsSinceMacEpoch(from: hi)
-            let loS = MessageDate.secondsSinceMacEpoch(from: lo)
-            let hiS = MessageDate.secondsSinceMacEpoch(from: hi)
+            // The exact cutoffs OVERRIDE the rounded Date conversion
+            // outright — the conversion of an instant's ceil Date rounds to
+            // the nearest representable ns and sat BELOW the true exclusive
+            // cutoff, discarding the final eligible nanosecond in both
+            // engines (codex round-12 P2). parseQuery snapped these to the
+            // final combined bounds, so substituting is sound.
+            let loNS = exactLowerNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: lo)
+            let hiNS = exactUpperNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: hi)
+            let loS: DatabaseValueConvertible = exactLowerNanos.map { exactCeilSeconds($0) }
+                ?? MessageDate.secondsSinceMacEpoch(from: lo)
+            let hiS: DatabaseValueConvertible = exactUpperNanos.map { exactCeilSeconds($0) }
+                ?? MessageDate.secondsSinceMacEpoch(from: hi)
             let sql = """
                 AND (
                       (m.date > 1000000000000 AND m.date >= ? AND m.date < ?)

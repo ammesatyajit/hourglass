@@ -264,6 +264,21 @@ public protocol NLAgentTools: Sendable {
         order: MessageSearch.SortOrder
     ) async throws -> [MessageSearch.Result]
 
+    /// `search` carrying the EXACT integer-ns cutoffs of a timestamped
+    /// window. Date (a Double) holds ~119 ns in the present era, so the
+    /// Ask pipeline's sub-second windows lost both exact endpoints on the
+    /// way into SQL (codex round-12 P2). nil nanos mean "the Date bound is
+    /// exact as converted" (whole-second bounds). Defaulted to forward to
+    /// the plain `search` so mocks keep compiling.
+    func search(
+        query: String,
+        dateRange: ClosedRange<Date>?,
+        dateLowerNanos: Int64?,
+        dateUpperNanos: Int64?,
+        limit: Int?,
+        order: MessageSearch.SortOrder
+    ) async throws -> [MessageSearch.Result]
+
     /// Like `search` but pre-sorts the SQL result by date ASCENDING (oldest
     /// first) and returns the top-1 match. Used by `find_oldest_message`
     /// intent. Most efficient when the underlying query has filters that
@@ -351,6 +366,14 @@ public protocol NLAgentTools: Sendable {
         in dateRange: ClosedRange<Date>?
     ) async throws -> Int
 
+    /// Exact-cutoff variant — see the nanos-aware `search`.
+    func countMatching(
+        query: String,
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?,
+        upperNanos: Int64?
+    ) async throws -> Int
+
     /// The single oldest match for `query` within `dateRange`. Clearer
     /// sibling of `oldestMatching` that accepts a window — the LLM uses
     /// this when locating the START of a topical cluster ("when did the
@@ -360,6 +383,14 @@ public protocol NLAgentTools: Sendable {
     func firstMatching(
         query: String,
         in dateRange: ClosedRange<Date>?
+    ) async throws -> MessageSearch.Result?
+
+    /// Exact-cutoff variant — see the nanos-aware `search`.
+    func firstMatching(
+        query: String,
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?,
+        upperNanos: Int64?
     ) async throws -> MessageSearch.Result?
 
     /// Fetch `before` messages BEFORE and `after` messages AFTER `date`
@@ -393,6 +424,15 @@ public protocol NLAgentTools: Sendable {
     /// scope to last N weeks).
     func readMessages(
         in dateRange: ClosedRange<Date>?,
+        with personName: String?,
+        limit: Int
+    ) async throws -> [MessageSearch.Result]
+
+    /// Exact-cutoff variant — see the nanos-aware `search`.
+    func readMessages(
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?,
+        upperNanos: Int64?,
         with personName: String?,
         limit: Int
     ) async throws -> [MessageSearch.Result]
@@ -437,10 +477,14 @@ public protocol NLAgentTools: Sendable {
     /// parsed a timestamped `since` — Date (a Double) carries only ~119 ns
     /// of precision in the present era, and nearest-rounding re-classified
     /// rows within that slack into the BEFORE history (codex round-11 P2).
+    /// `untilNanos` mirrors `cutoffNanos` for the window's EXCLUSIVE upper
+    /// bound (codex round-12 P2 — the after-count's cap needs the same
+    /// exactness as its floor).
     func friendsMadeSince(
         _ cutoff: Date,
         cutoffNanos: Int64?,
         until: Date?,
+        untilNanos: Int64?,
         minAfter: Int,
         minAfterShare: Double,
         maxBefore: Int,
@@ -478,6 +522,15 @@ public protocol NLAgentTools: Sendable {
         in dateRange: ClosedRange<Date>?,
         limit: Int
     ) async throws -> [MessageSearch.Result]
+
+    /// Exact-cutoff variant — see the nanos-aware `search`.
+    func readMessagesInChats(
+        rowIDs: [Int64],
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?,
+        upperNanos: Int64?,
+        limit: Int
+    ) async throws -> [MessageSearch.Result]
 }
 
 public extension NLAgentTools {
@@ -491,6 +544,46 @@ public extension NLAgentTools {
         limit: Int?
     ) async throws -> [MessageSearch.Result] {
         try await search(query: query, dateRange: dateRange, limit: limit, order: .descending)
+    }
+
+    // Defaults for the exact-cutoff variants: forward to the plain shapes,
+    // dropping the nanos. Mocks and lightweight conformers keep compiling
+    // and keep observing the calls they already spy on; production
+    // overrides these with real exact-cutoff plumbing.
+    func search(
+        query: String,
+        dateRange: ClosedRange<Date>?,
+        dateLowerNanos: Int64?,
+        dateUpperNanos: Int64?,
+        limit: Int?,
+        order: MessageSearch.SortOrder
+    ) async throws -> [MessageSearch.Result] {
+        try await search(query: query, dateRange: dateRange, limit: limit, order: order)
+    }
+    func countMatching(
+        query: String, in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?, upperNanos: Int64?
+    ) async throws -> Int {
+        try await countMatching(query: query, in: dateRange)
+    }
+    func firstMatching(
+        query: String, in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?, upperNanos: Int64?
+    ) async throws -> MessageSearch.Result? {
+        try await firstMatching(query: query, in: dateRange)
+    }
+    func readMessages(
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?, upperNanos: Int64?,
+        with personName: String?, limit: Int
+    ) async throws -> [MessageSearch.Result] {
+        try await readMessages(in: dateRange, with: personName, limit: limit)
+    }
+    func readMessagesInChats(
+        rowIDs: [Int64], in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?, upperNanos: Int64?, limit: Int
+    ) async throws -> [MessageSearch.Result] {
+        try await readMessagesInChats(rowIDs: rowIDs, in: dateRange, limit: limit)
     }
 
     func availableContactNames() async -> [String] { [] }
@@ -535,7 +628,7 @@ public extension NLAgentTools {
     }
     func rawSearchSQL(sql: String, limit: Int) async throws -> [[String: String]] { [] }
     func plansInWindow(in dateRange: ClosedRange<Date>?, limit: Int) async throws -> [MessageSearch.Result] { [] }
-    func friendsMadeSince(_ cutoff: Date, cutoffNanos: Int64?, until: Date?, minAfter: Int, minAfterShare: Double, maxBefore: Int, limit: Int) async throws -> [NewFriend] { [] }
+    func friendsMadeSince(_ cutoff: Date, cutoffNanos: Int64?, until: Date?, untilNanos: Int64?, minAfter: Int, minAfterShare: Double, maxBefore: Int, limit: Int) async throws -> [NewFriend] { [] }
 
     /// Default: no resolution. The production `MessageSearchTools` overrides
     /// this with the real AddressBook + chat.db lookup. Mocks that exercise
@@ -589,6 +682,20 @@ public struct MessageSearchTools: NLAgentTools {
         limit: Int?,
         order: MessageSearch.SortOrder
     ) async throws -> [MessageSearch.Result] {
+        try await search(
+            query: query, dateRange: dateRange,
+            dateLowerNanos: nil, dateUpperNanos: nil,
+            limit: limit, order: order)
+    }
+
+    public func search(
+        query: String,
+        dateRange: ClosedRange<Date>?,
+        dateLowerNanos: Int64?,
+        dateUpperNanos: Int64?,
+        limit: Int?,
+        order: MessageSearch.SortOrder
+    ) async throws -> [MessageSearch.Result] {
         // Route to FTS when fresh, INSTR otherwise — same policy as
         // SearchViewModel.search. We make the cheap freshness check here
         // rather than caching at init so a long-lived `MessageSearchTools`
@@ -599,6 +706,8 @@ public struct MessageSearchTools: NLAgentTools {
             results = try fts.search(
                 phrase: query,
                 dateRange: dateRange,
+                dateLowerNanos: dateLowerNanos,
+                dateUpperNanos: dateUpperNanos,
                 limit: limit,
                 order: order
             )
@@ -606,6 +715,8 @@ public struct MessageSearchTools: NLAgentTools {
             results = try instr.search(
                 phrase: query,
                 dateRange: dateRange,
+                dateLowerNanos: dateLowerNanos,
+                dateUpperNanos: dateUpperNanos,
                 limit: limit,
                 order: order
             )
@@ -904,6 +1015,15 @@ public struct MessageSearchTools: NLAgentTools {
         query: String,
         in dateRange: ClosedRange<Date>?
     ) async throws -> Int {
+        try await countMatching(query: query, in: dateRange, lowerNanos: nil, upperNanos: nil)
+    }
+
+    public func countMatching(
+        query: String,
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?,
+        upperNanos: Int64?
+    ) async throws -> Int {
         // Perf Pass C (Codex #4 step ②): push a true SQL/FTS `COUNT(*)` down
         // when the query is a FILTER-ONLY shape (no free-text needle), so we
         // don't materialize and body-decode every matching row just to count
@@ -915,22 +1035,38 @@ public struct MessageSearchTools: NLAgentTools {
         // Route through the SAME engine `search()` would pick (FTS when fresh,
         // INSTR otherwise) so the count agrees with what a real search returns.
         if shouldUseFTS(), let fts {
-            if let n = try fts.aggregateCount(phrase: query, dateRange: dateRange) {
+            if let n = try fts.aggregateCount(
+                phrase: query, dateRange: dateRange,
+                dateLowerNanos: lowerNanos, dateUpperNanos: upperNanos) {
                 return n
             }
         } else {
-            if let n = try instr.aggregateCount(phrase: query, dateRange: dateRange) {
+            if let n = try instr.aggregateCount(
+                phrase: query, dateRange: dateRange,
+                dateLowerNanos: lowerNanos, dateUpperNanos: upperNanos) {
                 return n
             }
         }
         // Not aggregable in SQL — fall back to the exhaustive search + count.
-        let results = try await search(query: query, dateRange: dateRange, limit: nil)
+        let results = try await search(
+            query: query, dateRange: dateRange,
+            dateLowerNanos: lowerNanos, dateUpperNanos: upperNanos,
+            limit: nil, order: .descending)
         return results.count
     }
 
     public func firstMatching(
         query: String,
         in dateRange: ClosedRange<Date>?
+    ) async throws -> MessageSearch.Result? {
+        try await firstMatching(query: query, in: dateRange, lowerNanos: nil, upperNanos: nil)
+    }
+
+    public func firstMatching(
+        query: String,
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?,
+        upperNanos: Int64?
     ) async throws -> MessageSearch.Result? {
         // Perf Pass C (Codex #4 step ②): for a FILTER-ONLY query (no free-text
         // needle) the SQL can `ORDER BY date ASC LIMIT 1` and return the single
@@ -946,10 +1082,15 @@ public struct MessageSearchTools: NLAgentTools {
         // and otherwise keep the exact old behavior (DESC, unlimited, take last).
         if isFilterOnly(query: query) {
             // Filter-only → the oldest SQL row is the true oldest match.
-            return try await search(query: query, dateRange: dateRange, limit: 1,
-                                    order: .ascending).first
+            return try await search(
+                query: query, dateRange: dateRange,
+                dateLowerNanos: lowerNanos, dateUpperNanos: upperNanos,
+                limit: 1, order: .ascending).first
         }
-        let results = try await search(query: query, dateRange: dateRange, limit: nil)
+        let results = try await search(
+            query: query, dateRange: dateRange,
+            dateLowerNanos: lowerNanos, dateUpperNanos: upperNanos,
+            limit: nil, order: .descending)
         // `search` returns DESC (newest first); oldest is the tail.
         return results.last
     }
@@ -1128,6 +1269,18 @@ public struct MessageSearchTools: NLAgentTools {
         with personName: String?,
         limit: Int
     ) async throws -> [MessageSearch.Result] {
+        try await readMessages(
+            in: dateRange, lowerNanos: nil, upperNanos: nil,
+            with: personName, limit: limit)
+    }
+
+    public func readMessages(
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?,
+        upperNanos: Int64?,
+        with personName: String?,
+        limit: Int
+    ) async throws -> [MessageSearch.Result] {
         let safeLimit = max(1, min(limit, 100))
         var parts: [String] = []
         if let name = personName, !name.isEmpty {
@@ -1148,6 +1301,8 @@ public struct MessageSearchTools: NLAgentTools {
         return try await search(
             query: query,
             dateRange: dateRange,
+            dateLowerNanos: lowerNanos,
+            dateUpperNanos: upperNanos,
             limit: safeLimit,
             order: .ascending
         )
@@ -1269,6 +1424,18 @@ public struct MessageSearchTools: NLAgentTools {
         in dateRange: ClosedRange<Date>?,
         limit: Int
     ) async throws -> [MessageSearch.Result] {
+        try await readMessagesInChats(
+            rowIDs: rowIDs, in: dateRange,
+            lowerNanos: nil, upperNanos: nil, limit: limit)
+    }
+
+    public func readMessagesInChats(
+        rowIDs: [Int64],
+        in dateRange: ClosedRange<Date>?,
+        lowerNanos: Int64?,
+        upperNanos: Int64?,
+        limit: Int
+    ) async throws -> [MessageSearch.Result] {
         guard !rowIDs.isEmpty else { return [] }
         let safeLimit = max(1, min(limit, 200))
 
@@ -1278,10 +1445,14 @@ public struct MessageSearchTools: NLAgentTools {
         var whereArgs: [DatabaseValueConvertible] = rowIDs.map { $0 }
         var dateClause = ""
         if let range = dateRange {
-            let loNS = MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
-            let hiNS = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
-            let loS = MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
-            let hiS = MessageDate.secondsSinceMacEpoch(from: range.upperBound)
+            // Exact cutoffs override the rounded Date conversion — see
+            // `MessageSearch.dateClause` (codex round-12 P2).
+            let loNS = lowerNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
+            let hiNS = upperNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
+            let loS: DatabaseValueConvertible = lowerNanos.map { MessageSearch.exactCeilSeconds($0) }
+                ?? MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
+            let hiS: DatabaseValueConvertible = upperNanos.map { MessageSearch.exactCeilSeconds($0) }
+                ?? MessageDate.secondsSinceMacEpoch(from: range.upperBound)
             // Half-open `[lo, hi)` like every other date predicate — the
             // NL range producers put the EXCLUSIVE end instant in
             // `upperBound` (DateExpression.swift convention), so inclusive
@@ -1514,6 +1685,7 @@ public struct MessageSearchTools: NLAgentTools {
         _ cutoff: Date,
         cutoffNanos: Int64?,
         until: Date?,
+        untilNanos: Int64?,
         minAfter: Int,
         minAfterShare: Double,
         maxBefore: Int,
@@ -1539,8 +1711,15 @@ public struct MessageSearchTools: NLAgentTools {
         // at Int64.max for distantFuture, so the open-ended case is the
         // same SQL.
         let untilDate = until ?? Date.distantFuture
-        let untilNS = MessageDate.nanosecondsSinceMacEpoch(from: untilDate)
-        let untilS = MessageDate.secondsSinceMacEpoch(from: untilDate)
+        // Exact exclusive upper when supplied — the after-count's cap needs
+        // the same exactness as its floor (codex round-12 P2).
+        let untilNS = untilNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: untilDate)
+        let untilS: DatabaseValueConvertible
+        if let untilNanos {
+            untilS = MessageSearch.exactCeilSeconds(untilNanos)
+        } else {
+            untilS = MessageDate.secondsSinceMacEpoch(from: untilDate)
+        }
         let sql = """
             SELECT h.id AS handle,
                    SUM(CASE WHEN (m.date > 1000000000000 AND m.date < ?)

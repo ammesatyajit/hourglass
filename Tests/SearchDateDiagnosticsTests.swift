@@ -1819,11 +1819,14 @@ private struct Round10InertRuntime: LLMRuntime {
 /// Captures the bounds the friends aggregate actually receives.
 private final class Round10FriendsSpyTools: NLAgentTools, @unchecked Sendable {
     var captured: [(cutoff: Date, nanos: Int64?, until: Date?)] = []
+    var capturedUntilNanos: [Int64?] = []
     func friendsMadeSince(
-        _ cutoff: Date, cutoffNanos: Int64?, until: Date?, minAfter: Int, minAfterShare: Double,
+        _ cutoff: Date, cutoffNanos: Int64?, until: Date?, untilNanos: Int64?,
+        minAfter: Int, minAfterShare: Double,
         maxBefore: Int, limit: Int
     ) async throws -> [NewFriend] {
         captured.append((cutoff, cutoffNanos, until))
+        capturedUntilNanos.append(untilNanos)
         return []
     }
     func search(
@@ -2124,11 +2127,14 @@ private final class Round11ScopeSpyTools: NLAgentTools, @unchecked Sendable {
 
 private final class Round11FriendsSpyTools: NLAgentTools, @unchecked Sendable {
     var captured: [(cutoff: Date, nanos: Int64?, until: Date?)] = []
+    var capturedUntilNanos: [Int64?] = []
     func friendsMadeSince(
-        _ cutoff: Date, cutoffNanos: Int64?, until: Date?, minAfter: Int, minAfterShare: Double,
+        _ cutoff: Date, cutoffNanos: Int64?, until: Date?, untilNanos: Int64?,
+        minAfter: Int, minAfterShare: Double,
         maxBefore: Int, limit: Int
     ) async throws -> [NewFriend] {
         captured.append((cutoff, cutoffNanos, until))
+        capturedUntilNanos.append(untilNanos)
         return []
     }
     func search(
@@ -2685,12 +2691,16 @@ final class SearchDateReviewRound12Tests: XCTestCase {
         XCTAssertEqual(spy.captured.first?.cutoff, ts.floor)
         XCTAssertEqual(spy.captured.first?.nanos, ts.ceilNanos)
 
-        // A date-only since keeps the whole-second path (no ns needed).
+        // Round 13: a date-only since carries its (exactly-converted)
+        // whole-second cutoff too — the governing cutoff is now decided in
+        // integer nanoseconds everywhere (codex round-12 P2).
         _ = await agent.executeReActTool(
             call: NLToolCall(tool: "friendsMadeSince", args: ["since": .string("2024-03-01")]),
             now: now, maxCandidates: 5,
             lastCandidates: &cands, lastContacts: &contacts)
-        XCTAssertEqual(spy.captured.last?.nanos, nil)
+        let dayStart = try XCTUnwrap(NLAgent.localDayStart("2024-03-01"))
+        XCTAssertEqual(spy.captured.last?.nanos,
+                       MessageDate.nanosecondsSinceMacEpoch(from: dayStart))
     }
 
     /// P2: a rolling lookback reaching before 1 AD serializes an era-safe
@@ -2738,7 +2748,407 @@ final class SearchDateReviewRound12Tests: XCTestCase {
         XCTAssertTrue(ops.contains("after:0001-01-01T"), "instant form, era-safe: \(ops)")
         let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
         let parsed = MessageSearch.parseQuery("x \(ops)", contacts: nil, now: now)
-        XCTAssertEqual(parsed.dateRange?.lowerBound, floor,
-                       "the reparsed lower bound is the exact year-1 floor")
+        // Round 13: east of UTC the LOCAL year-one floor is a BCE instant
+        // the era-less wire grammar cannot express; it clamps forward to
+        // 0001-01-01T00:00:00Z (codex round-12 P3). West of UTC (and at
+        // UTC) the floor reproduces exactly.
+        XCTAssertEqual(parsed.dateRange?.lowerBound,
+                       max(floor, DateParser.wireFloorInstant),
+                       "the reparsed lower bound is the wire-expressible year-1 floor")
+    }
+}
+
+// MARK: - Codex review round 13 (2026-12-11)
+
+/// Captures the exact integer cutoffs the friends aggregate receives.
+private final class Round13FriendsSpyTools: NLAgentTools, @unchecked Sendable {
+    var captured: [(cutoff: Date, nanos: Int64?, until: Date?, untilNanos: Int64?)] = []
+    func friendsMadeSince(
+        _ cutoff: Date, cutoffNanos: Int64?, until: Date?, untilNanos: Int64?,
+        minAfter: Int, minAfterShare: Double,
+        maxBefore: Int, limit: Int
+    ) async throws -> [NewFriend] {
+        captured.append((cutoff, cutoffNanos, until, untilNanos))
+        return []
+    }
+    func search(
+        query: String, dateRange: ClosedRange<Date>?, limit: Int?,
+        order: MessageSearch.SortOrder
+    ) async throws -> [MessageSearch.Result] { [] }
+    func oldestMatching(query: String) async throws -> MessageSearch.Result? { nil }
+    func context(forGUID: String, before: Int, after: Int) async throws -> [MessageSearch.Result] { [] }
+}
+
+/// Captures the exact cutoffs the search tool receives from the executor.
+private final class Round13SearchSpyTools: NLAgentTools, @unchecked Sendable {
+    var captured: [(range: ClosedRange<Date>?, lo: Int64?, hi: Int64?)] = []
+    func search(
+        query: String, dateRange: ClosedRange<Date>?,
+        dateLowerNanos: Int64?, dateUpperNanos: Int64?,
+        limit: Int?, order: MessageSearch.SortOrder
+    ) async throws -> [MessageSearch.Result] {
+        captured.append((dateRange, dateLowerNanos, dateUpperNanos))
+        return []
+    }
+    func search(
+        query: String, dateRange: ClosedRange<Date>?, limit: Int?,
+        order: MessageSearch.SortOrder
+    ) async throws -> [MessageSearch.Result] { [] }
+    func oldestMatching(query: String) async throws -> MessageSearch.Result? { nil }
+    func context(forGUID: String, before: Int, after: Int) async throws -> [MessageSearch.Result] { [] }
+}
+
+/// Pins for the round-12 review findings: calendar-clamped astronomic
+/// counts, the final eligible nanosecond in both engines, exact Ask-window
+/// endpoints, integer friends cutoffs, complete constraint collection in
+/// every path, scoped connected ranges, numeric-endpoint grammar, the
+/// modal-verb month rescue, nanosCeil's representable range, epoch-adjacent
+/// serialization, the wire floor east of UTC, duplicate-span stripping, and
+/// ASCII-only wire digits.
+final class SearchDateReviewRound13Tests: XCTestCase {
+
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+
+    /// Gregorian in the PROCESS zone — scoped intersection tests must not
+    /// mix zones (the needle side always resolves in Calendar.current).
+    private var localGregorian: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = Calendar.current.timeZone
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+
+    private func needleWindow(
+        _ query: String, now: Date
+    ) -> (serialized: String?, resolved: ClosedRange<Date>?) {
+        let args = NeedleCallValidator.arguments(
+            for: NeedleCallValidator.highSignalTool(for: query) ?? "countMessages",
+            query: query, modelArgs: [:], contactNames: [], now: now)
+        return (args["in"]?.asString, NLAgent.resolveDateArg(args, now: now))
+    }
+
+    /// P1: an astronomic `last:` count is recognized-but-unresolvable in
+    /// EVERY calendar — Calendar clamps instead of failing (to 4713 BCE
+    /// under Gregorian, to TOMORROW under Japanese, where `start...now`
+    /// then trapped).
+    func testRelativeDeltaCapsUnrepresentableCounts() {
+        let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        var japanese = Calendar(identifier: .japanese)
+        japanese.timeZone = TimeZone(identifier: "UTC")!
+        for cal in [utc, japanese] {
+            XCTAssertNil(DateParser.parseRelativeDelta(
+                "9223372036854775807d", now: now, calendar: cal))
+            XCTAssertNil(DateParser.parseRelativeDelta(
+                "9999999999999y", now: now, calendar: cal))
+            // Sane lookbacks are untouched.
+            let week = DateParser.parseRelativeDelta("7d", now: now, calendar: cal)
+            XCTAssertEqual(week?.upperBound, now)
+        }
+        // Through the grammar: recognized, therefore EMPTY — never a crash,
+        // never all history.
+        let parsed = MessageSearch.parseQuery(
+            "x last:9223372036854775807d", contacts: nil, now: now)
+        XCTAssertTrue(parsed.dateConstraintIsEmpty)
+    }
+
+    /// P2: the final eligible nanosecond survives BOTH engines' date
+    /// clauses — the exact cutoff overrides the rounded Date conversion,
+    /// which sat BELOW the true exclusive bound.
+    func testExactCutoffOverridesRoundedConversion() throws {
+        let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        let wire = "2026-05-09T06:13:20.00000011920928955078125Z"
+        let exact: Int64 = 800_000_000_000_000_120
+
+        let ts = try XCTUnwrap(DateParser.parseStrictTimestampBounds(wire))
+        XCTAssertEqual(ts.ceilNanos, exact)
+
+        let parsed = MessageSearch.parseQuery("x before:\(wire)", contacts: nil, now: now)
+        XCTAssertEqual(parsed.exactNanoUpper, exact)
+        let range = try XCTUnwrap(parsed.dateRange)
+
+        let (_, instrArgs) = MessageSearch.dateClause(
+            constraint: .range(range),
+            exactLowerNanos: parsed.exactNanoLower,
+            exactUpperNanos: parsed.exactNanoUpper)
+        XCTAssertEqual(instrArgs[1] as? Int64, exact,
+                       "the ns-row upper carries the exact exclusive cutoff")
+        // The row codex probed: 800000000000000119 satisfies `< cutoff`.
+        XCTAssertTrue(800_000_000_000_000_119 < (instrArgs[1] as? Int64 ?? 0))
+
+        let (_, ftsArgs) = FTSSearcher.metaDateClause(
+            range,
+            exactLowerNanos: parsed.exactNanoLower,
+            exactUpperNanos: parsed.exactNanoUpper)
+        XCTAssertEqual(ftsArgs[1] as? Int64, exact)
+
+        // Snapping keeps OTHER constraints authoritative: an `on:` day that
+        // wins the intersection is not widened to the instant's cutoff.
+        // (May 7 LOCAL ends before the instant in every zone the suite
+        // runs; May 8 did not west of UTC.)
+        let both = MessageSearch.parseQuery(
+            "x on:2026-05-07 before:\(wire)", contacts: nil, now: now)
+        let bothRange = try XCTUnwrap(both.dateRange)
+        let dayEnd = bothRange.upperBound
+        XCTAssertTrue(dayEnd < ts.floor, "the day bound won")
+        let snapped = MessageSearch.exactBounds(
+            for: .range(bothRange),
+            parsedLower: both.exactNanoLower, parsedUpper: both.exactNanoUpper)
+        XCTAssertEqual(snapped.1,
+                       MessageDate.nanosecondsSinceMacEpoch(from: dayEnd),
+                       "snapped to the winning whole-second bound")
+    }
+
+    /// P2: a nonempty timestamped Ask range keeps BOTH exact endpoints on
+    /// its way to the tools — [+1 ns, +2 ns) admits exactly the +1 ns row.
+    func testResolveDateWindowCarriesExactEndpoints() async throws {
+        let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        let lo = "2026-05-09T06:13:20.000000001Z"
+        let hi = "2026-05-09T06:13:20.000000002Z"
+        let window = try XCTUnwrap(NLAgent.resolveDateWindow(
+            ["in": .string("\(lo)..\(hi)")], now: now))
+        XCTAssertEqual(window.lowerNanos, 800_000_000_000_000_001)
+        XCTAssertEqual(window.upperNanos, 800_000_000_000_000_002)
+        // The engine-side clause then expresses the window exactly.
+        let (_, args) = MessageSearch.dateClause(
+            constraint: .range(window.range),
+            exactLowerNanos: window.lowerNanos, exactUpperNanos: window.upperNanos)
+        XCTAssertEqual(args[0] as? Int64, 800_000_000_000_000_001)
+        XCTAssertEqual(args[1] as? Int64, 800_000_000_000_000_002)
+
+        // An exactly-empty timestamped pair carries agreeing nanos: [n, n).
+        let empty = try XCTUnwrap(NLAgent.resolveDateWindow(
+            ["in": .string("\(hi)..\(lo)")], now: now))
+        XCTAssertEqual(empty.lowerNanos, empty.upperNanos)
+
+        // A day-bounded window carries no nanos — its Dates convert exactly.
+        let day = try XCTUnwrap(NLAgent.resolveDateWindow(
+            ["in": .string("2026-05-09")], now: now))
+        XCTAssertNil(day.lowerNanos)
+        XCTAssertNil(day.upperNanos)
+
+        // The executor passes the cutoffs through to the search tool.
+        let spy = Round13SearchSpyTools()
+        let agent = NLAgent(runtime: Round10InertRuntime(), tools: spy)
+        var candidates: [MessageSearch.Result] = []
+        var contacts: [DashboardStats.ContactStat] = []
+        _ = await agent.executeReActTool(
+            call: NLToolCall(tool: "search", args: [
+                "query": .string("hello"),
+                "in": .string("\(lo)..\(hi)"),
+            ]),
+            now: now, maxCandidates: 5,
+            lastCandidates: &candidates, lastContacts: &contacts)
+        XCTAssertEqual(spy.captured.first?.lo, 800_000_000_000_000_001)
+        XCTAssertEqual(spy.captured.first?.hi, 800_000_000_000_000_002)
+    }
+
+    /// P2: the friends cutoff is chosen in INTEGER nanoseconds — two floors
+    /// that tie as Doubles still pick the stricter cutoff — and the exact
+    /// exclusive upper rides along.
+    func testFriendsCutoffDecidedInIntegerNanoseconds() async {
+        let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        let spy = Round13FriendsSpyTools()
+        let agent = NLAgent(runtime: Round10InertRuntime(), tools: spy)
+        var candidates: [MessageSearch.Result] = []
+        var contacts: [DashboardStats.ContactStat] = []
+        _ = await agent.executeReActTool(
+            call: NLToolCall(tool: "friendsMadeSince", args: [
+                "since": .string("2026-05-09T06:13:20.000000001Z"),
+                "in": .string("2026-05-09T06:13:20.00000008Z..2026-05-09T06:14:00Z"),
+            ]),
+            now: now, maxCandidates: 5,
+            lastCandidates: &candidates, lastContacts: &contacts)
+        let call = spy.captured.first
+        XCTAssertEqual(call?.nanos, 800_000_000_000_000_080,
+                       "the window's +80 ns floor outranks the +1 ns since")
+        XCTAssertEqual(call?.untilNanos, 800_000_040_000_000_000)
+    }
+
+    /// P2: EVERY recognized phrase constrains in every path — ago windows
+    /// next to named days, second ago windows, second next-periods, and the
+    /// rule-based builder's phrase pairs.
+    func testEveryPathCollectsEveryConstraint() throws {
+        let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+
+        let agoPlusToday = try XCTUnwrap(
+            needleWindow("messages today and 90 days ago", now: now).resolved)
+        XCTAssertEqual(agoPlusToday.lowerBound, agoPlusToday.upperBound)
+
+        let agoPair = try XCTUnwrap(
+            needleWindow("messages from 3 weeks ago and 3 years ago", now: now).resolved)
+        XCTAssertEqual(agoPair.lowerBound, agoPair.upperBound)
+
+        // A LONE ago keeps its deliberate fuzzy padding.
+        let lone = try XCTUnwrap(
+            needleWindow("messages from 3 weeks ago", now: now).resolved)
+        XCTAssertTrue(lone.lowerBound < lone.upperBound)
+
+        let mayNow = utc.date(from: DateComponents(year: 2026, month: 5, day: 15, hour: 12))!
+        let nextPair = try XCTUnwrap(
+            needleWindow("plans next week and next year", now: mayNow).resolved)
+        XCTAssertEqual(nextPair.lowerBound, nextPair.upperBound)
+
+        let (op, _) = RuleBasedQueryBuilder.extractDate(
+            from: "with Sam today and yesterday", isFuzzy: false, now: now)
+        let ops = try XCTUnwrap(op)
+        XCTAssertTrue(ops.contains("on:today"), ops)
+        XCTAssertTrue(ops.contains("on:yesterday"), ops)
+    }
+
+    /// P2: the scoped month branch strips only ITS OWN span — the second
+    /// month still constrains, so "in May and in June" is EMPTY.
+    func testScopedMonthPairIntersects() throws {
+        let now = localGregorian.date(
+            from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        let (window, label) = ScopedPersonQuery.parseWindow(
+            from: "messages with Sam in May and in June",
+            now: now, calendar: localGregorian)
+        let w = try XCTUnwrap(window)
+        XCTAssertEqual(w.lowerBound, w.upperBound, label)
+
+        // A single month is untouched.
+        let (single, _) = ScopedPersonQuery.parseWindow(
+            from: "messages with Sam in May", now: now, calendar: localGregorian)
+        let s = try XCTUnwrap(single)
+        XCTAssertTrue(s.lowerBound < s.upperBound)
+    }
+
+    /// P2: connected ranges reach the range parser in the scoped reader —
+    /// "May 1 to May 10" and the wire form are whole spans, not their
+    /// first day.
+    func testScopedConnectedRangesStayWhole() throws {
+        let now = localGregorian.date(
+            from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        let (window, label) = ScopedPersonQuery.parseWindow(
+            from: "messages with Sam May 1 to May 10",
+            now: now, calendar: localGregorian)
+        let w = try XCTUnwrap(window)
+        let days = w.upperBound.timeIntervalSince(w.lowerBound) / 86_400
+        XCTAssertGreaterThan(days, 9, "\(label): \(w)")
+
+        let (wire, wireLabel) = ScopedPersonQuery.parseWindow(
+            from: "messages with Sam in 2024-05-01..2024-05-04",
+            now: now, calendar: localGregorian)
+        let ww = try XCTUnwrap(wire)
+        let wireDays = ww.upperBound.timeIntervalSince(ww.lowerBound) / 86_400
+        XCTAssertGreaterThan(wireDays, 3, "\(wireLabel): \(ww)")
+    }
+
+    /// P2: date-shaped garbage is consumed as EMPTY in every numeric shape,
+    /// and a valid four-digit slash year is honored.
+    func testNumericEndpointGrammarEdges() throws {
+        let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        for bad in ["before 2024-12345-01", "on 6/12/20245",
+                    "on 2024--03-01", "before 2024-001-01"] {
+            let window = try XCTUnwrap(
+                needleWindow("messages \(bad)", now: now).resolved, bad)
+            XCTAssertEqual(window.lowerBound, window.upperBound, bad)
+        }
+        XCTAssertNil(DateParser.parse("2024-001-01", now: now, calendar: utc))
+        XCTAssertNil(DateParser.parse("2024--03-01", now: now, calendar: utc))
+
+        let valid = try XCTUnwrap(
+            needleWindow("messages before 6/12/2100", now: now).resolved)
+        XCTAssertTrue(valid.lowerBound < valid.upperBound)
+        XCTAssertEqual(DateParser.gregorianYear(of: valid.upperBound.addingTimeInterval(-1),
+                                                calendar: .current), 2100)
+    }
+
+    /// P2: the month rescue keeps the modal verb out — a lowercase "may" in
+    /// a request shape is not a body term; the capitalized month still is.
+    func testModalMayIsNotABodyTerm() {
+        let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        let modal = NeedleCallValidator.arguments(
+            for: "countMessages",
+            query: "may i see my messages from last week",
+            modelArgs: [:], contactNames: [], now: now)
+        XCTAssertEqual(modal["in"]?.asString, "last_week")
+        let body = modal["query"]?.asString?.lowercased() ?? ""
+        XCTAssertFalse(body.contains("may"), "got \(body)")
+
+        // The capitalized month is still body signal.
+        let month = NeedleCallValidator.arguments(
+            for: "countMessages",
+            query: "how many messages mentioned May last week",
+            modelArgs: [:], contactNames: [], now: now)
+        XCTAssertTrue(month["query"]?.asString?.lowercased().contains("may") == true,
+                      "got \(month["query"]?.asString ?? "nil")")
+    }
+
+    /// P3: nanosCeil saturates ONLY beyond Int64 — valid years near the
+    /// horizon keep their exact cutoffs.
+    func testNanosCeilRepresentableRange() throws {
+        let far = try XCTUnwrap(DateParser.parseStrictTimestampBounds("2293-01-01T00:00:00Z"))
+        XCTAssertEqual(far.ceilNanos, 9_214_646_400_000_000_000)
+        XCTAssertNotEqual(far.ceilNanos, Int64.max)
+    }
+
+    /// P3: epoch-adjacent serialization moves no bound by a whole second —
+    /// the fraction comes from the exact decimal of t, never from Double
+    /// subtraction — and sub-wire residue truncates EARLIER, never later.
+    func testEpochAdjacentSerializationIsFloorsafe() throws {
+        // −1e-18 s: the Double-subtraction fraction rounded to 1.0 and the
+        // instant serialized as the PREVIOUS second.
+        let tiny = Date(timeIntervalSinceReferenceDate: -1e-18)
+        let name = DateParser.instantName(tiny)
+        XCTAssertNotEqual(name, "2000-12-31T23:59:59Z")
+        XCTAssertNotEqual(name, "2001-01-01T00:00:00Z")
+        let bounds = try XCTUnwrap(DateParser.parseStrictTimestampBounds(name))
+        XCTAssertLessThanOrEqual(bounds.floor, tiny)
+        XCTAssertLessThan(tiny.timeIntervalSince(bounds.floor), 1e-17)
+
+        // Finer than the wire grammar: truncation names an EARLIER instant.
+        let sub = Date(timeIntervalSinceReferenceDate: 1e-61)
+        let subName = DateParser.instantName(sub)
+        let subParsed = try XCTUnwrap(
+            subName.hasSuffix(":00Z")
+                ? DateParser.parseStrictTimestampBounds("2001-01-01T00:00:00Z")
+                : DateParser.parseStrictTimestampBounds(subName))
+        XCTAssertLessThanOrEqual(subParsed.floor, sub)
+
+        XCTAssertEqual(DateParser.instantName(
+            Date(timeIntervalSinceReferenceDate: 1e-160)), "2001-01-01T00:00:00Z")
+    }
+
+    /// P3: the year-one floor clamps to the earliest wire-expressible
+    /// instant instead of serializing a BCE year without its era.
+    func testWireFloorClampEastOfUTC() throws {
+        var tokyo = Calendar(identifier: .gregorian)
+        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        let tokyoFloor = try XCTUnwrap(tokyo.date(
+            from: DateComponents(era: 1, year: 1, month: 1, day: 1)))
+        let upper = tokyo.date(from: DateComponents(year: 1998, month: 12, day: 31))!
+        let ops = try XCTUnwrap(DateParser.keywordDateOperators(
+            reproducing: tokyoFloor...upper, calendar: tokyo))
+        XCTAssertTrue(ops.contains("after:0001-01-01T00:00:00Z"), ops)
+        XCTAssertEqual(DateParser.wireClamped(tokyoFloor), DateParser.wireFloorInstant)
+    }
+
+    /// P3: a REPEATED identical span is one constraint — the scoped reader
+    /// strips every occurrence of its own matched text, so the supplied
+    /// calendar's whole day survives even when the process zone differs.
+    func testScopedDuplicateSpanIsOneConstraint() throws {
+        var tokyo = Calendar(identifier: .gregorian)
+        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        let now = tokyo.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        let (window, label) = ScopedPersonQuery.parseWindow(
+            from: "messages with Sam on May 1 and on May 1",
+            now: now, calendar: tokyo)
+        let w = try XCTUnwrap(window)
+        let (single, _) = ScopedPersonQuery.parseWindow(
+            from: "messages with Sam on May 1", now: now, calendar: tokyo)
+        XCTAssertEqual(w, try XCTUnwrap(single), label)
+    }
+
+    /// P3: the strict wire grammar reads ASCII digits only — a Unicode
+    /// digit cannot produce divergent timestamp and SQL cutoffs.
+    func testWireGrammarIsASCIIOnly() {
+        XCTAssertNil(DateParser.parseStrictTimestampBounds("2000-12-31T23:59:59.١Z"))
+        XCTAssertNil(DateParser.parseStrictTimestampBounds("٢٠٠٠-12-31T23:59:59Z"))
     }
 }

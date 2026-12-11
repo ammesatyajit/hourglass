@@ -913,7 +913,10 @@ public extension NLAgent {
         lastCandidates: inout [MessageSearch.Result],
         lastContacts: inout [DashboardStats.ContactStat]
     ) async -> ToolObservation {
-        let dateRange: ClosedRange<Date>? = Self.resolveDateArg(call.args, now: now)
+        let dateWindow = Self.resolveDateWindow(call.args, now: now)
+        let dateRange: ClosedRange<Date>? = dateWindow?.range
+        let dateLowerNanos: Int64? = dateWindow?.lowerNanos
+        let dateUpperNanos: Int64? = dateWindow?.upperNanos
 
         switch call.tool {
         case "search":
@@ -926,7 +929,10 @@ public extension NLAgent {
                 let results = try await tools.search(
                     query: query,
                     dateRange: dateRange,
-                    limit: limit
+                    dateLowerNanos: dateLowerNanos,
+                    dateUpperNanos: dateUpperNanos,
+                    limit: limit,
+                    order: .descending
                 )
                 lastCandidates = results
                 // Show up to `searchPreviewCount` results with full bodies.
@@ -1000,12 +1006,16 @@ public extension NLAgent {
                     results = try await tools.readMessagesInChats(
                         rowIDs: chat.chatRowIDs,
                         in: dateRange,
+                        lowerNanos: dateLowerNanos,
+                        upperNanos: dateUpperNanos,
                         limit: limit
                     )
                     scopeNote = chat.isOneToOne ? "" : " (group — no 1:1 found)"
                 } else {
                     results = try await tools.readMessages(
                         in: dateRange,
+                        lowerNanos: dateLowerNanos,
+                        upperNanos: dateUpperNanos,
                         with: personName,
                         limit: limit
                     )
@@ -1101,11 +1111,28 @@ public extension NLAgent {
             }
             let cutoff = [dateRange?.lowerBound, sinceCutoff].compactMap { $0 }.max()
                 ?? Calendar.current.date(byAdding: .year, value: -1, to: now)!
-            // The exact ns rides along only when the `since` instant IS the
-            // governing cutoff.
-            let cutoffNanos = (cutoff == sinceCutoff) ? sinceNanos : nil
-            if let until = dateRange?.upperBound, cutoff >= until {
-                // since=September inside in=March: no intersection.
+            // The governing EXACT cutoff is decided in INTEGER nanoseconds,
+            // not by Date equality — two floors can tie as Doubles while
+            // their integer cutoffs differ by dozens of ns, and picking the
+            // `since` nanos on a tie let rows below the window's own lower
+            // cutoff into the after-count (codex round-12 P2).
+            let windowLowerNs: Int64? = dateRange.map { r in
+                dateLowerNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: r.lowerBound)
+            }
+            let sinceNs: Int64? = sinceCutoff.map { sc in
+                sinceNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: sc)
+            }
+            let cutoffNanos: Int64? = [windowLowerNs, sinceNs].compactMap { $0 }.max()
+            // The window's exact EXCLUSIVE upper rides along for the
+            // after-count's cap (same precision as the floor).
+            let untilNanos: Int64? = dateRange.map { r in
+                dateUpperNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: r.upperBound)
+            }
+            if let until = dateRange?.upperBound,
+               cutoff >= until
+                || (cutoffNanos ?? Int64.min) >= (untilNanos ?? Int64.max) {
+                // since=September inside in=March: no intersection — decided
+                // at integer precision when both cutoffs are exact.
                 lastCandidates = []
                 lastContacts = []
                 return ToolObservation(
@@ -1135,7 +1162,7 @@ public extension NLAgent {
                 // that week (codex round-8 P2, 2026-12-10).
                 let until = dateRange?.upperBound
                 let friends = try await tools.friendsMadeSince(
-                    cutoff, cutoffNanos: cutoffNanos, until: until,
+                    cutoff, cutoffNanos: cutoffNanos, until: until, untilNanos: untilNanos,
                     minAfter: 100, minAfterShare: 0.85, maxBefore: 250, limit: limit)
                 lastCandidates = []
                 let since = NLAgent.formatISODate(cutoff)
@@ -1198,7 +1225,9 @@ public extension NLAgent {
                 return ToolObservation(observation: corrective, summary: "invalid query", failed: true)
             }
             do {
-                let n = try await tools.countMatching(query: query, in: dateRange)
+                let n = try await tools.countMatching(
+                    query: query, in: dateRange,
+                    lowerNanos: dateLowerNanos, upperNanos: dateUpperNanos)
                 // A 0 count on an in:/chat:-only query usually means a keyword
                 // was jammed into the chat-name operator — guide, don't let the
                 // model report a confidently-wrong "0".
@@ -1223,7 +1252,9 @@ public extension NLAgent {
                 return ToolObservation(observation: corrective, summary: "invalid query", failed: true)
             }
             do {
-                let first = try await tools.firstMatching(query: query, in: dateRange)
+                let first = try await tools.firstMatching(
+                    query: query, in: dateRange,
+                    lowerNanos: dateLowerNanos, upperNanos: dateUpperNanos)
                 if let first {
                     lastCandidates = [first]
                     return ToolObservation(
@@ -1678,6 +1709,49 @@ public extension NLAgent {
 
     /// Parse the `in:` arg into a date range. Accepts the same window
     /// vocabulary as `PlanJSON.TimeWindow` plus explicit YYYY-MM-DD..YYYY-MM-DD.
+    /// `resolveDateArg` plus the EXACT integer-ns cutoffs for sides given
+    /// as strict wire timestamps. Date (a Double, ~119 ns ulp in the
+    /// present era) cannot carry a sub-second bound exactly — a +1 ns..+2 ns
+    /// window converted to SQL bounds of +0 ns and +119 ns, admitting rows
+    /// on both sides (codex round-12 P2). nil nanos on a side mean the Date
+    /// bound converts exactly (whole-second day/vocabulary bounds).
+    internal static func resolveDateWindow(
+        _ args: [String: NLToolArg], now: Date
+    ) -> (range: ClosedRange<Date>, lowerNanos: Int64?, upperNanos: Int64?)? {
+        guard let range = resolveDateArg(args, now: now) else { return nil }
+        guard let s = args["in"]?.asString else { return (range, nil, nil) }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        var lowerNanos: Int64? = nil
+        var upperNanos: Int64? = nil
+        let parts = trimmed.components(separatedBy: "..")
+        if parts.count == 2 {
+            let loTS = DateParser.parseStrictTimestampBounds(
+                parts[0].trimmingCharacters(in: .whitespaces))
+            let hiTS = DateParser.parseStrictTimestampBounds(
+                parts[1].trimmingCharacters(in: .whitespaces))
+            if let loTS, let hiTS, loTS.ceilNanos >= hiTS.ceilNanos {
+                // resolveDateArg collapsed this exactly-empty pair to a
+                // degenerate [floor, floor]; the nanos agree so the engines
+                // see [n, n) — empty — rather than a one-sided cutoff.
+                lowerNanos = loTS.ceilNanos
+                upperNanos = loTS.ceilNanos
+            } else {
+                // Attach a side's exact cutoff ONLY when the resolved range
+                // actually carries that side's directional Date — if the
+                // OTHER side was invalid, resolveDateArg already produced
+                // the EMPTY [now, now] and a leftover one-sided cutoff
+                // could re-open a sliver of it.
+                if let loTS, range.lowerBound == loTS.floor {
+                    lowerNanos = loTS.ceilNanos
+                }
+                if let hiTS, range.upperBound == hiTS.ceil {
+                    upperNanos = hiTS.ceilNanos
+                }
+            }
+        }
+        return (range, lowerNanos, upperNanos)
+    }
+
     internal static func resolveDateArg(_ args: [String: NLToolArg], now: Date) -> ClosedRange<Date>? {
         guard let s = args["in"]?.asString else { return nil }
         let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)

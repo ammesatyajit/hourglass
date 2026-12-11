@@ -304,7 +304,14 @@ public enum RuleBasedQueryBuilder {
                 }
                 let op = "last:\(widened)d"
                 let stripped = strippingMatch(in: input, fullRange: m.range)
-                return (op, stripped)
+                // The REST of the phrase vocabulary still constrains —
+                // "today and 90 days ago" kept only one of its two
+                // recognized constraints (codex round-12 P2). The grammar
+                // intersects multiple date operators, so an impossible
+                // combination executes as the EMPTY range.
+                let (phraseOps, remainder) = collectPhraseOps(in: stripped)
+                let ops = ([op] + phraseOps).joined(separator: " ")
+                return (ops, remainder)
             }
         }
 
@@ -316,6 +323,19 @@ public enum RuleBasedQueryBuilder {
         // rows into "photos last week" (codex round-6 P2, 2026-12-10).
         // "recently" stays a rolling 30 days by design — it names no
         // calendar period.
+        // EVERY matched phrase constrains — the first-match rule emitted
+        // `on:yesterday` alone for "today and yesterday" even though their
+        // intersection is empty (codex round-12 P2).
+        let (ops, remainder) = collectPhraseOps(in: input)
+        if !ops.isEmpty { return (ops.joined(separator: " "), remainder) }
+
+        return (nil, input)
+    }
+
+    /// All calendar-phrase operators present in `input`, with every matched
+    /// span stripped. One op per DISTINCT phrase — a repeated phrase is the
+    /// same constraint.
+    private static func collectPhraseOps(in input: String) -> ([String], String) {
         let phrasePatterns: [(String, String)] = [
             (#"(?i)\bthis\s+week\b"#, "on:\"this week\""),
             (#"(?i)\blast\s+week\b"#, "on:\"last week\""),
@@ -327,15 +347,19 @@ public enum RuleBasedQueryBuilder {
             (#"(?i)\btoday\b"#, "on:today"),
             (#"(?i)\brecently\b"#, "last:30d"),
         ]
+        var ops: [String] = []
+        var working = input
         for (pat, op) in phrasePatterns {
-            if let regex = try? NSRegularExpression(pattern: pat),
-               let m = regex.firstMatch(in: input, range: NSRange(input.startIndex..., in: input)) {
-                let stripped = strippingMatch(in: input, fullRange: m.range)
-                return (op, stripped)
+            guard let regex = try? NSRegularExpression(pattern: pat) else { continue }
+            var matched = false
+            while let m = regex.firstMatch(
+                in: working, range: NSRange(working.startIndex..., in: working)) {
+                matched = true
+                working = strippingMatch(in: working, fullRange: m.range)
             }
+            if matched { ops.append(op) }
         }
-
-        return (nil, input)
+        return (ops, working)
     }
 
     /// Convert a unit and count to days. Months ≈ 30, years ≈ 365.

@@ -58,6 +58,8 @@ public struct FTSSearcher: Sendable {
         phrase: String,
         person: Contact? = nil,
         dateRange: ClosedRange<Date>? = nil,
+        dateLowerNanos: Int64? = nil,
+        dateUpperNanos: Int64? = nil,
         limit: Int? = nil,
         now: Date = Date(),
         caseSensitive: Bool = false,
@@ -83,6 +85,8 @@ public struct FTSSearcher: Sendable {
                 phrase: phrase,
                 person: person,
                 dateRange: dateRange,
+                dateLowerNanos: dateLowerNanos,
+                dateUpperNanos: dateUpperNanos,
                 limit: limit,
                 now: now,
                 caseSensitive: caseSensitive,
@@ -150,12 +154,20 @@ public struct FTSSearcher: Sendable {
         let typeSQL = MessageSearch.typeClause(parsed.typeFilters)
         // Date — push down to message_meta.date for speed (the indexed
         // column lives in the mirror, no join needed).
-        let (metaDateSQL, metaDateArgs) = Self.metaDateClause(combinedRange)
-        // Exact integer-ns cutoffs for timestamped operators — the Date
-        // range above is a deliberate SUPERSET (codex round-11 P2).
+        // Exact integer-ns cutoffs for timestamped operators (parsed OR
+        // supplied by the Ask pipeline): they override the rounded Date
+        // conversion inside the date clause itself — the rounded upper sat
+        // BELOW the true exclusive cutoff and dropped the final eligible
+        // nanosecond (codex round-12 P2).
+        let (exactLo, exactHi) = MessageSearch.exactBounds(
+            for: combinedConstraint,
+            parsedLower: parsed.exactNanoLower, parsedUpper: parsed.exactNanoUpper,
+            rangeLowerNanos: dateLowerNanos, rangeUpperNanos: dateUpperNanos)
+        let (metaDateSQL, metaDateArgs) = Self.metaDateClause(
+            combinedRange, exactLowerNanos: exactLo, exactUpperNanos: exactHi)
         let (exactSQL, exactArgs) = MessageSearch.exactInstantClause(
             dateColumn: "meta.date",
-            lowerNanos: parsed.exactNanoLower, upperNanos: parsed.exactNanoUpper)
+            lowerNanos: exactLo, upperNanos: exactHi)
         // Strict keyset cursor — shared builder with the INSTR engine so
         // the predicate and the ORDER BY tie-break below can never drift
         // apart between the two paths.
@@ -485,6 +497,8 @@ public struct FTSSearcher: Sendable {
         phrase: String,
         person: Contact? = nil,
         dateRange: ClosedRange<Date>? = nil,
+        dateLowerNanos: Int64? = nil,
+        dateUpperNanos: Int64? = nil,
         now: Date = Date(),
         caseSensitive: Bool = false
     ) throws -> Int? {
@@ -517,10 +531,15 @@ public struct FTSSearcher: Sendable {
         let (withSQL, withArgs) = MessageSearch.withClause(parsed.withFilters, contacts: contacts)
         let (reactionsSQL, reactionsArgs) = MessageSearch.reactionsClause(parsed.reactionFilters)
         let typeSQL = MessageSearch.typeClause(parsed.typeFilters)
-        let (metaDateSQL, metaDateArgs) = Self.metaDateClause(combinedRange)
+        let (exactLo, exactHi) = MessageSearch.exactBounds(
+            for: combinedConstraint,
+            parsedLower: parsed.exactNanoLower, parsedUpper: parsed.exactNanoUpper,
+            rangeLowerNanos: dateLowerNanos, rangeUpperNanos: dateUpperNanos)
+        let (metaDateSQL, metaDateArgs) = Self.metaDateClause(
+            combinedRange, exactLowerNanos: exactLo, exactUpperNanos: exactHi)
         let (exactSQL, exactArgs) = MessageSearch.exactInstantClause(
             dateColumn: "meta.date",
-            lowerNanos: parsed.exactNanoLower, upperNanos: parsed.exactNanoUpper)
+            lowerNanos: exactLo, upperNanos: exactHi)
 
         let sql = """
             SELECT COUNT(*) AS c
@@ -640,12 +659,20 @@ public struct FTSSearcher: Sendable {
     /// local midnight matched both `on:yesterday` and `on:today` — and the
     /// two engines disagreed about every range's final instant (codex P2,
     /// 2026-12-08).
-    static func metaDateClause(_ range: ClosedRange<Date>?) -> (String, [DatabaseValueConvertible]) {
+    static func metaDateClause(
+        _ range: ClosedRange<Date>?,
+        exactLowerNanos: Int64? = nil,
+        exactUpperNanos: Int64? = nil
+    ) -> (String, [DatabaseValueConvertible]) {
         guard let range else { return ("", []) }
-        let loNS = MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
-        let hiNS = MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
-        let loS = MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
-        let hiS = MessageDate.secondsSinceMacEpoch(from: range.upperBound)
+        // Exact cutoffs override the rounded conversion — see
+        // `MessageSearch.dateClause` (codex round-12 P2).
+        let loNS = exactLowerNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: range.lowerBound)
+        let hiNS = exactUpperNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: range.upperBound)
+        let loS: DatabaseValueConvertible = exactLowerNanos.map { MessageSearch.exactCeilSeconds($0) }
+            ?? MessageDate.secondsSinceMacEpoch(from: range.lowerBound)
+        let hiS: DatabaseValueConvertible = exactUpperNanos.map { MessageSearch.exactCeilSeconds($0) }
+            ?? MessageDate.secondsSinceMacEpoch(from: range.upperBound)
         let sql = """
             AND (
                   (meta.date > 1000000000000 AND meta.date >= ? AND meta.date < ?)
