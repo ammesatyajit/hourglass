@@ -126,16 +126,33 @@ struct TopList: View {
             LazyVStack(spacing: Space.sm) {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
                     if onSelect != nil || shareMessage != nil {
-                        if let popoverContent, popoverSelection?.wrappedValue == entry.id {
-                            // The presentation bridge is attached ONLY to
-                            // the selected row — attaching .popover to all
-                            // 50 rows kept 50 AppKit anchors tracking their
-                            // frames during scroll. The branch flips when
-                            // the selection lands, so the modifier exists
-                            // by presentation time; dismissal clears the
-                            // selection and the branch flips back.
-                            interactiveRow(idx: idx, entry: entry)
-                                .background {
+                        // The presentation bridge exists ONLY behind the
+                        // selected row — attaching .popover to all 50 rows
+                        // kept 50 AppKit anchors tracking their frames
+                        // during scroll. It lives in the row's BACKGROUND
+                        // (not an if/else around the row) so selection
+                        // never changes the row's structural identity:
+                        // hover state survives the click, and the row's
+                        // own Button stays put (codex review of 4da05d3).
+                        // The background appears when the selection lands,
+                        // so the modifier exists by presentation time;
+                        // dismissal clears the selection and it unmounts.
+                        interactiveRow(idx: idx, entry: entry)
+                            .background {
+                                if let popoverContent,
+                                   popoverSelection?.wrappedValue == entry.id {
+                                    // Anchor on the row's trailing edge —
+                                    // the people panel is the LEFT column,
+                                    // so the card opens over the free space
+                                    // to the right; AppKit flips/clamps it
+                                    // on small screens automatically.
+                                    Color.clear
+                                        .popover(
+                                            isPresented: popoverPresented(for: entry.id),
+                                            arrowEdge: .trailing
+                                        ) {
+                                            popoverContent(entry)
+                                        }
                                     // Deterministic scroll dismissal:
                                     // AppKit's transient behavior usually
                                     // closes the popover on outside scroll,
@@ -149,20 +166,7 @@ struct TopList: View {
                                         popoverSelection?.wrappedValue = nil
                                     }
                                 }
-                                // Anchor on the row's trailing edge — the
-                                // people panel is the LEFT column, so the
-                                // card opens over the free space to the
-                                // right; AppKit flips/clamps it on small
-                                // screens automatically.
-                                .popover(
-                                    isPresented: popoverPresented(for: entry.id),
-                                    arrowEdge: .trailing
-                                ) {
-                                    popoverContent(entry)
-                                }
-                        } else {
-                            interactiveRow(idx: idx, entry: entry)
-                        }
+                            }
                     } else {
                         TopListRowContent(
                             rank: idx + 1,
@@ -200,6 +204,12 @@ struct TopList: View {
     /// when the user clicks straight from row A onto row B, B's selection
     /// is already in place by the time A's popover reports its dismissal,
     /// and clearing unconditionally would cancel B's presentation.
+    ///
+    /// Both the comparison AND the clear are deferred one main-queue turn:
+    /// on some AppKit teardown paths A's set(false) runs while the binding
+    /// still reads A (B's selection hasn't committed yet), so a synchronous
+    /// guard passes and cancels B anyway. After the hop the new selection
+    /// has landed and A's teardown becomes a no-op (codex-verified fix).
     private func popoverPresented(for id: String) -> Binding<Bool> {
         guard let popoverSelection else { return .constant(false) }
         return Binding(
@@ -207,8 +217,12 @@ struct TopList: View {
             set: { presented in
                 if presented {
                     popoverSelection.wrappedValue = id
-                } else if popoverSelection.wrappedValue == id {
-                    popoverSelection.wrappedValue = nil
+                } else {
+                    DispatchQueue.main.async {
+                        if popoverSelection.wrappedValue == id {
+                            popoverSelection.wrappedValue = nil
+                        }
+                    }
                 }
             }
         )
@@ -463,6 +477,17 @@ fileprivate struct InteractiveTopListRow: View {
                                 return items
                             }
                         }
+                        if isSharePickerActive {
+                            // Lazy rows unmount offscreen, which would kill
+                            // an open picker at an arbitrary scroll distance
+                            // (codex P2 on 4da05d3). Close it deliberately
+                            // on the first row movement instead — the same
+                            // transient semantics as the profile popover.
+                            DismissPopoverOnRowMovement {
+                                isShowingSharePicker = false
+                                isSharePickerActive = false
+                            }
+                        }
                     }
                     .help("Share your #\(rank) ranking")
                     .accessibilityLabel("Share your number \(rank) ranking with \(entry.displayName)")
@@ -536,8 +561,9 @@ fileprivate struct InteractiveTopListRow: View {
     }
 }
 
-/// Mounted behind the ONE leaderboard row whose popover is presented:
-/// fires `dismiss` as soon as the row's frame moves in window space —
+/// Mounted behind the ONE anchor whose transient popup is presented (the
+/// profile popover's row, or an open share picker's glyph): fires
+/// `dismiss` as soon as that view's frame moves in window space —
 /// i.e. on the first tick of an inner-panel or outer-page scroll (or a
 /// layout shift from a window resize). The first geometry callback only
 /// records the baseline, so presenting never self-dismisses; a >0.5pt
