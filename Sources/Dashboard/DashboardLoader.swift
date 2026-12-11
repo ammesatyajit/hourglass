@@ -583,19 +583,64 @@ public enum DashboardLoader {
     ]
 
     /// On-screen collision key for display names: EQUAL visible names
-    /// collide, and so do LONG names that agree in their first and last
-    /// 10 visible characters — truncation (either mode) can render those
-    /// identically even though the full strings differ (codex round 9:
-    /// 'Alexandria Catherine Anna Elizabeth Montgomery' vs the 'Jane'
-    /// variant produced pixel-identical rows). For names of 20 characters
-    /// or fewer the two ends overlap enough to determine the whole
-    /// string, so short names only collide when they are equal — no
-    /// false positives where no truncation can occur. A spurious hint on
-    /// two long near-identical names is accurate information either way.
+    /// collide, and so do names wide enough to truncate whose MEASURED
+    /// ends agree — truncation (either mode) can render those identically
+    /// even though the full strings differ (codex round 9: '… Catherine
+    /// Anna/Jane Elizabeth Montgomery'; round 10: '… Catherine Anna/Jane
+    /// Westwood', where a CHARACTER-counted end included the one
+    /// distinguishing letter the 320 pt row actually hid). Like the hint
+    /// caps, the key is therefore calibrated in the rendered font's
+    /// POINTS: a name within the whole-safe budget (19 narrow characters,
+    /// the width the 320 pt row renders whole) keys as itself and only
+    /// collides when equal; a wider name keys by its first and last
+    /// ~44 pt — comfortably LESS than either kept end of any truncated
+    /// render we support, so a character the row can hide is never what
+    /// keeps two keys apart. A spurious hint on two long near-identical
+    /// names is accurate information either way.
     private static func nameCollisionKey(_ name: String) -> String {
         let visible = visibleFold(name)
-        guard visible.count > 20 else { return visible }
-        return "\(visible.prefix(10))\u{1}\(visible.suffix(10))"
+        guard nameRenderWidth(visible) > nameWholeSafeWidth else { return visible }
+        return "\(measuredHead(visible, budget: nameEndWidth))"
+            + "\u{1}\(measuredTail(visible, budget: nameEndWidth))"
+    }
+
+    /// The name slot's font (TopList renders names in `.body` medium).
+    private static func nameRenderWidth(_ s: String) -> CGFloat {
+        let body = NSFont.preferredFont(forTextStyle: .body)
+        let font = NSFont.systemFont(ofSize: body.pointSize, weight: .medium)
+        return (s as NSString).size(withAttributes: [.font: font]).width
+    }
+
+    private static let nameWholeSafeWidth: CGFloat =
+        nameRenderWidth(String(repeating: "n", count: 19))
+    private static let nameEndWidth: CGFloat =
+        nameRenderWidth(String(repeating: "n", count: 6))
+
+    /// Longest prefix/suffix whose per-character measured widths sum
+    /// within `budget`. Summing characters overestimates shaped width
+    /// (kerning only shrinks), which keeps the ends CONSERVATIVE — fewer
+    /// characters in the key than the row could ever hide.
+    private static func measuredHead(_ s: String, budget: CGFloat) -> Substring {
+        var end = s.startIndex
+        var width: CGFloat = 0
+        while end < s.endIndex {
+            width += nameRenderWidth(String(s[end]))
+            if width > budget { break }
+            end = s.index(after: end)
+        }
+        return s[..<end]
+    }
+
+    private static func measuredTail(_ s: String, budget: CGFloat) -> Substring {
+        var start = s.endIndex
+        var width: CGFloat = 0
+        while start > s.startIndex {
+            let previous = s.index(before: start)
+            width += nameRenderWidth(String(s[previous]))
+            if width > budget { break }
+            start = previous
+        }
+        return s[start...]
     }
 
     /// The hint slot's actual font (TopList renders hints in `.callout`),

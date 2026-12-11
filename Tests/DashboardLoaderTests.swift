@@ -1049,6 +1049,46 @@ final class DashboardLoaderTests: XCTestCase {
                        "Truncation-ambiguous names need a visible hint.")
         XCTAssertEqual(twins[1].disambiguator, "…0002")
 
+        // Codex round 10: character-counted ends mis-calibrate — these
+        // names differ at the TENTH character from the end ('a Westwood'
+        // vs 'e Westwood'), which a 10-char key treated as distinct while
+        // the 320 pt row hid exactly that character. The key's ends are
+        // measured in the name font's points, smaller than any kept end
+        // a supported row can render, so a hideable character is never
+        // what keeps two keys apart.
+        let westwood = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:+15551110001",
+                displayName: "Alexandria Catherine Anna Westwood",
+                sent: 2, received: 2, total: 4, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+15552220002",
+                displayName: "Alexandria Catherine Jane Westwood",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        XCTAssertEqual(westwood[0].disambiguator, "…0001",
+                       "A mid-name difference the row can hide needs a hint.")
+        XCTAssertEqual(westwood[1].disambiguator, "…0002")
+
+        // Long names whose ENDS differ stay hint-free: the kept head or
+        // tail always shows the difference.
+        let distinctEnds = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:+15551110001",
+                displayName: "Alexandria Catherine Anna Westwood",
+                sent: 2, received: 2, total: 4, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+15552220002",
+                displayName: "Benjamin Christopher Lee Okonkwo",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        XCTAssertNil(distinctEnds[0].disambiguator)
+        XCTAssertNil(distinctEnds[1].disambiguator)
+
         // Short names that differ are NEVER a collision — their ends
         // overlap enough to determine the whole string, and no hint
         // noise may appear on ordinary leaderboards.
