@@ -93,6 +93,15 @@ public final class IndexStore: @unchecked Sendable {
         /// a live database (inserts bump the sequence) — it means old rows
         /// came BACK, i.e. a restore after deletions.
         case sourceRowCount = "source_row_count"
+        /// Linear and double-modded quadratic sums over every ROWID in the
+        /// stamped snapshot. The count/sequence DELTA invariants bound
+        /// growth, but a prune + resurrection + append can net to ordinary
+        /// deltas; these sums pin the below-checkpoint row-identity set,
+        /// and a mismatch triggers an exact subset merge against the
+        /// mirror (prune = legitimate; live row absent from the mirror =
+        /// provenance violation).
+        case sourceRowIDSum = "source_rowid_sum"
+        case sourceRowIDSqSum = "source_rowid_sq_sum"
         /// The highest `date_edited`/`date_retracted` stamp whose row
         /// content the mirror has (re-)ingested, captured in the ingest
         /// snapshot. Two jobs: the FTS serve path EXCLUDES rows whose live
@@ -351,6 +360,8 @@ public final class IndexStore: @unchecked Sendable {
                 try db.execute(sql: "DROP TABLE IF EXISTS conversation_window")
                 try db.execute(sql: "DROP TABLE IF EXISTS messages_fts")
                 try db.execute(sql: "DROP TABLE IF EXISTS message_meta")
+                try db.execute(sql: "DROP TABLE IF EXISTS pending_window_repair")
+                try db.execute(sql: "DROP TABLE IF EXISTS edit_stamp_orphans")
                 try db.execute(sql: "DELETE FROM index_state")
             }
 
@@ -440,6 +451,30 @@ public final class IndexStore: @unchecked Sendable {
                     PRIMARY KEY(window_id, message_rowid)
                 )
             """)
+            // DURABLE window-repair obligations: chats whose message bodies
+            // were re-ingested (edit/unsend reconciliation) but whose
+            // windows have not been rebuilt yet. Written in the SAME
+            // transaction as the body write and retired in the SAME
+            // transaction as the per-chat window rebuild — a process exit
+            // (or a window-write failure) between the two must leave the
+            // obligation on disk, or window_fts keeps nominating by text
+            // that no longer exists while every checkpoint reads caught-up
+            // (Codex round 10).
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS pending_window_repair (
+                    chat_id INTEGER PRIMARY KEY
+                )
+            """)
+            // Mirror rows whose edit stamp has no live counterpart (the
+            // source pruned the row after it was stamped). Excluded from
+            // the reconciliation signature so a prune does not force the
+            // full stamped-row comparison on every quiet tick; cleared the
+            // moment the row re-ingests (e.g. a restore brings it back).
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS edit_stamp_orphans (
+                    rowid INTEGER PRIMARY KEY
+                )
+            """)
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_window_chat ON conversation_window(chat_id)")
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_window_dates ON conversation_window(start_date, end_date)")
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_window_anchor ON conversation_window(anchor_rowid)")
@@ -502,22 +537,28 @@ public final class IndexStore: @unchecked Sendable {
     }
 
     /// Window-corpus generation, read inside an existing transaction so it
-    /// shares the caller's snapshot. 0 for a store that has never written
+    /// shares the caller's snapshot. "" for a store that has never written
     /// windows (ranking against an empty corpus is trivially consistent).
-    static func windowGeneration(db: Database) throws -> Int64 {
-        let raw = try String.fetchOne(
+    ///
+    /// A fresh RANDOM token per bump, not a counter: two mirrors built
+    /// independently from different source histories both counted to the
+    /// same small integer, and a paired source+mirror restore between
+    /// ranking and member capture then matched id, chat, anchor, dates,
+    /// count AND generation while serving the other history's members
+    /// (Codex round 10). Random tokens from independent histories can
+    /// never coincide.
+    static func windowGeneration(db: Database) throws -> String {
+        try String.fetchOne(
             db, sql: "SELECT value FROM index_state WHERE key = ?",
             arguments: [StateKey.windowGeneration.rawValue]
-        )
-        return raw.flatMap(Int64.init) ?? 0
+        ) ?? ""
     }
 
     /// Advance the window-corpus generation. MUST be called inside every
     /// transaction that inserts or deletes conversation-window rows (see
     /// `StateKey.windowGeneration`).
     static func bumpWindowGeneration(db: Database) throws {
-        let next = try windowGeneration(db: db) &+ 1
-        try setState(db: db, key: .windowGeneration, value: "\(next)")
+        try setState(db: db, key: .windowGeneration, value: UUID().uuidString)
     }
 
     // MARK: - Diagnostics

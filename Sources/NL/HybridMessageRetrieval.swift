@@ -469,12 +469,21 @@ extension MessageSearchTools {
         struct ExpectedIdentity {
             let guid: String?
             let rawDate: Int64?
+            /// The mirror's edit stamp at nomination time. The live row
+            /// must still carry EXACTLY this stamp: GUID + date survive an
+            /// edit/unsend, but the content the window was ranked on does
+            /// not — a same-GUID edit landing between member capture and
+            /// this SELECT swapped the served body for one the query never
+            /// matched (Codex round 10). nil (no mirror meta row) stays
+            /// unverifiable and is dropped below like a missing GUID.
+            let editStamp: Int64?
         }
         var identityByRow: [Int64: ExpectedIdentity] = [:]
         for member in members where member.guid != nil || member.date != nil {
             if identityByRow[member.rowid] == nil {
                 identityByRow[member.rowid] = ExpectedIdentity(
-                    guid: member.guid, rawDate: member.date
+                    guid: member.guid, rawDate: member.date,
+                    editStamp: member.editStamp
                 )
             }
         }
@@ -493,6 +502,7 @@ extension MessageSearchTools {
                            m.is_from_me AS is_from_me, m.text AS text,
                            m.attributedBody AS attributedBody,
                            m.associated_message_type AS associated_message_type,
+                           \(IndexBuilder.editStampExpr(chatDB.editStampColumns)) AS live_edit_stamp,
                            h.id AS sender_handle, cmj.chat_id AS chat_id,
                            ch.style AS chat_style, ch.display_name AS chat_display_name,
                            ch.guid AS chat_guid
@@ -535,7 +545,13 @@ extension MessageSearchTools {
                     // date to match (the row's immutable timestamp).
                     guard let expected = expectedIdentities[rowID],
                           expected.guid == (row["guid"] as String?),
-                          expected.guid != nil || expected.rawDate == rawDate
+                          expected.guid != nil || expected.rawDate == rawDate,
+                          // Content-revision pin: same stamp = same body
+                          // version the nomination was ranked on. An edit
+                          // or unsend committed after capture drops the
+                          // member instead of serving rewritten content.
+                          let capturedStamp = expected.editStamp,
+                          capturedStamp == ((row["live_edit_stamp"] as Int64?) ?? 0)
                     else { return nil }
                     let text: String? = row["text"]
                     let blob: Data? = row["attributedBody"]

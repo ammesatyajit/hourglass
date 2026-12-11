@@ -343,6 +343,8 @@ enum ConversationWindowIndexer {
             try db.execute(sql: "DELETE FROM window_member")
             try db.execute(sql: "DELETE FROM window_fts")
             try db.execute(sql: "DELETE FROM conversation_window")
+            // A full rebuild satisfies every outstanding repair.
+            try db.execute(sql: "DELETE FROM pending_window_repair")
             // Readiness keys on the window checkpoint: a rebuild interrupted
             // after its first batch must not present a partial corpus as a
             // ready one. Reset the checkpoint in the same transaction that
@@ -573,6 +575,13 @@ enum ConversationWindowIndexer {
         let windows = makeWindows(from: messages)
         try store.dbQueue.write { db in
             try IndexStore.bumpWindowGeneration(db: db)
+            // Retire this chat's durable repair obligation IN the rebuild's
+            // own transaction: committed windows and a still-pending
+            // obligation can never disagree.
+            try db.execute(
+                sql: "DELETE FROM pending_window_repair WHERE chat_id = ?",
+                arguments: [chatID]
+            )
             if deleteExisting {
                 try db.execute(sql: """
                     DELETE FROM window_fts
@@ -1009,6 +1018,13 @@ struct ConversationWindowMember: Sendable, Equatable, Hashable {
     let rowid: Int64
     let guid: String?
     let date: Int64?
+    /// The mirror's edit stamp for this member AT NOMINATION TIME (nil
+    /// when the mirror row was missing). Materialization requires the
+    /// LIVE stamp to equal it: a same-GUID edit committed between member
+    /// capture and the source materialization SELECT changes the content
+    /// the nomination was ranked on, and GUID identity alone accepted the
+    /// rewritten body (Codex round 10).
+    let editStamp: Int64?
 }
 
 struct ConversationWindowHit: Sendable, Equatable {
@@ -1189,7 +1205,8 @@ enum ConversationWindowIndex {
         let hits = selected.map { id, value in
             let members = memberMap[id]
                 ?? [ConversationWindowMember(
-                    rowid: value.key.anchorRowID, guid: nil, date: nil
+                    rowid: value.key.anchorRowID, guid: nil, date: nil,
+                    editStamp: nil
                 )]
             return ConversationWindowHit(
                 windowID: id,
@@ -1418,21 +1435,39 @@ enum ConversationWindowIndex {
             }
         }
         var vectors: [Int64: [Float]] = [:]
+        var bodies: [Int64: String] = [:]
         for (id, body) in rows {
-            if let vector = encoder.vector(for: body) { vectors[id] = vector }
+            if let vector = encoder.vector(for: body) {
+                vectors[id] = vector
+                bodies[id] = body
+            }
         }
         if !vectors.isEmpty {
             try store.dbQueue.write { db in
+                // The vector was computed OUTSIDE this transaction from a
+                // body read earlier. Guard the write on the window still
+                // carrying that exact body (same guard the background
+                // backfill uses): a rebuild between the read and this
+                // write can reuse the window ID for unrelated text, and an
+                // unconditional id-keyed write then plants the OLD body's
+                // vector on the NEW window — a later dense-only query
+                // retrieved the replacement with zero lexical evidence
+                // (Codex round 10).
                 let statement = try db.makeStatement(sql: """
                     UPDATE conversation_window
                     SET embedding = ?, embedding_hash = ?, embedding_dimensions = ?
                     WHERE id = ?
+                      AND (embedding IS NULL OR embedding_hash IS NULL)
+                      AND EXISTS (
+                          SELECT 1 FROM window_fts f
+                          WHERE f.rowid = conversation_window.id AND f.body = ?
+                      )
                 """)
                 for (id, vector) in vectors {
                     try statement.execute(arguments: [
                         SemanticVectorCodec.encode(vector),
                         SemanticVectorCodec.binarySignature(vector),
-                        vector.count, id,
+                        vector.count, id, bodies[id],
                     ])
                 }
             }
@@ -1463,7 +1498,7 @@ enum ConversationWindowIndex {
     static func members(
         for selected: [RankedWindowKey],
         store: IndexStore,
-        expectedGeneration: Int64? = nil
+        expectedGeneration: String? = nil
     ) throws -> [Int64: [ConversationWindowMember]] {
         guard !selected.isEmpty else { return [:] }
         let byID = Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0) })
@@ -1496,7 +1531,8 @@ enum ConversationWindowIndex {
                        w.end_date        AS end_date,
                        w.message_count   AS message_count,
                        meta.guid         AS guid,
-                       meta.date         AS date
+                       meta.date         AS date,
+                       meta.edit_stamp   AS edit_stamp
                 FROM window_member wm
                 JOIN conversation_window w ON w.id = wm.window_id
                 LEFT JOIN message_meta meta ON meta.rowid = wm.message_rowid
@@ -1517,7 +1553,8 @@ enum ConversationWindowIndex {
                 output[windowID, default: []].append(ConversationWindowMember(
                     rowid: messageID,
                     guid: row["guid"] as String?,
-                    date: row["date"] as Int64?
+                    date: row["date"] as Int64?,
+                    editStamp: row["edit_stamp"] as Int64?
                 ))
             }
             return output

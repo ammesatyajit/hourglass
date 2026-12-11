@@ -158,8 +158,16 @@ public final class SearchViewModel {
         let results: [MessageSearch.Result]
         let baseline: TraversedInterval?
         let detectedColumns: (edited: Bool, retracted: Bool)?
+        /// Chat ROWIDs the query's name-based chat scope matched in the
+        /// serving snapshot (nil = no such scope). Every later page
+        /// re-evaluates the scope in ITS snapshot: a rename can pull a
+        /// previously unseen chat into scope without touching any row,
+        /// checksum, or displayed label (Codex round 10).
+        let chatScope: [Int64]?
     }
     private var activeSearchTask: Task<Result<SearchOutcome, Error>, Never>?
+    /// The chat-scope membership the displayed list was built under.
+    private var resultsChatScope: [Int64]?
 
     // MARK: - Pagination (reach EVERYTHING, one capped page at a time)
 
@@ -355,6 +363,7 @@ public final class SearchViewModel {
         var retractMod2Sum: Int64 = 0
         var homeSum: Int64 = 0
         var homeProd: Int64 = 0
+        var homeHash: Int64 = 0
 
         /// Every term is a COUNT/SUM, so checksums over DISJOINT date
         /// ranges add — appends extend the recorded interval by verifying
@@ -371,7 +380,8 @@ public final class SearchViewModel {
                 retractModSum: a.retractModSum &+ b.retractModSum,
                 retractMod2Sum: a.retractMod2Sum &+ b.retractMod2Sum,
                 homeSum: a.homeSum &+ b.homeSum,
-                homeProd: a.homeProd &+ b.homeProd
+                homeProd: a.homeProd &+ b.homeProd,
+                homeHash: a.homeHash &+ b.homeHash
             )
         }
     }
@@ -460,24 +470,25 @@ public final class SearchViewModel {
         editColumns: (edited: Bool, retracted: Bool)
     ) -> IntervalChecksum? {
         guard loRaw <= hiRaw else { return IntervalChecksum() }
-        // TWO coprime moduli per stamp sum: a single modulus has a blind
-        // spot an ordinary re-edit can hit (one row's stamp advancing by
-        // exactly the modulus preserves the sum — Codex round 9 noted
-        // 1,000,000,007 ns ≈ a 1-second-later re-edit). Fooling both at
-        // once requires the stamp delta to be a multiple of their product
-        // (~10^18 ns ≈ 31 years), outside any realistic write.
+        // TWO coprime moduli per stamp sum, and every term binds the stamp
+        // TO ITS ROW (ROWID × stamp): a single modulus has a blind spot an
+        // ordinary re-edit can hit (advancing by exactly the modulus —
+        // Codex round 9), and a plain stamp sum is a MULTISET sum — a
+        // restore that redistributes the same two stamps across different
+        // rows left count and both sums unchanged while an edited-out row
+        // stayed displayed to exhaustion (Codex round 10, rows 700/701).
         let editN = editColumns.edited
             ? "COUNT(CASE WHEN m.date_edited <> 0 THEN 1 END)" : "0"
         let editS = editColumns.edited
-            ? "COALESCE(SUM(m.date_edited % 1000000007), 0)" : "0"
+            ? "COALESCE(SUM(((m.ROWID % 1000000007) * (m.date_edited % 1000000007)) % 1000000007), 0)" : "0"
         let editS2 = editColumns.edited
-            ? "COALESCE(SUM(m.date_edited % 998244353), 0)" : "0"
+            ? "COALESCE(SUM(((m.ROWID % 998244353) * (m.date_edited % 998244353)) % 998244353), 0)" : "0"
         let retractN = editColumns.retracted
             ? "COUNT(CASE WHEN m.date_retracted <> 0 THEN 1 END)" : "0"
         let retractS = editColumns.retracted
-            ? "COALESCE(SUM(m.date_retracted % 1000000007), 0)" : "0"
+            ? "COALESCE(SUM(((m.ROWID % 1000000007) * (m.date_retracted % 1000000007)) % 1000000007), 0)" : "0"
         let retractS2 = editColumns.retracted
-            ? "COALESCE(SUM(m.date_retracted % 998244353), 0)" : "0"
+            ? "COALESCE(SUM(((m.ROWID % 998244353) * (m.date_retracted % 998244353)) % 998244353), 0)" : "0"
         // Legacy (pre-10.13) rows store `date` in SECONDS since 2001. A
         // seconds row s belongs to the nano interval iff s*1e9 does, i.e.
         // s ∈ [⌈loRaw/1e9⌉, ⌊hiRaw/1e9⌋] — ceil/floor EXACTLY, so adjacent
@@ -487,12 +498,19 @@ public final class SearchViewModel {
         let loSec = (loRaw + 999_999_999) / 1_000_000_000
         let hiSec = hiRaw / 1_000_000_000
         // homeProd is QUADRATIC in ROWID (ROWID² × chat, double-modded to
-        // stay far from overflow): the linear ROWID × chat sum alone has
-        // additive collisions two ordinary re-homes can hit — moving rows
-        // 477+480 one way and 478+479 the other preserves the sum (Codex
-        // round 9). Preserving both the linear and the quadratic term
-        // requires the swapped ROWID multisets to be equal, i.e. no swap
-        // at all.
+        // stay far from overflow) and homeHash weights the chat by a
+        // GUID-CHARACTER digest. Why the GUID: the linear sum alone has
+        // additive collisions two ordinary re-homes can hit (477+480 vs
+        // 478+479 — Codex round 9), linear + quadratic still collide for
+        // {470,474,475} vs {471,472,476} (equal power sums — Codex round
+        // 10), and ANY fixed arithmetic in ROWID is locally polynomial, so
+        // Prouhet–Tarry–Escott families keep producing natural collision
+        // sets no matter the degree. Message GUIDs are uniformly random
+        // UUID strings — adjacent ROWIDs carry UNCORRELATED digests, so no
+        // family of ordinary re-homes cancels the sum (0 collisions in
+        // 200k random-UUID swap trials; chance ≈ 1/1e9 per family).
+        // GUID-less or short-GUID rows fall back to the quadratic ROWID
+        // digest — they are already the documented unverifiable class.
         guard let row = try? Row.fetchOne(d, sql: """
             SELECT COUNT(*)                        AS n,
                    COALESCE(SUM(m.ROWID), 0)       AS rowsum,
@@ -506,7 +524,23 @@ public final class SearchViewModel {
                                                    AS homesum,
                    COALESCE(SUM(((((m.ROWID % 1000003) * (m.ROWID % 1000003)) % 1000000007)
                                  * (COALESCE(cmj.chat_id, 0) % 65521)) % 1000000007), 0)
-                                                   AS homeprod
+                                                   AS homeprod,
+                   COALESCE(SUM(((COALESCE(
+                       unicode(substr(m.guid, 1, 1)) * 134217689 +
+                       unicode(substr(m.guid, 2, 1)) * 67108859 +
+                       unicode(substr(m.guid, 3, 1)) * 33554393 +
+                       unicode(substr(m.guid, 4, 1)) * 16777213 +
+                       unicode(substr(m.guid, 5, 1)) * 8388593 +
+                       unicode(substr(m.guid, 6, 1)) * 4194301 +
+                       unicode(substr(m.guid, 7, 1)) * 2097143 +
+                       unicode(substr(m.guid, 8, 1)) * 1048573 +
+                       unicode(substr(m.guid, 9, 1)) * 524287 +
+                       unicode(substr(m.guid, 10, 1)) * 262139 +
+                       unicode(substr(m.guid, 11, 1)) * 131071 +
+                       unicode(substr(m.guid, 12, 1)) * 65521,
+                       ((m.ROWID % 1048573) * (m.ROWID % 1048573)) % 1000000007
+                   ) % 1000000007) * (COALESCE(cmj.chat_id, 0) % 65521)) % 1000000007), 0)
+                                                   AS homehash
             FROM message m
             LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
             WHERE (m.date > 1000000000000 AND m.date >= ? AND m.date <= ?)
@@ -522,7 +556,8 @@ public final class SearchViewModel {
             retractModSum: (row["retractsum"] as Int64?) ?? 0,
             retractMod2Sum: (row["retractsum2"] as Int64?) ?? 0,
             homeSum: (row["homesum"] as Int64?) ?? 0,
-            homeProd: (row["homeprod"] as Int64?) ?? 0
+            homeProd: (row["homeprod"] as Int64?) ?? 0,
+            homeHash: (row["homehash"] as Int64?) ?? 0
         )
     }
 
@@ -572,12 +607,14 @@ public final class SearchViewModel {
     private func recordTraversedInterval() async {
         guard let db = database, let bounds = Self.intervalBounds(of: results) else {
             traversedInterval = nil
+            resultsChatScope = nil
             return
         }
         let cols = sourceEditColumns ?? Self.detectEditColumns(db)
         sourceEditColumns = cols
         guard let cols else {
             traversedInterval = nil
+            resultsChatScope = nil
             return
         }
         let myGen = searchGeneration
@@ -684,6 +721,13 @@ public final class SearchViewModel {
         // and the ROWID dedupe below would splice two databases into one
         // list. Restart the query from page one on the fresh handle.
         if reopenIfDisplaced() == .reopened {
+            // The restart after a mid-list file replacement is the view
+            // model's own, not a user decision: mark it internal so the
+            // source-engine pin (and streak) survive — the reopen used to
+            // reset them and every later page re-picked a rebuilt mirror
+            // while a post-rebuild edit was invisible to it (Codex
+            // round 10).
+            intervalRestartIsInternal = true
             await search()
             return
         }
@@ -763,12 +807,15 @@ public final class SearchViewModel {
             expectedLabelMap[r.message.chatRowID] = r.message.chatDisplayName ?? ""
         }
         let expectedLabels = expectedLabelMap
+        let expectedChatScope = resultsChatScope
+        let contactsForScope = resolvedContacts
         struct PageOutcome: Sendable {
             let page: [MessageSearch.Result]
             let verdict: IntervalVerdict
             let detectedColumns: (edited: Bool, retracted: Bool)?
             let displayedCurrent: Bool
             let labelsCurrent: Bool
+            let chatScopeCurrent: Bool
         }
         let pageTask = Task.detached(priority: .userInitiated) {
             do {
@@ -784,6 +831,7 @@ public final class SearchViewModel {
                 var verdict: IntervalVerdict = .unverifiable
                 var displayedCurrent = false
                 var labelsCurrent = false
+                var chatScopeCurrent = false
                 var cols = knownEditColumns
                 let probe: (Database, [Int64]) throws -> Void = { d, dates in
                     let detected = cols ?? Self.detectEditColumns(in: d)
@@ -798,6 +846,17 @@ public final class SearchViewModel {
                     labelsCurrent = Self.displayedLabelsCurrent(
                         in: d, expected: expectedLabels
                     )
+                    // Query-SCOPE membership, in the same snapshot: a
+                    // rename can pull a previously unseen chat into a
+                    // name-scoped query without touching one row,
+                    // checksum, or displayed label — and its matches
+                    // behind the cursor would be unreachable forever
+                    // (Codex round 10).
+                    let scopeNow = (try? MessageSearch.chatScopeChatIDs(
+                        phrase: phrase, contacts: contactsForScope,
+                        now: Date(), in: d
+                    )) ?? nil
+                    chatScopeCurrent = scopeNow == expectedChatScope
                 }
                 let res: [MessageSearch.Result]
                 if useFTS, let fts {
@@ -816,7 +875,8 @@ public final class SearchViewModel {
                 return Result<PageOutcome, Error>.success(PageOutcome(
                     page: res, verdict: verdict, detectedColumns: cols,
                     displayedCurrent: displayedCurrent,
-                    labelsCurrent: labelsCurrent
+                    labelsCurrent: labelsCurrent,
+                    chatScopeCurrent: chatScopeCurrent
                 ))
             } catch {
                 return .failure(error)
@@ -842,12 +902,13 @@ public final class SearchViewModel {
             // one failure no lower layer can see; restart instead.
             guard resultsSourceAnchor != nil,
                   currentSourceAnchor() == resultsSourceAnchor else {
-                // INTERNAL restart: keeps the sticky source-engine flag and
-                // the restart streak — a restore-shaped restart that reset
-                // them let the next page re-pick a stale `.ready` mirror
-                // mid-list (Codex round 9).
-                intervalRestartIsInternal = true
-                await search()
+                // Budgeted restart: establishes the source-engine pin,
+                // counts the streak, keeps the internal flag. A plain
+                // internal search here neither pinned nor counted, so a
+                // first-evidence divergence could restart onto the SAME
+                // stale `.ready` mirror and loop without a budget (Codex
+                // rounds 9 + 10).
+                await continuityRestart()
                 return
             }
             // And the BOUNDARY row itself (the anchor is a low-end sample;
@@ -857,8 +918,7 @@ public final class SearchViewModel {
             case .current:
                 break
             case .diverged:
-                intervalRestartIsInternal = true
-                await search()
+                await continuityRestart()
                 return
             case .unverifiable:
                 // A GUID-less boundary can neither prove continuity nor
@@ -873,8 +933,7 @@ public final class SearchViewModel {
             // deleting displayed rows; a re-home changes no row identity
             // but every affected row's chat on screen is now wrong.
             guard pageOutcome.displayedCurrent else {
-                intervalRestartIsInternal = true
-                await search()
+                await continuityRestart()
                 return
             }
             // Labels too: a group rename changes no row identity, but
@@ -883,6 +942,13 @@ public final class SearchViewModel {
             // budgeted continuity path (it is a detected CHANGE, not a
             // restore).
             guard pageOutcome.labelsCurrent else {
+                await continuityRestart()
+                return
+            }
+            // Scope membership: the set of chats a name-scoped query
+            // matches must be the same set the list was built under —
+            // verified in the page's snapshot (see the probe).
+            guard pageOutcome.chatScopeCurrent else {
                 await continuityRestart()
                 return
             }
@@ -1035,10 +1101,16 @@ public final class SearchViewModel {
         canLoadOlder = false
         olderPageCursor = nil
         traversedInterval = nil
+        resultsChatScope = nil
         sourceEditColumns = nil
-        intervalRestartStreak = 0
+        // The source-engine pin and restart streak SURVIVE the reopen: a
+        // file replacement is the view model's own evidence of divergence,
+        // not a user decision to trust the mirror again. Clearing them here
+        // let a replaced-and-rebuilt mirror be re-picked for page two while
+        // a post-rebuild edit was still invisible to it — only a USER
+        // search re-evaluates (Codex round 10). `requestRebuild()` below
+        // protects page one; the pin protects every page after.
         intervalRestartIsInternal = false
-        requireSourceEngineForList = false
         suspendPaginationAfterSearch = false
         self.instrEngine = MessageSearch(database: fresh, contacts: resolvedContacts)
         if let store = indexStore {
@@ -1408,6 +1480,7 @@ public final class SearchViewModel {
             self.canLoadOlder = false
             self.olderPageCursor = nil
             self.traversedInterval = nil
+            self.resultsChatScope = nil
             return
         }
         debounceTask = Task { [weak self] in
@@ -1459,6 +1532,7 @@ public final class SearchViewModel {
             self.canLoadOlder = false
             self.olderPageCursor = nil
             self.traversedInterval = nil
+            self.resultsChatScope = nil
             return
         }
 
@@ -1506,6 +1580,7 @@ public final class SearchViewModel {
         let anchorBefore = currentSourceAnchor()
 
         let knownEditColumns = sourceEditColumns
+        let contactsForScope = resolvedContacts
         let searchTask = Task.detached(priority: .userInitiated) {
             do {
                 // Record the interval baseline INSIDE the engine's serving
@@ -1516,8 +1591,13 @@ public final class SearchViewModel {
                 // out-of-snapshot baseline, and the stale page then
                 // survived verification to exhaustion.
                 var baseline: TraversedInterval?
+                var chatScope: [Int64]?
                 var cols = knownEditColumns
                 let probe: (Database, [Int64]) throws -> Void = { d, dates in
+                    chatScope = try? MessageSearch.chatScopeChatIDs(
+                        phrase: phrase, contacts: contactsForScope,
+                        now: Date(), in: d
+                    )
                     let detected = cols ?? Self.detectEditColumns(in: d)
                     cols = detected
                     guard let detected,
@@ -1555,7 +1635,8 @@ public final class SearchViewModel {
                     )
                 }
                 return .success(SearchOutcome(
-                    results: res, baseline: baseline, detectedColumns: cols
+                    results: res, baseline: baseline, detectedColumns: cols,
+                    chatScope: chatScope
                 ))
             } catch {
                 return .failure(error)
@@ -1595,6 +1676,7 @@ public final class SearchViewModel {
             // resume AFTER the user's clear and re-arm an empty query —
             // Codex round 8).
             self.traversedInterval = searchOutcome.baseline
+            self.resultsChatScope = searchOutcome.chatScope
             // Arm the panel's infinite scroll from the strict cursor: a
             // full first page means older matches may exist, and the last
             // row's `(raw date, ROWID)` is where the next page resumes.
@@ -1629,6 +1711,7 @@ public final class SearchViewModel {
             self.canLoadOlder = false
             self.olderPageCursor = nil
             self.traversedInterval = nil
+            self.resultsChatScope = nil
         }
         self.isSearching = false
     }

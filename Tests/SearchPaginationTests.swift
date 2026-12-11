@@ -1037,4 +1037,283 @@ final class TraversedIntervalContinuityTests: XCTestCase {
             "a deleted row may not be resurrected by a mirror re-pick mid-list"
         )
     }
+
+    /// Codex round 10 F1 (continuation variant): a restore that swaps two
+    /// rows' edit stamps keeps the stamp MULTISET — count and both plain
+    /// mod-sums — identical, while one row's restored body left the query.
+    /// The ROWID-bound stamp terms must still see it.
+    func testSwappedEditStampsBetweenRowsStillRestart() async throws {
+        let url = try makeFixtureURL()
+        let stampA = Self.baseRaw + 600 * Self.hourNS
+        let stampB = Self.baseRaw + 700 * Self.hourNS
+        // Both stamps exist BEFORE the search, on rows 300 and 301 — the
+        // baseline records them.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE message SET date_edited = ? WHERE ROWID = 300",
+                arguments: [stampA]
+            )
+            try db.execute(
+                sql: "UPDATE message SET date_edited = ? WHERE ROWID = 301",
+                arguments: [stampB]
+            )
+        }
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+
+        // The "reverse-order restore": the SAME two stamps, swapped across
+        // the two rows, and row 300's body no longer matches the query.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE message SET date_edited = ?, text = 'gone' WHERE ROWID = 300",
+                arguments: [stampB]
+            )
+            try db.execute(
+                sql: "UPDATE message SET date_edited = ? WHERE ROWID = 301",
+                arguments: [stampA]
+            )
+        }
+        await drain(vm)
+        let got = vm.results.map(\.message.id)
+        XCTAssertFalse(
+            got.contains(300),
+            "a stamp multiset preserved across different rows is still a change"
+        )
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 9)
+    }
+
+    /// Codex round 10 F8: the triples {5470, 5474, 5475} and {5471, 5472,
+    /// 5476} share BOTH the linear and the quadratic ROWID sums. Swapping
+    /// them between two chats — with only the incoming triple matching a
+    /// chat-scoped query, so none of the six is on screen — cancelled both
+    /// membership checksum terms and the three incoming matches stayed
+    /// unreachable. The multiplicative-hash term must break the tie.
+    func testPowerSumCancellingReHomesStillRestartAScopedSearch() async throws {
+        let url = try makeFixtureURL()
+        let fillerBase = Self.baseRaw + 200 * Self.hourNS
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE chat SET display_name = 'MainGroup', style = 43 WHERE ROWID = 1
+                """)
+            try db.execute(sql: """
+                INSERT INTO chat (ROWID, guid, style, display_name)
+                VALUES (2, 'iMessage;+;side-group', 43, 'SideGroup');
+                """)
+            try db.execute(
+                sql: "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (2, 1)"
+            )
+            // Outgoing triple: in scope, NON-matching text.
+            for (i, rowid) in [5470, 5474, 5475].enumerated() {
+                try db.execute(sql: """
+                    INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                    VALUES (?, ?, 'pebble filler', 1, 0, ?)
+                    """, arguments: [rowid, "\(rowid)-OUTGOING-FILLER", fillerBase + Int64(i) * 60])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, ?)",
+                    arguments: [rowid]
+                )
+            }
+            // Incoming triple: matching text, OUT of scope.
+            for (i, rowid) in [5471, 5472, 5476].enumerated() {
+                try db.execute(sql: """
+                    INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                    VALUES (?, ?, ?, 1, 0, ?)
+                    """, arguments: [
+                        rowid, "\(rowid)-INCOMING-MATCH", "cactus hidden \(i)",
+                        fillerBase + Int64(i) * 60 + 30,
+                    ])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (2, ?)",
+                    arguments: [rowid]
+                )
+            }
+        }
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(try ChatDatabase(url: url))
+        vm.sortDescending = true
+        vm.query = "cactus chat:MainGroup"
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        XCTAssertFalse(vm.results.contains { $0.message.id >= 5470 })
+
+        // The swap: each row has exactly one home afterward; linear AND
+        // quadratic chat-weighted sums are unchanged.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE chat_message_join SET chat_id = 2 WHERE message_id IN (5470, 5474, 5475)"
+            )
+            try db.execute(
+                sql: "UPDATE chat_message_join SET chat_id = 1 WHERE message_id IN (5471, 5472, 5476)"
+            )
+        }
+        await drain(vm)
+        let got = Set(vm.results.map(\.message.id))
+        XCTAssertTrue(
+            got.isSuperset(of: [5471, 5472, 5476]),
+            "the swapped-in matches must be served after the restart"
+        )
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 13)
+    }
+
+    /// Codex round 10 F9: renaming a PREVIOUSLY UNSEEN chat into a
+    /// name-scoped query changes no displayed label, no row, and no
+    /// checksum term — but two of its matches already sit behind the
+    /// cursor. The scope-membership signature must force the restart.
+    func testRenamingAChatIntoScopeRecoversItsBehindCursorMatches() async throws {
+        let url = try makeFixtureURL()
+        let hiddenBase = Self.baseRaw + 150 * Self.hourNS
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE chat SET display_name = 'BlueGroup', style = 43 WHERE ROWID = 1
+                """)
+            try db.execute(sql: """
+                INSERT INTO chat (ROWID, guid, style, display_name)
+                VALUES (3, 'iMessage;+;other-crew', 43, 'OtherCrew');
+                """)
+            try db.execute(
+                sql: "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (3, 1)"
+            )
+            for (i, rowid) in [5000, 5001].enumerated() {
+                try db.execute(sql: """
+                    INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                    VALUES (?, ?, ?, 1, 0, ?)
+                    """, arguments: [
+                        rowid, "HIDDEN-\(rowid)", "cactus elsewhere \(i)",
+                        hiddenBase + Int64(i) * 60,
+                    ])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (3, ?)",
+                    arguments: [rowid]
+                )
+            }
+        }
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(try ChatDatabase(url: url))
+        vm.sortDescending = true
+        vm.query = "cactus chat:BlueGroup"
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE chat SET display_name = 'BlueGroup Too' WHERE ROWID = 3"
+            )
+        }
+        await drain(vm)
+        let got = Set(vm.results.map(\.message.id))
+        XCTAssertTrue(
+            got.isSuperset(of: [5000, 5001]),
+            "a chat renamed INTO scope contributes its behind-cursor matches"
+        )
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 12)
+    }
+
+    /// Codex round 10 F10: when the displaced-displayed-row restart is the
+    /// FIRST evidence of divergence, it must ESTABLISH the source pin (and
+    /// pay the restart budget), not merely preserve a pin that doesn't
+    /// exist yet — the old path restarted straight back onto the mirror.
+    func testFirstEvidenceDisplacedRestartEstablishesTheSourcePin() async throws {
+        let url = try makeFixtureURL()
+        let db = try ChatDatabase(url: url)
+        let storeURL = url.deletingLastPathComponent()
+            .appendingPathComponent("index.sqlite")
+        let store = try IndexStore(url: storeURL)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(db, store: store)
+        vm.sortDescending = true
+        vm.query = "cactus"
+        await vm.search()
+        XCTAssertTrue(vm.usingIndex, "page one serves from the healthy mirror")
+        let movedID = vm.results[7].message.id
+
+        // A pure re-home — no edit stamp, mirror still `.ready`, mirror
+        // meta still says chat 1.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                INSERT INTO chat (ROWID, guid, style, display_name)
+                VALUES (2, 'iMessage;+;pin-target', 43, 'Pinned Here');
+                """)
+            try db.execute(
+                sql: "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (2, 1)"
+            )
+            try db.execute(
+                sql: "UPDATE chat_message_join SET chat_id = 2 WHERE message_id = ?",
+                arguments: [movedID]
+            )
+        }
+        await drain(vm)
+        XCTAssertFalse(
+            vm.usingIndex,
+            "the first displaced restart pins the list to the source engine"
+        )
+        XCTAssertEqual(
+            vm.results.first { $0.message.id == movedID }?.message.chatRowID, 2,
+            "the restarted list serves the live membership, not the mirror's"
+        )
+    }
+
+    /// Codex round 10 F11: a whole-file replacement used to CLEAR the pin
+    /// on reopen — the rebuild request protected page one, but once the
+    /// rebuild finished every later continuation re-picked the mirror, and
+    /// a post-rebuild still-matching edit went missing at exhaustion. The
+    /// pin must survive the reopen; only a USER search re-evaluates.
+    func testReopenAfterFileReplacementKeepsTheSourcePin() async throws {
+        let url = try makeFixtureURL()
+        let db = try ChatDatabase(url: url)
+        let storeURL = url.deletingLastPathComponent()
+            .appendingPathComponent("index.sqlite")
+        let store = try IndexStore(url: storeURL)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(db, store: store)
+        vm.sortDescending = true
+        vm.query = "cactus"
+        await vm.search()
+        XCTAssertTrue(vm.usingIndex)
+        let firstEditID = vm.results[10].message.id
+
+        // Establish the pin with a detected edit.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'cactus but reworded', date_edited = ?
+                WHERE ROWID = ?
+                """, arguments: [Self.baseRaw, firstEditID])
+        }
+        await vm.loadOlderResults()
+        XCTAssertFalse(vm.usingIndex, "pinned")
+
+        // Whole-file replacement: identical bytes at a NEW inode.
+        let swap = url.deletingLastPathComponent().appendingPathComponent("swap.db")
+        try FileManager.default.copyItem(at: url, to: swap)
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.moveItem(at: swap, to: url)
+
+        // The reopen restart (internal) — then heal the mirror completely.
+        await vm.loadOlderResults()
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+
+        // A post-rebuild, still-matching edit the healed mirror has not
+        // re-ingested: visible to the source, parity-dropped by the FTS.
+        let secondEditID = vm.results[20].message.id
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'cactus but tweaked', date_edited = ?
+                WHERE ROWID = ?
+                """, arguments: [Self.baseRaw + 1, secondEditID])
+        }
+        await drain(vm)
+        XCTAssertFalse(
+            vm.usingIndex,
+            "the pin survives the reopen until a USER search re-evaluates"
+        )
+        let bodies = Dictionary(
+            uniqueKeysWithValues: vm.results.map { ($0.message.id, $0.message.body) }
+        )
+        XCTAssertEqual(bodies[secondEditID], "cactus but tweaked")
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap + 10)
+    }
 }

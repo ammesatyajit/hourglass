@@ -1349,6 +1349,28 @@ public struct MessageSearch: Sendable {
         return ("AND ch.ROWID IN (\(placeholders))", ids.map { $0 as DatabaseValueConvertible })
     }
 
+    /// ROWIDs of the chats CURRENTLY matched by the query's chat-name
+    /// scope (`chat:`/`in:` terms), ordered, or nil when the query has no
+    /// such scope. Pagination continuity re-evaluates this inside every
+    /// page's serving snapshot: a group RENAME can move a previously
+    /// unseen chat INTO scope without touching one message row, checksum
+    /// term, or displayed label — its matches behind the cursor were
+    /// silently unreachable (Codex round 10). `chatid:` filters are fixed
+    /// ROWIDs and cannot drift, so only name-based scope is evaluated.
+    static func chatScopeChatIDs(
+        phrase: String,
+        contacts: ResolvedContacts,
+        now: Date,
+        in db: Database
+    ) throws -> [Int64]? {
+        let parsed = parseQuery(phrase, contacts: contacts, now: now)
+        guard !parsed.chatFilters.isEmpty else { return nil }
+        let (chatSQL, chatArgs) = chatClause(parsed.chatFilters, contacts: contacts)
+        return try Int64.fetchAll(db, sql: """
+            SELECT ch.ROWID FROM chat ch WHERE 1=1 \(chatSQL) ORDER BY ch.ROWID
+            """, arguments: StatementArguments(chatArgs))
+    }
+
     static func chatClause(
         _ filters: [String],
         contacts: ResolvedContacts
