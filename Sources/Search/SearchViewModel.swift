@@ -204,6 +204,35 @@ public final class SearchViewModel {
         } ?? nil
     }
 
+    /// Continuity of the keyset BOUNDARY row (the row the next page resumes
+    /// strictly after). The anchor stamp samples the source's low end; a
+    /// restore that happens to preserve it could still splice at the
+    /// boundary — so before any append, the boundary row itself must prove
+    /// it is still the same message in the live source.
+    private enum BoundaryState {
+        /// Boundary row exists with the same GUID — safe to append.
+        case current
+        /// Boundary row vanished or is a different message — restart.
+        case diverged
+        /// No GUID to compare (GUID-less row on either side) — neither
+        /// append nor a restart loop; disarm pagination.
+        case unverifiable
+    }
+    private func boundaryRowState() -> BoundaryState {
+        guard let last = results.last?.message, let db = database else {
+            return .diverged
+        }
+        guard let expectedGUID = last.guid else { return .unverifiable }
+        let state = try? db.dbQueue.read { d -> BoundaryState in
+            guard let sourceGUID = try String.fetchOne(
+                d, sql: "SELECT guid FROM message WHERE ROWID = ?",
+                arguments: [last.id]
+            ) else { return .diverged }
+            return sourceGUID == expectedGUID ? .current : .diverged
+        }
+        return state ?? .diverged
+    }
+
     /// Fetch the next (older) page of the CURRENT query and append it.
     ///
     /// Strict keyset pagination: the engine resumes STRICTLY after
@@ -306,8 +335,24 @@ public final class SearchViewModel {
             // engine-level signal green while the fetched rows describe a
             // DIFFERENT database than the rows on screen. Splicing is the
             // one failure no lower layer can see; restart instead.
-            guard currentSourceAnchor() == resultsSourceAnchor else {
+            guard resultsSourceAnchor != nil,
+                  currentSourceAnchor() == resultsSourceAnchor else {
                 await search()
+                return
+            }
+            // And the BOUNDARY row itself (the anchor is a low-end sample;
+            // a restore can preserve it while replacing the middle): the
+            // row the cursor resumes after must still be the same message.
+            switch boundaryRowState() {
+            case .current:
+                break
+            case .diverged:
+                await search()
+                return
+            case .unverifiable:
+                // A GUID-less boundary can neither prove continuity nor
+                // justify a restart loop — stop paging here.
+                canLoadOlder = false
                 return
             }
             // The strict cursor can't re-serve earlier pages' rows, but a
@@ -837,6 +882,12 @@ public final class SearchViewModel {
         // is safe across the actor boundary.
         let fts = ftsEngine
 
+        // One half of the lineage-stamp SANDWICH: read the anchor before
+        // the engine runs and again after it returns; the stamp is trusted
+        // only when both agree, so a restore landing MID-SEARCH can never
+        // label old rows with the replacement database's anchor.
+        let anchorBefore = currentSourceAnchor()
+
         let searchTask = Task.detached(priority: .userInitiated) {
             do {
                 let res: [MessageSearch.Result]
@@ -877,9 +928,15 @@ public final class SearchViewModel {
             // message ID — exactly as `loadOlderResults()` already does.
             var seen = Set<Int64>()
             self.results = res.filter { seen.insert($0.message.id).inserted }
-            // Stamp the lineage these results came from — pagination may
-            // only append while the live source still carries this anchor.
-            self.resultsSourceAnchor = currentSourceAnchor()
+            // Close the lineage-stamp sandwich: trust the stamp only when
+            // the anchor is the same row it was before the engine ran (and
+            // exists at all — an anchor-less source offers pagination no
+            // continuity evidence). Otherwise publish THIS page but leave
+            // the infinite scroll disarmed rather than risk splicing two
+            // databases across pages.
+            let anchorAfter = currentSourceAnchor()
+            let stampValid = anchorAfter != nil && anchorAfter == anchorBefore
+            self.resultsSourceAnchor = stampValid ? anchorAfter : nil
             // Arm the panel's infinite scroll from the strict cursor: a
             // full first page means older matches may exist, and the last
             // row's `(raw date, ROWID)` is where the next page resumes.
@@ -887,7 +944,8 @@ public final class SearchViewModel {
             // from the furthest raw row the engine actually returned, and
             // has-more asks whether the raw page filled the cap.
             self.olderPageCursor = res.last?.pageCursor
-            self.canLoadOlder = res.count >= Self.liveResultCap
+            self.canLoadOlder = stampValid
+                && res.count >= Self.liveResultCap
                 && res.last?.pageCursor != nil
             // Surface the broken date filter through the existing error
             // band (it renders when results are empty — which an

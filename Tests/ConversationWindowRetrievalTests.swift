@@ -2371,6 +2371,70 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         )
     }
 
+    /// Codex round-5 (round 4 #1): two NULL GUIDs prove nothing — a
+    /// GUID-less mirror row may only join a source row whose immutable
+    /// composite (date, sender, direction, type) still matches. An in-place
+    /// replacement of a GUID-less row must drop from results and counts,
+    /// not serve its old body under the row's new chat.
+    func testGUIDlessInteriorReplacementCannotServe() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        try insertSourceChat(source, chatID: 2, displayName: "Bravo")
+        for index in 0..<6 where index != 2 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "interiortoken alpha \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        // Row 3: GUID-less but dated — ingested, carrying no identity.
+        try source.write { db in
+            try db.execute(sql: """
+                INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id, associated_message_type)
+                VALUES (3, NULL, 'interiortoken alpha 2', ?, 0, 101, 0)
+            """, arguments: [
+                MessageDate.nanosecondsSinceMacEpoch(
+                    from: Date(timeIntervalSince1970: 1_700_000_120)
+                ),
+            ])
+            try db.execute(sql: "INSERT INTO chat_message_join(chat_id, message_id) VALUES (1, 3)")
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        let fts = FTSSearcher(store: store, chatDB: chatDB, contacts: emptyContacts)
+        XCTAssertEqual(try fts.search(phrase: "interiortoken").count, 6, "baseline")
+
+        // In-place replacement of the GUID-less row: still NULL GUID, new
+        // body, new timestamp, re-homed to chat 2 — endpoints untouched.
+        try source.write { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'replacement body', date = ?
+                WHERE ROWID = 3
+            """, arguments: [
+                MessageDate.nanosecondsSinceMacEpoch(
+                    from: Date(timeIntervalSince1970: 1_700_900_000)
+                ),
+            ])
+            try db.execute(sql: "UPDATE chat_message_join SET chat_id = 2 WHERE message_id = 3")
+        }
+
+        let served = try fts.search(phrase: "interiortoken")
+        XCTAssertEqual(served.count, 5, "the replaced GUID-less row must drop")
+        XCTAssertFalse(
+            served.contains { $0.message.id == 3 || $0.message.chatRowID == 2 },
+            "old GUID-less body must never surface under the new chat"
+        )
+        XCTAssertEqual(
+            try fts.aggregateCount(phrase: "", dateRange: nil), 5,
+            "counts must drop it too"
+        )
+    }
+
     /// Codex round-4 (round 3 #3): the in-transaction serving gate must
     /// demand checkpoint PARITY, not just identity — a row appended after
     /// the caller's `.ready` pre-filter is real content the mirror lacks,

@@ -98,6 +98,15 @@ extension MessageSearchTools {
 
         for hit in distinctHits {
             var window = hit.memberRowIDs.compactMap { resultMap[$0] }
+            // Chat scope is RE-VALIDATED against the materialized SOURCE
+            // row, not trusted from the window's mirror-side chat: the
+            // mirror only nominates, and a row re-homed (or resolved under
+            // a mirror rebuilt between nomination and materialization) must
+            // not leak another chat's message into a scoped Ask.
+            if let chatIDs = scopeResolution.chatIDs, !chatIDs.isEmpty {
+                let allowed = Set(chatIDs)
+                window.removeAll { !allowed.contains($0.message.chatRowID) }
+            }
             if let range = request.dateRange {
                 // Half-open membership on the STORED timestamp — the
                 // materialized `Date` rounds (~119 ns), so a row 1 ns
@@ -338,18 +347,25 @@ extension MessageSearchTools {
         // row that no longer IS that message. The mirror only NOMINATES;
         // everything served (body, chat, sender) comes from the source row
         // that proved its identity.
-        let expectedGUIDs: [Int64: String?] = try await {
+        struct ExpectedIdentity {
+            let guid: String?
+            let rawDate: Int64?
+        }
+        let expectedIdentities: [Int64: ExpectedIdentity] = try await {
             guard let store = indexStore else { return [:] }
             let placeholders = Array(repeating: "?", count: rowIDs.count).joined(separator: ",")
             return try store.dbQueue.read { db in
-                var map: [Int64: String?] = [:]
+                var map: [Int64: ExpectedIdentity] = [:]
                 let rows = try Row.fetchAll(db, sql: """
-                    SELECT rowid, guid FROM message_meta
+                    SELECT rowid, guid, date FROM message_meta
                     WHERE rowid IN (\(placeholders))
                     """, arguments: StatementArguments(rowIDs))
                 for row in rows {
                     if let rowid: Int64 = row["rowid"] {
-                        map[rowid] = row["guid"] as String?
+                        map[rowid] = ExpectedIdentity(
+                            guid: row["guid"] as String?,
+                            rawDate: row["date"] as Int64?
+                        )
                     }
                 }
                 return map
@@ -400,9 +416,12 @@ extension MessageSearchTools {
                     // ROWID is still the message the mirror nominated. A
                     // nomination with no mirror expectation (shouldn't
                     // happen — the rowIDs CAME from the mirror) is dropped
-                    // too, never trusted.
-                    guard case let .some(expectedGUID) = expectedGUIDs[rowID],
-                          expectedGUID == (row["guid"] as String?)
+                    // too, never trusted. Two NULL GUIDs prove nothing, so
+                    // GUID-less expectations additionally require the raw
+                    // date to match (the row's immutable timestamp).
+                    guard let expected = expectedIdentities[rowID],
+                          expected.guid == (row["guid"] as String?),
+                          expected.guid != nil || expected.rawDate == rawDate
                     else { return nil }
                     let text: String? = row["text"]
                     let blob: Data? = row["attributedBody"]

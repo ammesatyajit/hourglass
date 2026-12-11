@@ -237,20 +237,29 @@ public struct FTSSearcher: Sendable {
             """
         }
 
-        // `AND m.guid IS meta.guid` (NULL-safe) is the PER-ROW identity
-        // check: a mirror row may only join a source row that is the SAME
-        // MESSAGE, not merely the same ROWID. The endpoint fingerprint gate
-        // samples two rows; this closes the interior case it cannot see —
-        // a replacement that preserves both endpoints but rewrites an
-        // interior row (new GUID, new chat membership) would otherwise
-        // serve the OLD body under the NEW chat. A diverged row simply
-        // drops out, like a deleted one.
+        // The PER-ROW identity check: a mirror row may only join a source
+        // row that is the SAME MESSAGE, not merely the same ROWID. The
+        // endpoint fingerprint gate samples two rows; this closes the
+        // interior case it cannot see — a replacement that preserves both
+        // endpoints but rewrites an interior row (new GUID, new chat
+        // membership) would otherwise serve the OLD body under the NEW
+        // chat. A diverged row simply drops out, like a deleted one.
+        // `IS` is NULL-safe; for the rare GUID-LESS mirror row two NULLs
+        // prove nothing, so identity falls back to the row's immutable
+        // composite (date, sender, direction, type) — a replacement row
+        // that happens to reuse the ROWID almost never reuses all four.
         let sql = """
             \(fromClause)
             JOIN chat_message_join cmj ON cmj.message_id = meta.rowid
             JOIN chat ch ON ch.ROWID = cmj.chat_id
             LEFT JOIN handle h ON h.ROWID = meta.handle_id
-            JOIN message m ON m.ROWID = meta.rowid AND m.guid IS meta.guid
+            JOIN message m ON m.ROWID = meta.rowid
+                AND m.guid IS meta.guid
+                AND (meta.guid IS NOT NULL
+                     OR (m.date IS meta.date
+                         AND m.is_from_me IS meta.is_from_me
+                         AND m.handle_id IS meta.handle_id
+                         AND m.associated_message_type IS meta.associated_message_type))
             WHERE \(matchSQL)
               AND meta.associated_message_type = 0
               \(metaDateSQL)
@@ -608,16 +617,23 @@ public struct FTSSearcher: Sendable {
             dateColumn: "meta.date",
             lowerNanos: exactLo, upperNanos: exactHi)
 
-        // Same per-row `m.guid IS meta.guid` identity condition as `search`
-        // — a count must not include mirror rows that no longer describe
-        // the source row at their ROWID.
+        // Same per-row identity condition as `search` (GUID, with the
+        // immutable composite as the GUID-less fallback) — a count must not
+        // include mirror rows that no longer describe the source row at
+        // their ROWID.
         let sql = """
             SELECT COUNT(*) AS c
             FROM idx.message_meta meta
             JOIN chat_message_join cmj ON cmj.message_id = meta.rowid
             JOIN chat ch ON ch.ROWID = cmj.chat_id
             LEFT JOIN handle h ON h.ROWID = meta.handle_id
-            JOIN message m ON m.ROWID = meta.rowid AND m.guid IS meta.guid
+            JOIN message m ON m.ROWID = meta.rowid
+                AND m.guid IS meta.guid
+                AND (meta.guid IS NOT NULL
+                     OR (m.date IS meta.date
+                         AND m.is_from_me IS meta.is_from_me
+                         AND m.handle_id IS meta.handle_id
+                         AND m.associated_message_type IS meta.associated_message_type))
             WHERE 1
               AND meta.associated_message_type = 0
               \(metaDateSQL)

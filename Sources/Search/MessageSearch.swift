@@ -328,16 +328,35 @@ public struct MessageSearch: Sendable {
         let candidateLimit = limit.map { $0 * 8 }
         if let candidateLimit { args.append(candidateLimit) }
 
+        var snapshotHandles: [Int64: [Handle]] = [:]
         let rows: [Row] = try database.dbQueue.read { db in
-            try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+            let fetched = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+            // Participant handles for every result chat, read in the SAME
+            // transaction as the messages (mirrors the FTS path): the
+            // `person` filter and partner-name labels depend on them, and a
+            // chat whose membership changes right after this read must not
+            // re-scope or relabel rows served under the old membership.
+            let chatIDs = Set(fetched.compactMap { $0["chat_id"] as Int64? })
+            for chatID in chatIDs {
+                let raws = try String.fetchAll(db, sql: """
+                    SELECT h.id
+                    FROM chat_handle_join chj
+                    JOIN handle h ON h.ROWID = chj.handle_id
+                    WHERE chj.chat_id = ?
+                    """, arguments: [chatID])
+                snapshotHandles[chatID] = raws.map { Handle(raw: $0) }
+            }
+            return fetched
         }
 
         // Cache: chat_id -> partner display name (for 1:1 we look up the
         // other participant; for groups we use the chat display_name).
         var partnerNameCache: [Int64: String] = [:]
         // Cache: chat_id -> [normalized handles] (for person filtering on
-        // sent messages — we need to know who you sent to).
-        var chatHandlesCache: [Int64: [Handle]] = [:]
+        // sent messages — we need to know who you sent to). Seeded from the
+        // serving snapshot — `handles(forChat:)` finds every result chat
+        // here and never re-queries the live connection.
+        var chatHandlesCache: [Int64: [Handle]] = snapshotHandles
 
         var results: [Result] = []
         results.reserveCapacity(min(rows.count, 256))
