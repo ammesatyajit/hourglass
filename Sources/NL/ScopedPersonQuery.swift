@@ -278,37 +278,26 @@ public enum ScopedPersonQuery {
             guard let lo = cal.date(byAdding: .day, value: -daysBack, to: now) else { return nil }
             return lo...now
         }
-        if lower.contains("last month") {
-            // The PRIOR calendar month, not "last 30 days" — "what did I plan
-            // with X last month" means May when it's June. Upper bound is
-            // THIS month's first instant, EXCLUSIVE: the consumers render
-            // `date < upper` (DateExpression.swift convention), so the old
-            // `− 1 s` upper dropped a message in the month's final second
-            // (codex round-2 P2, 2026-12-08). Both endpoints come from
-            // `dateInterval(of: .month)` — month-ADDITION preserves the
-            // clock time, so in a zone whose month starts at 01:00 (DST
-            // skips midnight, e.g. America/Asuncion Oct 2023) it missed
-            // the first hour of the month (codex round-3 P2, 2026-12-08).
-            // Mid-previous-month probe (15 d — months are ≥ 28 d): a
-            // boundary-adjacent `− 1 s` probe can make `dateInterval(of:)`
-            // nil near a DST gap (codex round-4 P2, 2026-12-08; see
-            // DateParser.previousWeek).
-            if let thisMonth = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)),
-               let prevMonth = cal.dateInterval(
-                   of: .month, for: thisMonth.start.addingTimeInterval(-1_296_000)) {
-                return (prevMonth.start...prevMonth.end, "last month")
+        // Calendar phrases delegate to the ONE producer the keyword engine
+        // uses (DateParser), so "last week" with a person scope is the same
+        // PREVIOUS CALENDAR WEEK the Spotlight operator means — the old
+        // coarse rolling lookbacks (14 d for "last week", 2 d for
+        // "yesterday", 730 d for "last year") included the CURRENT period
+        // and mislabeled the results (codex round-5 P2, 2026-12-10), and
+        // DateParser's derivation is the gap-proof, calendar-agnostic one
+        // (Nuuk/Asunción/Apia/Coptic — see DateParser.previousPeriod).
+        func calendarPhrase(_ phrase: String) -> ClosedRange<Date>? {
+            guard case .range(let r)? = DateParser.parse(phrase, now: now, calendar: cal) else {
+                return nil
+            }
+            return r
+        }
+        for phrase in ["last month", "this month", "last week", "this week",
+                       "last year", "this year", "yesterday"] {
+            if lower.contains(phrase), let r = calendarPhrase(phrase) {
+                return (r, phrase)
             }
         }
-        if lower.contains("this month") {
-            if let startOfThis = cal.date(from: cal.dateComponents([.year, .month], from: now)) {
-                return (startOfThis...now, "this month")
-            }
-        }
-        if lower.contains("last week"), let r = range(daysBack: 14) { return (r, "last week") }
-        if lower.contains("this week"), let r = range(daysBack: 7) { return (r, "this week") }
-        if lower.contains("last year"), let r = range(daysBack: 730) { return (r, "last year") }
-        if lower.contains("this year"), let r = range(daysBack: 365) { return (r, "this year") }
-        if lower.contains("yesterday"), let r = range(daysBack: 2) { return (r, "yesterday") }
         if lower.contains("recently"), let r = range(daysBack: 30) { return (r, "recently") }
 
         // 3. "in <Month> [<Year>]".

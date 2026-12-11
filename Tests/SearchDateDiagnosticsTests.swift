@@ -797,6 +797,170 @@ final class SearchDateReviewRound5Tests: XCTestCase {
     }
 }
 
+// MARK: - Review round 6 (codex 2026-12-10 on the round-5 commit)
+
+/// Round-6 findings: the previous-period derivation needed to be
+/// calendar-agnostic (a fixed −15 d month probe skipped the Coptic 5-day
+/// epagomenal month) and construction-tiled (Foundation's previous-week
+/// `end` overlaps the current week's start across Samoa's skipped civil
+/// day); the needle's `next week` still used a raw-`now` lookup (nil at a
+/// Nuuk gap-adjacent instant → ALL history) and its matcher order +
+/// empty-range handling let recognized constraints broaden the search;
+/// scoped-person calendar phrases still used coarse rolling lookbacks.
+final class SearchDateReviewRound6Tests: XCTestCase {
+
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+
+    /// The Coptic year ends in a 5-day (6 in leap years) epagomenal month.
+    /// "Last month" shortly after it must be THAT month — the fixed-offset
+    /// probe (this month's start − 15 d) overshot it into the month before.
+    func testPreviousMonthInCopticCalendarIsTheEpagomenalMonth() throws {
+        var coptic = Calendar(identifier: .coptic)
+        coptic.timeZone = TimeZone(identifier: "UTC")!
+        coptic.locale = Locale(identifier: "en_US_POSIX")
+        let now = utc.date(from: DateComponents(year: 2024, month: 9, day: 13, hour: 12))!
+
+        let current = coptic.dateInterval(of: .month, for: coptic.gapProofAnchor(for: now))!
+        guard case .range(let r) = try XCTUnwrap(DateParser.parse(
+            "last month", now: now, calendar: coptic)) else {
+            return XCTFail("range expected")
+        }
+        XCTAssertEqual(r.upperBound, current.start, "tiling with the current month")
+        let days = coptic.dateComponents([.day], from: r.lowerBound, to: r.upperBound).day
+        XCTAssertEqual(days, 5,
+                       "the IMMEDIATELY preceding Coptic month is 5 days long — got \(String(describing: days))")
+
+        let ask = try XCTUnwrap(PlanJSON.TimeWindow.lastMonth.toDateRange(
+            now: now, calendar: coptic))
+        XCTAssertEqual(ask.lowerBound, r.lowerBound)
+        XCTAssertEqual(ask.upperBound, r.upperBound)
+    }
+
+    /// Samoa jumped across the dateline: Dec 30 2011 never happened in
+    /// Pacific/Apia. Foundation's previous-week interval `end` OVERLAPS
+    /// the current week's start there — the exclusive upper must be the
+    /// already-resolved current week's start, by construction.
+    func testLastWeekTilesAcrossApiaSkippedCivilDay() throws {
+        var apia = Calendar(identifier: .gregorian)
+        apia.timeZone = TimeZone(identifier: "Pacific/Apia")!
+        apia.locale = Locale(identifier: "en_US_POSIX")
+        apia.firstWeekday = 1 // Sunday — the repro configuration
+        let now = apia.date(from: DateComponents(year: 2012, month: 1, day: 4, hour: 12))!
+        let thisWeek = apia.dateInterval(of: .weekOfYear, for: apia.gapProofAnchor(for: now))!
+
+        guard case .range(let r) = try XCTUnwrap(DateParser.parse(
+            "last week", now: now, calendar: apia)) else {
+            return XCTFail("range expected")
+        }
+        XCTAssertEqual(r.upperBound, thisWeek.start,
+                       "last week must NOT reach into the current week")
+        XCTAssertLessThan(r.lowerBound, r.upperBound)
+
+        let ask = try XCTUnwrap(PlanJSON.TimeWindow.lastWeek.toDateRange(
+            now: now, calendar: apia))
+        XCTAssertEqual(ask.upperBound, thisWeek.start)
+        XCTAssertEqual(ask.lowerBound, r.lowerBound)
+    }
+
+    /// "Next week" at the Nuuk gap-adjacent instant: the raw-`now` current
+    /// week lookup returned nil and the tool call went out with NO date
+    /// argument — an unrestricted search.
+    func testNeedleNextWeekResolvesAtGapAdjacentInstant() throws {
+        let saved = NSTimeZone.default
+        NSTimeZone.default = TimeZone(identifier: "America/Nuuk")!
+        addTeardownBlock { NSTimeZone.default = saved }
+
+        var nuuk = Calendar(identifier: .gregorian)
+        nuuk.timeZone = TimeZone(identifier: "America/Nuuk")!
+        nuuk.firstWeekday = 1
+        let now = nuuk.date(from: DateComponents(
+            year: 2024, month: 4, day: 6, hour: 23, minute: 30))!
+
+        let query = "how many messages next week"
+        let args = NeedleCallValidator.arguments(
+            for: NeedleCallValidator.highSignalTool(for: query) ?? "countMessages",
+            query: query, modelArgs: [:], contactNames: [], now: now)
+        let window = try XCTUnwrap(args["in"]?.asString,
+                                   "next week must produce a date argument")
+        XCTAssertTrue(window.hasPrefix("2024-04-07.."),
+                      "next week starts Sunday April 7 — got \(window)")
+        XCTAssertNotNil(NLAgent.resolveDateArg(args, now: now))
+    }
+
+    /// Recognized-but-contradictory needle constraints become EMPTY ranges
+    /// at execution, never dropped filters; and "after X until Y" keeps
+    /// `after`'s exclusive semantics instead of being consumed by the
+    /// generic `X until Y` matcher.
+    func testContradictoryAndFutureNeedleRangesResolveEmptyNotUnfiltered() throws {
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2024, month: 4, day: 6, hour: 12))!
+
+        func window(_ query: String) -> (String, ClosedRange<Date>?) {
+            let args = NeedleCallValidator.arguments(
+                for: NeedleCallValidator.highSignalTool(for: query) ?? "countMessages",
+                query: query, modelArgs: [:], contactNames: [], now: now)
+            let s = args["in"]?.asString ?? "(missing)"
+            return (s, NLAgent.resolveDateArg(args, now: now))
+        }
+
+        // No day is both after Mar 29 AND before Mar 30 — empty, not
+        // "reparse half the constraint and search everything after Mar 29".
+        let (s1, r1) = window("how many messages after 2024-03-29 and before 2024-03-30")
+        let empty1 = try XCTUnwrap(r1, "recognized constraint must reach execution: \(s1)")
+        XCTAssertEqual(empty1.lowerBound, empty1.upperBound,
+                       "[x, x) matches zero rows — got \(s1)")
+
+        // `after` semantics survive the generic `until` matcher: March 29
+        // itself is excluded.
+        let (s2, r2) = window("how many messages after 2024-03-29 until 2024-03-31")
+        XCTAssertTrue(s2.hasPrefix("2024-03-30.."),
+                      "the first included day is March 30 — got \(s2)")
+        let included = try XCTUnwrap(r2)
+        XCTAssertEqual(
+            included.lowerBound,
+            cal.date(from: DateComponents(year: 2024, month: 3, day: 30))!,
+            "March 29 is excluded"
+        )
+
+        // A future-dated "after" is contradictory with `..now` — empty,
+        // not an erased filter.
+        let (s3, r3) = window("how many messages after 2024-04-12")
+        let empty3 = try XCTUnwrap(r3, "recognized constraint must reach execution: \(s3)")
+        XCTAssertEqual(empty3.lowerBound, empty3.upperBound, "got \(s3)")
+    }
+
+    /// Scoped-person calendar phrases mean CALENDAR periods — "last week"
+    /// was a 14-day rolling lookback that included the current week (and
+    /// "yesterday" two days, "last year" 730 days).
+    func testScopedPersonCalendarPhrasesAreCalendarWindows() throws {
+        let cal = Calendar(identifier: .gregorian) // parseWindow's default
+        let now = cal.date(from: DateComponents(year: 2026, month: 4, day: 20, hour: 12))!
+
+        let (lastWeek, label) = ScopedPersonQuery.parseWindow(
+            from: "what did I plan with sam last week", now: now)
+        XCTAssertEqual(label, "last week")
+        let w = try XCTUnwrap(lastWeek)
+        let thisWeek = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now))!
+        XCTAssertEqual(w.upperBound, thisWeek.start,
+                       "the previous CALENDAR week — not a rolling lookback ending now")
+
+        let (yesterday, yLabel) = ScopedPersonQuery.parseWindow(
+            from: "plans with sam yesterday", now: now)
+        XCTAssertEqual(yLabel, "yesterday")
+        XCTAssertEqual(try XCTUnwrap(yesterday).upperBound, cal.startOfDay(for: now))
+
+        let (lastYear, _) = ScopedPersonQuery.parseWindow(
+            from: "trips with sam last year", now: now)
+        let thisYear = cal.dateInterval(of: .year, for: cal.gapProofAnchor(for: now))!
+        XCTAssertEqual(try XCTUnwrap(lastYear).upperBound, thisYear.start)
+    }
+}
+
 /// Minimal chat.db fixture (same shape as the pagination one; private copy
 /// so this file stays self-contained). Top-level + synchronous on purpose —
 /// see SearchPaginationTests.swift for the @MainActor/GRDB rationale.

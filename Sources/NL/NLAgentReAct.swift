@@ -1607,9 +1607,17 @@ public extension NLAgent {
             let loStr = parts[0].trimmingCharacters(in: .whitespaces)
             let hiStr = parts[1].trimmingCharacters(in: .whitespaces)
             if let lo = resolveBound(loStr, asHigh: false),
-               let hi = resolveBound(hiStr, asHigh: true),
-               lo <= hi {
-                return lo...hi
+               let hi = resolveBound(hiStr, asHigh: true) {
+                // A RECOGNIZED but contradictory range is EMPTY, never a
+                // dropped filter: the needle serializes "after 2024-03-29
+                // and before 2024-03-30" (no day satisfies both) and a
+                // future-dated "after" as a REVERSED pair, and the old
+                // `lo <= hi` guard fell through to nil — which every
+                // caller treats as "no date filter", silently searching
+                // ALL history (codex round-5 P2, 2026-12-10). `[lo, lo)`
+                // matches zero rows on every engine and aggregate path
+                // (half-open convention, DateExpression.swift).
+                return lo <= hi ? lo...hi : lo...lo
             }
         }
         // Bare SINGLE date "YYYY-MM-DD" → that whole LOCAL calendar day

@@ -416,11 +416,10 @@ enum NeedleCallValidator {
             return canonicalRange(from: values[0], through: values[1], now: now)
         }
 
-        let connected = "(?i)\\b(\(endpoint))\\s*(?:\\.\\.|to|through|thru|until|[-–—])\\s*(\(endpoint))\\b"
-        if let values = captures(connected, in: query), values.count == 2 {
-            return canonicalRange(from: values[0], through: values[1], now: now)
-        }
-
+        // `bounded` MUST run before `connected`: "after 2024-03-29 until
+        // 2024-03-31" matches the generic `X until Y` shape too, and
+        // letting `connected` consume it first dropped the `after`
+        // semantics and INCLUDED March 29 (codex round-5 P2, 2026-12-10).
         let bounded = "(?i)\\b(since|after)\\s+(\(endpoint))\\s+(?:and\\s+)?(before|until)\\s+(\(endpoint))\\b"
         if let values = captures(bounded, in: query), values.count == 4,
            let bounds = canonicalBounds(from: values[1], through: values[3], now: now) {
@@ -450,7 +449,19 @@ enum NeedleCallValidator {
             let upper = values[2].lowercased() == "before"
                 ? (upperEndpoint?.lower ?? bounds.upper).addingTimeInterval(-1)
                 : bounds.upper
-            if lower <= upper { return "\(isoDate(lower))..\(isoDate(upper))" }
+            // Return UNCONDITIONALLY — a recognized-but-contradictory pair
+            // ("after 2024-03-29 and before 2024-03-30" admits no day)
+            // serializes REVERSED, and `resolveDateArg` turns a reversed
+            // range into an EMPTY one at execution. Falling through here
+            // let the standalone `after` matcher reparse HALF the
+            // constraint and silently broaden the search (codex round-5
+            // P2, 2026-12-10).
+            return "\(isoDate(lower))..\(isoDate(upper))"
+        }
+
+        let connected = "(?i)\\b(\(endpoint))\\s*(?:\\.\\.|to|through|thru|until|[-–—])\\s*(\(endpoint))\\b"
+        if let values = captures(connected, in: query), values.count == 2 {
+            return canonicalRange(from: values[0], through: values[1], now: now)
         }
 
         let since = "(?i)\\b(since|after)\\s+(\(endpoint))\\b"
@@ -611,11 +622,17 @@ enum NeedleCallValidator {
         else if containsPhrase(q, "next month") { component = .month }
         else if containsPhrase(q, "next year") { component = .year }
         else { return nil }
-        guard let current = cal.dateInterval(of: component, for: now),
-              let lower = cal.date(byAdding: component, value: 1, to: current.start),
-              let upperExclusive = cal.date(byAdding: component, value: 2, to: current.start),
-              let upper = cal.date(byAdding: .day, value: -1, to: upperExclusive) else { return nil }
-        return "\(isoDate(lower))..\(isoDate(upper))"
+        // Gap-proof lookups, no period arithmetic: the raw-`now` lookup
+        // returned NIL at a gap-adjacent instant (America/Nuuk Sat 23:30)
+        // and "next week" silently searched ALL history (codex round-5 P2,
+        // 2026-12-10). `current.end` IS the next period's first instant;
+        // anchoring on ITS civil day's noon resolves the next period, and
+        // `next.end − 1 s` is inside the next period's final civil day —
+        // the inclusive day name the canonical form wants.
+        guard let current = cal.dateInterval(of: component, for: cal.gapProofAnchor(for: now)),
+              let next = cal.dateInterval(of: component, for: cal.gapProofAnchor(for: current.end))
+        else { return nil }
+        return "\(isoDate(next.start))..\(isoDate(next.end.addingTimeInterval(-1)))"
     }
 
     private static func explicitYear(in raw: String) -> Int? {

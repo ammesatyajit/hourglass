@@ -98,44 +98,26 @@ public struct PlanJSON: Codable, Sendable, Equatable {
             // Calendar windows — aligned to day/week/month boundaries.
             case .today:
                 return cal.startOfDay(for: now)...now
+            // Previous periods delegate to the ONE derivation the keyword
+            // parser uses (`DateParser.previousPeriod`): gap-proof anchors
+            // for both lookups, a noon-of-last-civil-day probe (no period
+            // arithmetic, no fixed-length offsets — a 15 d month probe
+            // skipped the Coptic/Ethiopic 5-day epagomenal month), and the
+            // resolved CURRENT period's start as the exclusive upper so
+            // adjacent windows tile even across Samoa's skipped civil day
+            // (codex rounds 3–5, 2026-12-08/10).
             case .yesterday:
-                // The day INTERVAL containing an instant in the MIDDLE of
-                // yesterday (12 h before today's first instant — any civil
-                // day is ≥ 23 h). Day-SUBTRACTION preserves the clock time
-                // across a DST-skipped midnight (codex round-3 P2), and a
-                // boundary-adjacent probe (`start − 1 s`) can make
-                // `dateInterval(of:)` return NIL outright near a gap —
-                // which `resolveDateArg` passed through as an UNRESTRICTED
-                // all-history search (codex round-4 P2, 2026-12-08,
-                // America/Nuuk; see DateParser.previousWeek). The
-                // interval's `end` is today's first instant — tiling holds.
-                let startToday = cal.startOfDay(for: now)
-                guard let y = cal.dateInterval(
-                    of: .day, for: startToday.addingTimeInterval(-43_200)) else { return nil }
-                return y.start...y.end
+                return DateParser.previousPeriod(of: .day, now: now, calendar: cal)
             case .thisWeek:
                 guard let wk = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now)) else { return nil }
                 return wk.start...now
             case .lastWeek:
-                // Mid-previous-week probe (3.5 d before this week's start)
-                // — same DST reasoning as `.yesterday`: the `− 1 s` probe
-                // made `dateInterval(of: .weekOfYear)` nil in Nuuk when
-                // the enclosing week STARTED in the gap, and Ask searched
-                // all history (codex round-4 P2, 2026-12-08).
-                guard let wk = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now)),
-                      let prev = cal.dateInterval(
-                          of: .weekOfYear, for: wk.start.addingTimeInterval(-302_400)) else { return nil }
-                return prev.start...prev.end
+                return DateParser.previousPeriod(of: .weekOfYear, now: now, calendar: cal)
             case .thisMonth:
                 guard let mo = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)) else { return nil }
                 return mo.start...now
             case .lastMonth:
-                // Mid-previous-month probe (15 d — months are ≥ 28 d) —
-                // see `.yesterday` / `.lastWeek`.
-                guard let mo = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)),
-                      let prev = cal.dateInterval(
-                          of: .month, for: mo.start.addingTimeInterval(-1_296_000)) else { return nil }
-                return prev.start...prev.end
+                return DateParser.previousPeriod(of: .month, now: now, calendar: cal)
             }
         }
 
