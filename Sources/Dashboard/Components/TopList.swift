@@ -483,9 +483,19 @@ fileprivate struct InteractiveTopListRow: View {
                             // (codex P2 on 4da05d3). Close it deliberately
                             // on the first row movement instead — the same
                             // transient semantics as the profile popover.
+                            //
+                            // NSSharingServicePicker has no public dismiss
+                            // API; the ONLY teardown is its anchor leaving
+                            // the view hierarchy. isHovering must drop too,
+                            // or a hovered row keeps the anchor mounted and
+                            // the picker stays visible with its state flags
+                            // already cleared (codex P2 on f2eec33). A
+                            // still-hovering pointer re-arms on the next
+                            // enter event — which scrolling produces anyway.
                             DismissPopoverOnRowMovement {
                                 isShowingSharePicker = false
                                 isSharePickerActive = false
+                                isHovering = false
                             }
                         }
                     }
