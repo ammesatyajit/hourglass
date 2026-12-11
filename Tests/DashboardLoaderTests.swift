@@ -812,6 +812,95 @@ final class DashboardLoaderTests: XCTestCase {
         XCTAssertEqual(out, DashboardLoader.uniqueCompactHints(poisoned))
     }
 
+    /// Codex round 7 (P2 on d22d5d9): a CHARACTER cap cannot bound
+    /// rendered POINTS — two same-name contacts whose email local parts
+    /// are 17 full-width CJK glyphs differing only at 甲/乙 received
+    /// 18-character hints that SwiftUI middle-truncated into identical
+    /// rows at 320 pt. Caps now count rendered-width units (wide glyphs
+    /// cost 2) and window hints are capped HEAD-KEPT, so the
+    /// distinguishing glyph survives inside a width-bounded hint.
+    func testWideGlyphHintsKeepTheDistinguishingCharacterWithinWidthBudget() throws {
+        let stats = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:tokyo-a", displayName: "Alex Lee",
+                sent: 2, received: 2, total: 4,
+                handles: ["東京本社営業部門甲担当連絡受付窓口@example.com"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:tokyo-b", displayName: "Alex Lee",
+                sent: 1, received: 1, total: 2,
+                handles: ["東京本社営業部門乙担当連絡受付窓口@example.com"]
+            ),
+        ])
+        let h0 = try XCTUnwrap(stats[0].disambiguator)
+        let h1 = try XCTUnwrap(stats[1].disambiguator)
+        XCTAssertNotEqual(h0, h1, "Wide-glyph twins must stay distinct.")
+        XCTAssertTrue(h0.contains("甲"),
+                      "The only distinguishing glyph must survive capping (got '\(h0)').")
+        XCTAssertTrue(h1.contains("乙"),
+                      "The only distinguishing glyph must survive capping (got '\(h1)').")
+        let bound = DashboardLoader.hintDisplayCap + 8
+        for h in [h0, h1] {
+            XCTAssertLessThanOrEqual(
+                DashboardLoader.displayWidth(h), bound,
+                "Hints are bounded in WIDTH units, not characters (got '\(h)')."
+            )
+        }
+        // The width unit itself: narrow glyphs cost 1, wide glyphs 2.
+        XCTAssertEqual(DashboardLoader.displayWidth("abc"), 3)
+        XCTAssertEqual(DashboardLoader.displayWidth("東京"), 4)
+    }
+
+    /// Codex round 7 (P3 on d22d5d9): a U+200B zero-width space inside
+    /// `alex@example.net` made the two short hints compare distinct while
+    /// rendering identically — both loader paths then discarded the
+    /// visibly different domains. Hint derivation and comparison now fold
+    /// invisible formatting characters first, so this pair falls back to
+    /// its domains; identity keys and share handles keep the original
+    /// stored strings.
+    func testInvisibleCharactersCannotFakeDistinctHints() throws {
+        let zwsp = "\u{200B}"
+        let stats = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:alex@example.org", displayName: "Alex Lee",
+                sent: 2, received: 2, total: 4, handles: ["alex@example.org"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:alex@exa\(zwsp)mple.net", displayName: "Alex Lee",
+                sent: 1, received: 1, total: 2, handles: ["alex@exa\(zwsp)mple.net"]
+            ),
+        ])
+        let h0 = try XCTUnwrap(stats[0].disambiguator)
+        let h1 = try XCTUnwrap(stats[1].disambiguator)
+        XCTAssertNotEqual(h0, h1)
+        XCTAssertTrue(h0.hasSuffix(".org") && h1.hasSuffix(".net"),
+                      "The VISIBLE difference (the domain) must surface "
+                      + "(got '\(h0)' / '\(h1)').")
+        for h in [h0, h1] {
+            XCTAssertFalse(h.contains(zwsp),
+                           "Emitted hints carry no invisible characters.")
+        }
+        // Stripping is display-only: the stored handle (identity, share
+        // preselect) keeps its original bytes.
+        XCTAssertEqual(stats[1].handles, ["alex@exa\(zwsp)mple.net"])
+
+        // Names differing only by invisibles are the SAME on-screen name
+        // and must be disambiguated like any other collision.
+        let names = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:+15551110001", displayName: "Alex Lee",
+                sent: 2, received: 2, total: 4, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+15552220002", displayName: "Alex\(zwsp) Lee",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        XCTAssertNotNil(names[0].disambiguator,
+                        "Pixel-identical names are an on-screen collision.")
+        XCTAssertNotNil(names[1].disambiguator)
+    }
+
     // MARK: - Tapback exclusion
 
     /// We deliberately added a tapback row (140) AND the original

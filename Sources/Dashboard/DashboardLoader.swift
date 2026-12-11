@@ -423,9 +423,13 @@ public enum DashboardLoader {
     static func applyContactDisambiguators(
         _ stats: [DashboardStats.ContactStat]
     ) -> [DashboardStats.ContactStat] {
+        // Group by the VISIBLE form of the name: two names differing only
+        // by zero-width/formatting scalars are byte-distinct but render
+        // identically, so they must be treated as the same on-screen name
+        // (codex round 7). The displayed name itself is untouched.
         var indexesByName: [String: [Int]] = [:]
         for (i, stat) in stats.enumerated() {
-            indexesByName[stat.displayName, default: []].append(i)
+            indexesByName[strippingInvisibles(stat.displayName), default: []].append(i)
         }
         guard indexesByName.values.contains(where: { $0.count > 1 }) else {
             return stats
@@ -434,13 +438,17 @@ public enum DashboardLoader {
         for (_, indexes) in indexesByName where indexes.count > 1 {
             var shortHints: [Int: String] = [:]
             for i in indexes {
-                shortHints[i] = shortHandleHint(forHandles: out[i].handles)
+                shortHints[i] = shortHandleHint(
+                    forHandles: out[i].handles.map(strippingInvisibles)
+                )
             }
             let hintsCollide = Dictionary(grouping: indexes) { shortHints[$0] ?? "" }
                 .contains { !$0.key.isEmpty && $0.value.count > 1 }
             var chosen: [Int: String] = [:]
             for i in indexes {
-                let hint = hintsCollide ? out[i].handles.first : shortHints[i]
+                let hint = hintsCollide
+                    ? out[i].handles.first.map(strippingInvisibles)
+                    : shortHints[i]
                 guard let hint, !hint.isEmpty else { continue }
                 chosen[i] = hint
             }
@@ -451,10 +459,71 @@ public enum DashboardLoader {
         return out
     }
 
-    /// Display cap for collision hints. Hints are bounded at the DATA
-    /// layer so the row layout never has to choose between a readable
-    /// name/total and a distinguishable hint (codex rounds 2–3).
+    /// Display cap for collision hints, in RENDERED-WIDTH units (a narrow
+    /// Latin character is 1, a full-width/CJK glyph is 2). Hints are
+    /// bounded at the DATA layer so the row layout never has to choose
+    /// between a readable name/total and a distinguishable hint (codex
+    /// rounds 2–3). A character count alone cannot bound points — 18
+    /// full-width glyphs render roughly twice as wide as 18 Latin ones
+    /// and SwiftUI's middle truncation then erases the one distinguishing
+    /// character (codex round 7) — so every cap here counts width units.
     static let hintDisplayCap = 18
+
+    /// Approximate terminal-style display width: full-width/CJK/emoji
+    /// glyphs count 2, everything else 1. (Invisible formatting scalars
+    /// never reach the width math — hint sources are folded through
+    /// `strippingInvisibles` first.)
+    static func displayWidth(_ s: String) -> Int {
+        s.reduce(0) { $0 + charDisplayWidth($1) }
+    }
+
+    private static func charDisplayWidth(_ c: Character) -> Int {
+        isWide(c) ? 2 : 1
+    }
+
+    private static func isWide(_ c: Character) -> Bool {
+        if c.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }) {
+            return true
+        }
+        guard let u = c.unicodeScalars.first?.value else { return false }
+        switch u {
+        case 0x1100...0x115F,     // Hangul Jamo
+             0x2E80...0x303E,     // CJK radicals … symbols/punctuation
+             0x3041...0x33FF,     // kana … CJK compatibility
+             0x3400...0x4DBF,     // CJK extension A
+             0x4E00...0x9FFF,     // CJK unified ideographs
+             0xA000...0xA4CF,     // Yi
+             0xAC00...0xD7A3,     // Hangul syllables
+             0xF900...0xFAFF,     // CJK compatibility ideographs
+             0xFE30...0xFE4F,     // CJK compatibility forms
+             0xFF00...0xFF60,     // full-width forms
+             0xFFE0...0xFFE6,
+             0x1F300...0x1FAFF,   // emoji blocks
+             0x20000...0x3FFFD:   // CJK extensions B+
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Fold a string to its VISIBLE characters: zero-width and formatting
+    /// scalars (U+200B, bidi controls, BOM, …) render as nothing, so two
+    /// hints differing only by them are byte-distinct but pixel-identical
+    /// (codex round 7 — a U+200B inside `alex@example.net` defeated the
+    /// collision check against `alex@example.org`). Hint derivation and
+    /// comparison run on the folded form; identity keys and share handles
+    /// keep the original strings.
+    static func strippingInvisibles(_ s: String) -> String {
+        guard s.unicodeScalars.contains(where: isInvisible) else { return s }
+        return String(String.UnicodeScalarView(
+            s.unicodeScalars.filter { !isInvisible($0) }
+        ))
+    }
+
+    private static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
+        let category = scalar.properties.generalCategory
+        return category == .format || category == .control
+    }
 
     /// Bound every hint to a display-friendly length by MIDDLE-ellipsis
     /// (both ends survive — `alex@…o.org` vs `alex@…o.net` stay distinct
@@ -479,12 +548,17 @@ public enum DashboardLoader {
     /// leaderboard position, identical across the snapshot and
     /// aggregate paths) — a BOUNDED last-resort discriminator. The view
     /// never receives an over-long hint: every output is within the
-    /// display cap plus the ellipsis/ordinal affixes. (At the
-    /// production cap the two-string window keeps its first differing
-    /// character inside the kept head; the ordinal backstop covers any
-    /// capping pathology regardless.)
+    /// display cap plus the ellipsis/ordinal affixes, measured in WIDTH
+    /// units so wide-glyph hints respect the same point budget (codex
+    /// round 7). Window hints are capped HEAD-KEPT, so the divergence
+    /// character a two-string window anchors near its head always
+    /// survives; the ordinal backstop covers any capping pathology
+    /// regardless. Inputs are folded through `strippingInvisibles` here,
+    /// so zero-width scalars can neither fake distinctness nor leak into
+    /// an emitted hint, whichever path a caller takes.
     static func uniqueCompactHints(_ hints: [Int: String]) -> [Int: String] {
-        var out = hints.mapValues { middleEllipsized($0, max: hintDisplayCap) }
+        let source = hints.mapValues(strippingInvisibles)
+        var out = source.mapValues { middleEllipsized($0, max: hintDisplayCap) }
 
         // Up to two global window passes. Each pass re-derives every
         // currently-colliding cluster from its members' FULL strings —
@@ -495,9 +569,9 @@ public enum DashboardLoader {
             if clusters.isEmpty { return out }
             for cluster in clusters {
                 let keys = cluster.sorted()
-                let windows = divergenceWindows(for: keys.map { hints[$0] ?? "" })
+                let windows = divergenceWindows(for: keys.map { source[$0] ?? "" })
                 for (i, key) in keys.enumerated() {
-                    out[key] = middleEllipsized(windows[i], max: hintDisplayCap)
+                    out[key] = headEllipsized(windows[i], max: hintDisplayCap)
                 }
             }
         }
@@ -552,10 +626,13 @@ public enum DashboardLoader {
     /// side and ellipsis-affixed where trimmed. Equal windows imply equal
     /// strings, so UNCAPPED windows are pairwise distinct; for two
     /// strings the window starts `context` characters BEFORE their first
-    /// differing character, so after capping the differing character is
-    /// only guaranteed inside the kept head when the cap comfortably
-    /// exceeds the context (true at `hintDisplayCap`; the ordinal
-    /// backstop in `uniqueCompactHints` covers everything else).
+    /// differing character, so under HEAD-KEPT capping (`headEllipsized`)
+    /// that character always survives: it sits within ellipsis + context
+    /// + itself ≤ 1 + 2·context + 2 width units of the head — inside the
+    /// kept head at `hintDisplayCap` for narrow and wide glyphs alike.
+    /// Multi-string clusters can diverge pairwise deeper than the group
+    /// divergence; the second window pass and the ordinal backstop in
+    /// `uniqueCompactHints` cover those.
     static func divergenceWindows(for strings: [String], context: Int = 4) -> [String] {
         guard strings.count > 1,
               let minCount = strings.map(\.count).min(), minCount > 0 else {
@@ -592,13 +669,58 @@ public enum DashboardLoader {
     }
 
     /// Keep the first and last chunks of an over-long string around a
-    /// single "…". Strings within the cap pass through untouched.
+    /// single "…". Strings within the cap pass through untouched. `max`
+    /// is a WIDTH budget (see `displayWidth`), so the output renders
+    /// within the same point budget for every script; for all-narrow
+    /// strings this is exactly the old character-count behavior.
     static func middleEllipsized(_ s: String, max: Int) -> String {
-        guard s.count > max, max >= 3 else { return s }
-        let keep = max - 1
-        let head = keep / 2 + keep % 2
-        let tail = keep / 2
-        return "\(s.prefix(head))…\(s.suffix(tail))"
+        guard displayWidth(s) > max, max >= 3 else { return s }
+        let keep = max - 1 // the "…" costs 1
+        let headBudget = keep / 2 + keep % 2
+        let tailBudget = keep / 2
+
+        var headEnd = s.startIndex
+        var width = 0
+        while headEnd < s.endIndex {
+            let w = charDisplayWidth(s[headEnd])
+            if width + w > headBudget { break }
+            width += w
+            headEnd = s.index(after: headEnd)
+        }
+        var tailStart = s.endIndex
+        width = 0
+        while tailStart > s.startIndex {
+            let previous = s.index(before: tailStart)
+            let w = charDisplayWidth(s[previous])
+            if width + w > tailBudget { break }
+            width += w
+            tailStart = previous
+        }
+        // head and tail cannot overlap: together they are capped below
+        // max - 1, while the whole string is wider than max.
+        return "\(s[s.startIndex..<headEnd])…\(s[tailStart...])"
+    }
+
+    /// Keep the HEAD of an over-long string, eliding the tail. Divergence
+    /// windows anchor the group's first differing character near their
+    /// head (`…` + up to `context` shared characters + the divergence),
+    /// so a head-kept cap always preserves the distinguishing character —
+    /// a middle ellipsis elided exactly that character for wide-glyph
+    /// windows, rendering two different people identically (codex round
+    /// 7). The window's own tail is shared-suffix context, so dropping it
+    /// loses nothing that separates the cluster.
+    static func headEllipsized(_ s: String, max: Int) -> String {
+        guard displayWidth(s) > max, max >= 2 else { return s }
+        let budget = max - 1 // the trailing "…" costs 1
+        var end = s.startIndex
+        var width = 0
+        while end < s.endIndex {
+            let w = charDisplayWidth(s[end])
+            if width + w > budget { break }
+            width += w
+            end = s.index(after: end)
+        }
+        return "\(s[s.startIndex..<end])…"
     }
 
     /// "…0100" for a phone-first handle list; a COMPACT email form
