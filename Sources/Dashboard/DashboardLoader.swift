@@ -438,6 +438,15 @@ public enum DashboardLoader {
             return stats
         }
         var out = stats
+        // Choose each colliding group's hint CANDIDATES per group, but
+        // enforce uniqueness in ONE global pass: per-group uniqueness let
+        // two rows in DIFFERENT name groups share a hint ('alex.westwood@…'
+        // twice), and the shared hint's own width then squeezed the names
+        // until their difference vanished (codex round 11). The window
+        // escalation draws on each row's FULL handle so a cross-group
+        // clash surfaces the domains, not ordinals.
+        var chosenAll: [Int: String] = [:]
+        var escalation: [Int: String] = [:]
         for (_, indexes) in indexesByName where indexes.count > 1 {
             var shortHints: [Int: String] = [:]
             for i in indexes {
@@ -447,17 +456,17 @@ public enum DashboardLoader {
             }
             let hintsCollide = Dictionary(grouping: indexes) { shortHints[$0] ?? "" }
                 .contains { !$0.key.isEmpty && $0.value.count > 1 }
-            var chosen: [Int: String] = [:]
             for i in indexes {
                 let hint = hintsCollide
                     ? out[i].handles.first.map(visibleFold)
                     : shortHints[i]
                 guard let hint, !hint.isEmpty else { continue }
-                chosen[i] = hint
+                chosenAll[i] = hint
+                escalation[i] = out[i].handles.first.map(visibleFold) ?? hint
             }
-            for (i, hint) in uniqueCompactHints(chosen) {
-                out[i] = out[i].withDisambiguator(hint)
-            }
+        }
+        for (i, hint) in uniqueCompactHints(chosenAll, escalatingFrom: escalation) {
+            out[i] = out[i].withDisambiguator(hint)
         }
         return out
     }
@@ -582,24 +591,24 @@ public enum DashboardLoader {
         "\u{202F}": " ", // narrow no-break space
     ]
 
-    /// On-screen collision key for display names: EQUAL visible names
-    /// collide, and so do names wide enough to truncate whose MEASURED
-    /// ends agree — truncation (either mode) can render those identically
-    /// even though the full strings differ (codex round 9: '… Catherine
-    /// Anna/Jane Elizabeth Montgomery'; round 10: '… Catherine Anna/Jane
-    /// Westwood', where a CHARACTER-counted end included the one
-    /// distinguishing letter the 320 pt row actually hid). Like the hint
-    /// caps, the key is therefore calibrated in the rendered font's
-    /// POINTS: a name within the whole-safe budget (19 narrow characters,
-    /// the width the 320 pt row renders whole) keys as itself and only
-    /// collides when equal; a wider name keys by its first and last
-    /// ~44 pt — comfortably LESS than either kept end of any truncated
-    /// render we support, so a character the row can hide is never what
-    /// keeps two keys apart. A spurious hint on two long near-identical
-    /// names is accurate information either way.
+    /// On-screen collision key for display names: EVERY name keys by its
+    /// first and last ~44 measured points in the name font. Names the row
+    /// can render whole are covered twice over — the two ends overlap and
+    /// determine the entire string, so short names collide only when
+    /// visibly equal. Wider names collide exactly when their kept ends
+    /// agree, which is what survives truncation in either mode (codex
+    /// rounds 9–10: '… Anna/Jane Elizabeth Montgomery', '… Anna/Jane
+    /// Westwood' — a CHARACTER-counted end once included the one letter
+    /// the 320 pt row actually hid). One uniform key, measured in points:
+    /// no length cutoff, because names straddling a cutoff got
+    /// incomparable key forms and missed their collision (codex round 11,
+    /// 'Alexandra Adam/Abram Moore' at 143.8 vs 149.3 pt around a 146.6 pt
+    /// threshold). The ~44 pt ends are comfortably LESS than either kept
+    /// end of any truncated render we support, so a character the row can
+    /// hide is never what keeps two keys apart; a spurious hint on two
+    /// long near-identical names is accurate information either way.
     private static func nameCollisionKey(_ name: String) -> String {
         let visible = visibleFold(name)
-        guard nameRenderWidth(visible) > nameWholeSafeWidth else { return visible }
         return "\(measuredHead(visible, budget: nameEndWidth))"
             + "\u{1}\(measuredTail(visible, budget: nameEndWidth))"
     }
@@ -611,8 +620,6 @@ public enum DashboardLoader {
         return (s as NSString).size(withAttributes: [.font: font]).width
     }
 
-    private static let nameWholeSafeWidth: CGFloat =
-        nameRenderWidth(String(repeating: "n", count: 19))
     private static let nameEndWidth: CGFloat =
         nameRenderWidth(String(repeating: "n", count: 6))
 
@@ -710,8 +717,18 @@ public enum DashboardLoader {
     /// regardless. Inputs are folded through `strippingInvisibles` here,
     /// so zero-width scalars can neither fake distinctness nor leak into
     /// an emitted hint, whichever path a caller takes.
-    static func uniqueCompactHints(_ hints: [Int: String]) -> [Int: String] {
+    /// `escalatingFrom` supplies each row's FULL handle: when two rows'
+    /// candidate hints collide — including across different NAME groups
+    /// (codex round 11) — the divergence windows re-derive from these
+    /// instead of the (possibly identical) short candidates, so e.g. two
+    /// `alex.westwood@…` rows surface `…ple.org` / `…ple.net` rather
+    /// than falling through to ordinals.
+    static func uniqueCompactHints(
+        _ hints: [Int: String],
+        escalatingFrom fullSource: [Int: String]? = nil
+    ) -> [Int: String] {
         let source = hints.mapValues(visibleFold)
+        let windowSource = fullSource?.mapValues(visibleFold) ?? source
         var out = source.mapValues { middleEllipsized($0, max: hintDisplayCap) }
 
         // Up to two global window passes. Each pass re-derives every
@@ -723,7 +740,9 @@ public enum DashboardLoader {
             if clusters.isEmpty { return out }
             for cluster in clusters {
                 let keys = cluster.sorted()
-                let windows = divergenceWindows(for: keys.map { source[$0] ?? "" })
+                let windows = divergenceWindows(
+                    for: keys.map { windowSource[$0] ?? source[$0] ?? "" }
+                )
                 for (i, key) in keys.enumerated() {
                     out[key] = headEllipsized(windows[i], max: hintDisplayCap)
                 }

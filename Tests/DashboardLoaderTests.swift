@@ -1089,6 +1089,66 @@ final class DashboardLoaderTests: XCTestCase {
         XCTAssertNil(distinctEnds[0].disambiguator)
         XCTAssertNil(distinctEnds[1].disambiguator)
 
+        // Codex round 11: a whole-name/ends CUTOFF leaves names on
+        // opposite sides with incomparable key forms — 'Alexandra Adam
+        // Moore' (143.8 pt) keyed as itself while 'Alexandra Abram Moore'
+        // (149.3 pt) keyed by ends, so they never collided although the
+        // 320 pt row hid their difference. Every name now keys by its
+        // measured ends, so the pair collides and gets hints.
+        let moore = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:+15551110001",
+                displayName: "Alexandra Adam Moore",
+                sent: 2, received: 2, total: 4, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+15552220002",
+                displayName: "Alexandra Abram Moore",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        XCTAssertEqual(moore[0].disambiguator, "…0001",
+                       "Names straddling any width cutoff must still collide.")
+        XCTAssertEqual(moore[1].disambiguator, "…0002")
+    }
+
+    /// Codex round 11: hint uniqueness was per name-group, so two rows in
+    /// DIFFERENT (individually distinguishable) name groups both received
+    /// 'alex.westwood@…' — and the shared hint's own width squeezed
+    /// 'Alex Amy Westwood' / 'Alex Ami Westwood' into byte-identical rows
+    /// at every width. Uniqueness is now enforced globally across the
+    /// leaderboard, and the escalation windows draw on full handles so
+    /// the clash surfaces the differing domains.
+    func testHintsAreUniqueAcrossDifferentNameGroups() throws {
+        let stats = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:amy-mail", displayName: "Alex Amy Westwood",
+                sent: 4, received: 4, total: 8,
+                handles: ["alex.westwood@example.org"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:amy-phone", displayName: "Alex Amy Westwood",
+                sent: 3, received: 3, total: 6, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:ami-mail", displayName: "Alex Ami Westwood",
+                sent: 2, received: 2, total: 4,
+                handles: ["alex.westwood@example.net"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:ami-phone", displayName: "Alex Ami Westwood",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        let hints = try stats.map { try XCTUnwrap($0.disambiguator) }
+        XCTAssertEqual(Set(hints).count, 4,
+                       "No two rows on one leaderboard may share a hint "
+                       + "(pre-fix: both email rows showed 'alex.westwood@…').")
+        XCTAssertTrue(hints[0].hasSuffix(".org") && hints[2].hasSuffix(".net"),
+                      "The cross-group email clash surfaces the domains "
+                      + "(got '\(hints[0])' / '\(hints[2])').")
+        XCTAssertTrue(hints[1].hasSuffix("0001") && hints[3].hasSuffix("0002"))
+
         // Short names that differ are NEVER a collision — their ends
         // overlap enough to determine the whole string, and no hint
         // noise may appear on ordinary leaderboards.
