@@ -167,14 +167,22 @@ public enum ContactResolver {
 
             // Avatar columns are on the record itself, but phones/emails are
             // in side tables that we left-join. The cross product would
-            // duplicate the BLOBs (huge). Two queries instead — one for the
-            // (record, handle) cross product, one for (record, image-blobs)
-            // keyed by Z_PK. Map by Z_PK to glue them together.
+            // duplicate the BLOBs (huge). Separate statements instead — one
+            // for the (record, handle) cross product, one for the link ids,
+            // one for (record, image-blobs) keyed by Z_PK.
+            //
+            // ALL statements run inside ONE `queue.read` — one SQLite
+            // snapshot per source. Reading handles and link ids from two
+            // different snapshots can union-find a FALSE merge: a writer
+            // committing between the reads can move a handle edge (old
+            // snapshot) next to a link edge (new snapshot) that never
+            // coexisted, fusing people neither committed state groups
+            // together (codex linked-cards review, finding 1).
             //
             // The image query lives behind the `loadAvatars` flag so tests
             // and low-memory contexts can opt out.
-            let handleRows: [Row] = (try? queue.read { db in
-                try Row.fetchAll(db, sql: """
+            let snapshot: (handles: [Row], links: [Row], images: [Row])? = try? queue.read { db in
+                let handleRows = try Row.fetchAll(db, sql: """
                     SELECT r.Z_PK AS pk, r.ZFIRSTNAME, r.ZLASTNAME,
                            r.ZCONTAINERWHERECONTACTISME AS me_container,
                            p.ZFULLNUMBER, e.ZADDRESS
@@ -182,22 +190,54 @@ public enum ContactResolver {
                     LEFT JOIN ZABCDPHONENUMBER p ON p.ZOWNER = r.Z_PK
                     LEFT JOIN ZABCDEMAILADDRESS e ON e.ZOWNER = r.Z_PK
                 """)
-            }) ?? []
+
+                // Linked cards: own tolerant statement rather than extra
+                // columns on the main SELECT — if some ancient v22 store
+                // predates ZLINKID (in the Core Data model since at least
+                // ABAddressBook-14-1), only link resolution degrades; names
+                // and handles are untouched. Contacts' own unified fetch
+                // (`fetchOtherLinkedContacts`) admits link members only
+                // where `displayFlags & 256 == 0` — a HIDDEN linked card
+                // must not join the union (it could otherwise donate the
+                // visible person's name or become the share recipient).
+                // Fallback chain: flags-filtered query → flag-less query
+                // (store lacking ZDISPLAYFLAGS) → no links (store lacking
+                // ZLINKID).
+                let linkRows: [Row]
+                if let filtered = try? Row.fetchAll(db, sql: """
+                    SELECT Z_PK AS pk, ZLINKID AS linkid
+                    FROM ZABCDRECORD
+                    WHERE ZLINKID IS NOT NULL
+                      AND (COALESCE(ZDISPLAYFLAGS, 0) & 256) = 0
+                """) {
+                    linkRows = filtered
+                } else {
+                    linkRows = (try? Row.fetchAll(db, sql: """
+                        SELECT Z_PK AS pk, ZLINKID AS linkid
+                        FROM ZABCDRECORD
+                        WHERE ZLINKID IS NOT NULL
+                    """)) ?? []
+                }
+
+                let imageRows: [Row] = loadAvatars
+                    ? try Row.fetchAll(db, sql: """
+                        SELECT Z_PK AS pk, ZTHUMBNAILIMAGEDATA AS thumb, ZIMAGEDATA AS full
+                        FROM ZABCDRECORD
+                        WHERE ZTHUMBNAILIMAGEDATA IS NOT NULL
+                           OR ZIMAGEDATA IS NOT NULL
+                    """)
+                    : []
+                return (handleRows, linkRows, imageRows)
+            }
+            guard let snapshot else { continue }
+            let handleRows = snapshot.handles
 
             // imageBlobsByPK: Z_PK -> decoded PNG/JPEG bytes (or nil for
             // records without a usable photo). We don't store nil entries —
             // the dictionary's missing-key semantics handle that for us.
             var imageBlobsByPK: [Int64: Data] = [:]
             if loadAvatars {
-                let imageRows: [Row] = (try? queue.read { db in
-                    try Row.fetchAll(db, sql: """
-                        SELECT Z_PK AS pk, ZTHUMBNAILIMAGEDATA AS thumb, ZIMAGEDATA AS full
-                        FROM ZABCDRECORD
-                        WHERE ZTHUMBNAILIMAGEDATA IS NOT NULL
-                           OR ZIMAGEDATA IS NOT NULL
-                    """)
-                }) ?? []
-                for row in imageRows {
+                for row in snapshot.images {
                     let pk: Int64 = row["pk"]
                     let thumb: Data? = row["thumb"]
                     let full: Data? = row["full"]
@@ -253,20 +293,9 @@ public enum ContactResolver {
                 perRecord[key] = acc
             }
 
-            // Linked cards: fetch `ZLINKID` in its OWN tolerant query rather
-            // than in the main SELECT — if some ancient v22 store predates
-            // the column (present in the Core Data model since at least
-            // ABAddressBook-14-1), only link resolution degrades; names and
-            // handles above are untouched. Only records that survived the
-            // name guard above (i.e. exist in `perRecord`) can carry a link.
-            let linkRows: [Row] = (try? queue.read { db in
-                try Row.fetchAll(db, sql: """
-                    SELECT Z_PK AS pk, ZLINKID AS linkid
-                    FROM ZABCDRECORD
-                    WHERE ZLINKID IS NOT NULL
-                """)
-            }) ?? []
-            for row in linkRows {
+            // Attach link ids. Only records that survived the name guard
+            // above (i.e. exist in `perRecord`) can carry a link.
+            for row in snapshot.links {
                 guard let pk: Int64 = row["pk"],
                       let rawLink: String = row["linkid"] else { continue }
                 let linkID = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -357,15 +386,25 @@ public enum ContactResolver {
             var handles: Set<Handle> = []
             var avatar: Data? = nil
             var groupIsMe = false
+            var aliases: Set<String> = []
             for k in memberKeys {
                 let acc = perRecord[k]!
                 if displayName.isEmpty { displayName = acc.displayName }
                 handles.formUnion(acc.handles)
                 if avatar == nil { avatar = acc.avatar }
                 if acc.isMe { groupIsMe = true }
+                // Every member name stays reachable: linked cards can be
+                // named differently, and the losing name must keep working
+                // in search filters / persisted hide lists (Contact.allNames).
+                aliases.insert(acc.displayName)
             }
             guard !displayName.isEmpty else { continue }
-            let c = Contact(displayName: displayName, handles: handles, avatarData: avatar)
+            let c = Contact(
+                displayName: displayName,
+                handles: handles,
+                avatarData: avatar,
+                nameAliases: aliases
+            )
             contacts.append(c)
             for h in handles {
                 // Handle-to-contact is now well-defined: union-find

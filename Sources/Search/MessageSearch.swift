@@ -1178,8 +1178,12 @@ public struct MessageSearch: Sendable {
     static func resolveHandles(forFilter filter: String, contacts: ResolvedContacts) -> [String] {
         let lower = filter.lowercased()
         var handles: Set<String> = []
-        // Contact display name matches.
-        for c in contacts.allContacts where c.displayName.lowercased().contains(lower) {
+        // Contact name matches — against EVERY name the person is known
+        // by (`allNames`), not just the display name. A merged contact
+        // (linked cards) keeps only one donor `displayName`; the other
+        // card's name must still resolve the person's handles.
+        for c in contacts.allContacts
+        where c.allNames.contains(where: { $0.lowercased().contains(lower) }) {
             for h in c.handles {
                 handles.insert(h.normalized)
                 handles.insert(h.raw)
@@ -1226,7 +1230,10 @@ public struct MessageSearch: Sendable {
         let lower = trimmed.lowercased()
         if lower == "me" { return true }
         guard let me = contacts.meContact else { return false }
-        if me.displayName.lowercased().contains(lower) { return true }
+        // All of the Me person's names count — a Me card merged with a
+        // linked card keeps only one donor displayName, but the other
+        // card's name is still "me".
+        if me.allNames.contains(where: { $0.lowercased().contains(lower) }) { return true }
         for h in me.handles {
             if h.raw.lowercased().contains(lower) { return true }
             if h.normalized.lowercased().contains(lower) { return true }

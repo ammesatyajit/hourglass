@@ -273,11 +273,49 @@ public final class NostalgiaViewModel {
 
     // MARK: - Filtering
 
+    /// Expand the persisted hidden set across every known spelling of each
+    /// person. Linking cards in Contacts.app can change a person's display
+    /// name (donor election) and person key (minimum handle), which would
+    /// otherwise RESURFACE someone the user explicitly hid under the old
+    /// spelling (codex linked-cards review, finding 3). If ANY spelling of
+    /// a contact — any merged member's name, bare or `name:`-prefixed, the
+    /// person key, any `handle:` key, or any former member's person key
+    /// (always one of the merged handles) — is hidden, ALL of that
+    /// contact's spellings are. Over-hiding on a name collision remains
+    /// the documented safe direction for these surfaces.
+    ///
+    /// Pure function (nonisolated static) so tests can pin it directly.
+    nonisolated static func expandHidden(
+        _ hidden: Set<String>,
+        contacts: ResolvedContacts
+    ) -> Set<String> {
+        guard !hidden.isEmpty else { return hidden }
+        var expanded = hidden
+        for c in contacts.allContacts {
+            var spellings: Set<String> = []
+            for n in c.allNames {
+                spellings.insert(n)
+                spellings.insert("name:\(n)")
+            }
+            spellings.insert("person:\(c.personKey)")
+            for h in c.handles {
+                spellings.insert("handle:\(h.normalized)")
+                // A merged member's FORMER person key was the minimum of a
+                // subset of the merged handles — i.e. always one of these.
+                spellings.insert("person:\(h.normalized)")
+            }
+            if !spellings.isDisjoint(with: expanded) {
+                expanded.formUnion(spellings)
+            }
+        }
+        return expanded
+    }
+
     /// Re-derive every published surface from its unfiltered cache, dropping
     /// anyone in `hiddenFromNostalgia`. Single chokepoint so the hidden set is
     /// honored uniformly. Also recomputes the advisory suggestions.
     private func refilter() {
-        let hidden = hiddenFromNostalgia
+        let hidden = Self.expandHidden(hiddenFromNostalgia, contacts: contacts)
 
         // The persisted hidden set is a historical MIX of bare display
         // names (most hide buttons), legacy `name:<displayName>` series

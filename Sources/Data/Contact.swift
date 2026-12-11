@@ -34,6 +34,23 @@ public struct Contact: Hashable, Sendable, Identifiable {
     /// "First Last" (or just one of them when the other is missing).
     public let displayName: String
 
+    /// Every display name carried by the AddressBook records merged into
+    /// this contact — linked cards can legitimately be named differently
+    /// ("Avery Stone" linked to "Ave Stone-Smith"), and only one of them
+    /// donates `displayName`. Consumers that MATCH a user-supplied name
+    /// against a person (search `from:` filters, persisted hide lists)
+    /// must check `allNames`, not just `displayName`, or the losing
+    /// card's name silently stops resolving after the user links cards.
+    /// Includes `displayName` itself via `allNames`; empty for contacts
+    /// built from a single record.
+    public let nameAliases: Set<String>
+
+    /// `displayName` plus every merged member's name. The complete set of
+    /// names that refer to this person.
+    public var allNames: Set<String> {
+        nameAliases.union([displayName])
+    }
+
     /// All normalized handles known to belong to this contact.
     public let handles: Set<Handle>
 
@@ -51,7 +68,8 @@ public struct Contact: Hashable, Sendable, Identifiable {
         displayName: String,
         handles: Set<Handle>,
         avatarData: Data? = nil,
-        personKey: String? = nil
+        personKey: String? = nil,
+        nameAliases: Set<String> = []
     ) {
         self.displayName = displayName
         self.handles = handles
@@ -59,5 +77,6 @@ public struct Contact: Hashable, Sendable, Identifiable {
         self.personKey = personKey
             ?? handles.map(\.normalized).min()
             ?? displayName
+        self.nameAliases = nameAliases
     }
 }

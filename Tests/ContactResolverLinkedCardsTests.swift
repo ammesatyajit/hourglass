@@ -40,6 +40,9 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
         var linkID: String? = nil
         var isMe: Bool = false
         var thumbnail: Data? = nil
+        /// `ZABCDRECORD.ZDISPLAYFLAGS`. Bit 256 marks a HIDDEN record —
+        /// Contacts' own unified fetch excludes those from link grouping.
+        var displayFlags: Int64? = nil
     }
 
     private var tempDirs: [URL] = []
@@ -52,7 +55,14 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
 
     /// Stand up a synthetic Source DB with the exact tables/columns the
     /// resolver touches. Returns the file URL to pass to `resolve`.
-    private func makeSourceDB(_ records: [FixtureRecord]) throws -> URL {
+    /// `includeLinkColumn` / `includeDisplayFlagsColumn` let tests shape
+    /// stores that predate those columns (the resolver must degrade, not
+    /// break).
+    private func makeSourceDB(
+        _ records: [FixtureRecord],
+        includeLinkColumn: Bool = true,
+        includeDisplayFlagsColumn: Bool = true
+    ) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appending(path: "LinkedCardsTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -61,31 +71,38 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
 
         let queue = try DatabaseQueue(path: dbURL.path)
         try queue.write { db in
-            try db.execute(sql: """
-                CREATE TABLE ZABCDRECORD (
+            var recordColumns = """
                     Z_PK INTEGER PRIMARY KEY,
                     ZFIRSTNAME VARCHAR,
                     ZLASTNAME VARCHAR,
                     ZCONTAINERWHERECONTACTISME INTEGER,
-                    ZLINKID VARCHAR,
                     ZTHUMBNAILIMAGEDATA BLOB,
                     ZIMAGEDATA BLOB
-                )
-                """)
+                """
+            if includeLinkColumn { recordColumns += ", ZLINKID VARCHAR" }
+            if includeDisplayFlagsColumn { recordColumns += ", ZDISPLAYFLAGS INTEGER" }
+            try db.execute(sql: "CREATE TABLE ZABCDRECORD (\(recordColumns))")
             try db.execute(sql: "CREATE TABLE ZABCDPHONENUMBER (ZOWNER INTEGER, ZFULLNUMBER VARCHAR)")
             try db.execute(sql: "CREATE TABLE ZABCDEMAILADDRESS (ZOWNER INTEGER, ZADDRESS VARCHAR)")
             // Mirror the real store's link index (schema fidelity; the
             // resolver doesn't require it).
-            try db.execute(sql: "CREATE INDEX Z_ABCDContact_byLinkIdIndex ON ZABCDRECORD (ZLINKID COLLATE BINARY ASC)")
+            if includeLinkColumn {
+                try db.execute(sql: "CREATE INDEX Z_ABCDContact_byLinkIdIndex ON ZABCDRECORD (ZLINKID COLLATE BINARY ASC)")
+            }
 
             for r in records {
+                var cols = "Z_PK, ZFIRSTNAME, ZLASTNAME, ZCONTAINERWHERECONTACTISME, ZTHUMBNAILIMAGEDATA"
+                var placeholders = "?, ?, ?, ?, ?"
+                var args: [DatabaseValueConvertible?] = [r.pk, r.first, r.last, r.isMe ? 1 : nil, r.thumbnail]
+                if includeLinkColumn {
+                    cols += ", ZLINKID"; placeholders += ", ?"; args.append(r.linkID)
+                }
+                if includeDisplayFlagsColumn {
+                    cols += ", ZDISPLAYFLAGS"; placeholders += ", ?"; args.append(r.displayFlags)
+                }
                 try db.execute(
-                    sql: """
-                        INSERT INTO ZABCDRECORD
-                        (Z_PK, ZFIRSTNAME, ZLASTNAME, ZCONTAINERWHERECONTACTISME, ZLINKID, ZTHUMBNAILIMAGEDATA)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                    arguments: [r.pk, r.first, r.last, r.isMe ? 1 : nil, r.linkID, r.thumbnail]
+                    sql: "INSERT INTO ZABCDRECORD (\(cols)) VALUES (\(placeholders))",
+                    arguments: StatementArguments(args)
                 )
                 for p in r.phones {
                     try db.execute(sql: "INSERT INTO ZABCDPHONENUMBER (ZOWNER, ZFULLNUMBER) VALUES (?, ?)",
@@ -304,5 +321,154 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
         XCTAssertEqual(merged.avatarData, framedAvatarPayload,
                        "First non-nil avatar in deterministic member order is kept")
         XCTAssertEqual(merged.handles.count, 2)
+    }
+
+    // MARK: - 4. Hidden linked cards (codex review finding 2)
+
+    func testHiddenLinkedCardDoesNotJoinTheUnion() throws {
+        // Contacts' own unified fetch admits link members only where
+        // displayFlags & 256 == 0. A HIDDEN card sharing a link id must
+        // not merge — it could otherwise donate the visible person's name
+        // (lower pk) or become the preferred share handle (lower number).
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Quinn", last: "Alder",
+                          phones: ["+15550000111"], linkID: "L-H", displayFlags: 256),
+            FixtureRecord(pk: 2, first: "Quinn", last: "Birch",
+                          phones: ["+15550000112"], linkID: "L-H", displayFlags: 0),
+        ])
+        let resolved = resolve([db])
+
+        XCTAssertEqual(resolved.allContacts.count, 2,
+                       "Hidden card's link id must be ignored")
+        let visible = resolved.contact(for: Handle(raw: "+15550000112"))
+        XCTAssertEqual(visible?.displayName, "Quinn Birch",
+                       "The hidden lower-pk card must not donate the name")
+        XCTAssertEqual(visible?.handles, [Handle(raw: "+15550000112")],
+                       "The hidden card's number must not join the visible person")
+        // The hidden record itself still resolves by its own handle (it is
+        // excluded from LINK grouping, not from existence).
+        XCTAssertEqual(resolved.contact(for: Handle(raw: "+15550000111"))?.displayName, "Quinn Alder")
+    }
+
+    func testOtherDisplayFlagBitsStillLink() throws {
+        // Only bit 256 hides. Real stores carry 64/128/192 on normal,
+        // visible records — those must link normally.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Dana", last: "Wren",
+                          phones: ["+15550000121"], linkID: "L-F", displayFlags: 64),
+            FixtureRecord(pk: 2, first: "Dana", last: "Wren",
+                          phones: ["+15550000122"], linkID: "L-F", displayFlags: 192),
+            FixtureRecord(pk: 3, first: "Dana", last: "Wren",
+                          phones: ["+15550000123"], linkID: "L-F", displayFlags: nil),
+        ])
+        let resolved = resolve([db])
+        XCTAssertEqual(resolved.allContacts.count, 1)
+        XCTAssertEqual(resolved.allContacts.first?.handles.count, 3)
+    }
+
+    // MARK: - 5. Schema-variance fallbacks
+
+    func testStoreWithoutDisplayFlagsColumnStillLinks() throws {
+        // Flags-filtered query fails on a store lacking ZDISPLAYFLAGS →
+        // fall back to the flag-less link query; links still merge.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Remy", last: "Ash", phones: ["+15550000131"], linkID: "L-NF"),
+            FixtureRecord(pk: 2, first: "Remy", last: "Ash", phones: ["+15550000132"], linkID: "L-NF"),
+        ], includeDisplayFlagsColumn: false)
+        let resolved = resolve([db])
+        XCTAssertEqual(resolved.allContacts.count, 1)
+        XCTAssertEqual(resolved.allContacts.first?.handles.count, 2)
+    }
+
+    func testStoreWithoutLinkColumnDegradesToHandleUnions() throws {
+        // A store predating ZLINKID: both link queries fail, names and
+        // handles are untouched, shared-handle merging still works.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Blair", last: "Oak", phones: ["+15550000141"]),
+            FixtureRecord(pk: 2, first: "Blair", last: "Oak",
+                          phones: ["+15550000141", "+15550000142"]),
+            FixtureRecord(pk: 3, first: "Blair", last: "Oak", phones: ["+15550000143"]),
+        ], includeLinkColumn: false, includeDisplayFlagsColumn: false)
+        let resolved = resolve([db])
+        XCTAssertEqual(resolved.allContacts.count, 2,
+                       "Shared-handle merge works; same-name-only stays separate")
+    }
+
+    // MARK: - 6. Name aliases survive the merge (codex review finding 4)
+
+    func testMergedContactExposesAllMemberNamesAsAliases() throws {
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Avery", last: "Stone", phones: ["+15550000151"], linkID: "L-A1"),
+            FixtureRecord(pk: 2, first: "Ave", last: "Stone-Smith", phones: ["+15550000152"], linkID: "L-A1"),
+            FixtureRecord(pk: 3, first: "Solo", last: "Card", phones: ["+15550000153"]),
+        ])
+        let resolved = resolve([db])
+        let merged = try XCTUnwrap(resolved.contact(for: Handle(raw: "+15550000151")))
+        XCTAssertEqual(merged.displayName, "Avery Stone")
+        XCTAssertEqual(merged.allNames, ["Avery Stone", "Ave Stone-Smith"],
+                       "The losing card's name stays reachable as an alias")
+        let solo = try XCTUnwrap(resolved.contact(for: Handle(raw: "+15550000153")))
+        XCTAssertEqual(solo.allNames, ["Solo Card"])
+    }
+
+    func testSearchPersonFilterResolvesTheLosingCardName() throws {
+        // from:"Stone-Smith" must keep finding the person after the merge
+        // renamed them to the donor's name.
+        let merged = Contact(
+            displayName: "Avery Stone",
+            handles: [Handle(raw: "+15550000161"), Handle(raw: "+15550000162")],
+            nameAliases: ["Avery Stone", "Ave Stone-Smith"]
+        )
+        let contacts = ResolvedContacts(
+            byHandle: Dictionary(uniqueKeysWithValues: merged.handles.map { ($0, merged) }),
+            allContacts: [merged]
+        )
+        let hits = MessageSearch.resolveHandles(forFilter: "stone-smith", contacts: contacts)
+        XCTAssertTrue(hits.contains("+15550000161"))
+        XCTAssertTrue(hits.contains("+15550000162"))
+    }
+
+    func testMeFilterMatchesMergedMeAlias() throws {
+        let me = Contact(
+            displayName: "Riley Soto",
+            handles: [Handle(raw: "+15550000171")],
+            nameAliases: ["Riley Soto", "R. Soto-Vega"]
+        )
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [me], meContact: me)
+        XCTAssertTrue(MessageSearch.isMeFilter("soto-vega", contacts: contacts),
+                      "A Me card's losing linked name still counts as me")
+        XCTAssertFalse(MessageSearch.isMeFilter("someone else", contacts: contacts))
+    }
+
+    // MARK: - 7. Hidden-set expansion (codex review finding 3)
+
+    func testExpandHiddenCoversEverySpellingOfAMergedPerson() throws {
+        let merged = Contact(
+            displayName: "Avery Stone",
+            handles: [Handle(raw: "+15550000181"), Handle(raw: "+15550000182")],
+            nameAliases: ["Avery Stone", "Ave Stone-Smith"]
+        )
+        let bystander = Contact(displayName: "Solo Card", handles: [Handle(raw: "+15550000189")])
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [merged, bystander])
+
+        // Hidden under the OLD alias name — all spellings must follow.
+        let byName = NostalgiaViewModel.expandHidden(["Ave Stone-Smith"], contacts: contacts)
+        XCTAssertTrue(byName.contains("Avery Stone"))
+        XCTAssertTrue(byName.contains("name:Avery Stone"))
+        XCTAssertTrue(byName.contains("person:\(merged.personKey)"))
+        XCTAssertTrue(byName.contains("handle:+15550000182"))
+
+        // Hidden under a FORMER person key (the other card's old min
+        // handle) — same expansion.
+        let byOldKey = NostalgiaViewModel.expandHidden(["person:+15550000182"], contacts: contacts)
+        XCTAssertTrue(byOldKey.contains("Ave Stone-Smith"))
+        XCTAssertTrue(byOldKey.contains("Avery Stone"))
+
+        // The bystander never gets hidden.
+        XCTAssertFalse(byName.contains("Solo Card"))
+        XCTAssertFalse(byOldKey.contains("Solo Card"))
+
+        // Empty hidden set stays empty (no allocation of spellings).
+        XCTAssertTrue(NostalgiaViewModel.expandHidden([], contacts: contacts).isEmpty)
     }
 }
