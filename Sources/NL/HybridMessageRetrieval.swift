@@ -329,6 +329,32 @@ extension MessageSearchTools {
         guard !rowIDs.isEmpty else { return [:] }
         let chatDB = self.chatDB
         let contacts = instr.contacts
+        // GUID pinning (Codex round 3 #5): the hybrid identity check and
+        // this materialization are separate reads — a restore can land
+        // between them, and the saved ROWIDs would then resolve to a
+        // DIFFERENT database's rows (old window nominates rowid N, new
+        // source serves whatever now lives at N, under its new chat). Pin
+        // each nomination to the mirror's expected GUID and drop any source
+        // row that no longer IS that message. The mirror only NOMINATES;
+        // everything served (body, chat, sender) comes from the source row
+        // that proved its identity.
+        let expectedGUIDs: [Int64: String?] = try await {
+            guard let store = indexStore else { return [:] }
+            let placeholders = Array(repeating: "?", count: rowIDs.count).joined(separator: ",")
+            return try store.dbQueue.read { db in
+                var map: [Int64: String?] = [:]
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT rowid, guid FROM message_meta
+                    WHERE rowid IN (\(placeholders))
+                    """, arguments: StatementArguments(rowIDs))
+                for row in rows {
+                    if let rowid: Int64 = row["rowid"] {
+                        map[rowid] = row["guid"] as String?
+                    }
+                }
+                return map
+            }
+        }()
         return try await Task.detached(priority: .userInitiated) {
             let placeholders = Array(repeating: "?", count: rowIDs.count).joined(separator: ",")
             var results: [MessageSearch.Result] = try chatDB.dbQueue.read { db in
@@ -370,6 +396,14 @@ extension MessageSearchTools {
                     guard let rowID: Int64 = row["rowid"],
                           let rawDate: Int64 = row["date"],
                           let chatID: Int64 = row["chat_id"] else { return nil }
+                    // Identity pin: serve only if the source row at this
+                    // ROWID is still the message the mirror nominated. A
+                    // nomination with no mirror expectation (shouldn't
+                    // happen — the rowIDs CAME from the mirror) is dropped
+                    // too, never trusted.
+                    guard case let .some(expectedGUID) = expectedGUIDs[rowID],
+                          expectedGUID == (row["guid"] as String?)
+                    else { return nil }
                     let text: String? = row["text"]
                     let blob: Data? = row["attributedBody"]
                     let body = (text?.isEmpty == false) ? text! : AttributedBodyDecoder.decode(blob)

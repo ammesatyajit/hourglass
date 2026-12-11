@@ -1040,6 +1040,16 @@ public struct MessageSearchTools: NLAgentTools {
                 dateLowerNanos: lowerNanos, dateUpperNanos: upperNanos) {
                 return n
             }
+            // The FTS count declines for two reasons: the query SHAPE needs
+            // Swift-side refinement, or its in-transaction identity gate
+            // refused the mirror (mid-rebuild / replaced source / mirror
+            // contention). The source-side SQL count handles the same
+            // filter-only shapes — try it before paying the exhaustive
+            // materialized fallback (measured 0.63 ms vs 158 ms on a
+            // 5,000-match fixture).
+            if let n = try instr.aggregateCount(phrase: query, dateRange: dateRange) {
+                return n
+            }
         } else {
             if let n = try instr.aggregateCount(
                 phrase: query, dateRange: dateRange,

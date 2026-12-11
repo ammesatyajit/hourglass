@@ -2321,6 +2321,97 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         XCTAssertTrue(fallback.allSatisfy { $0.message.chatRowID == 2 })
     }
 
+    /// Codex round-4 (round 3 #4): an interior replacement that preserves
+    /// BOTH endpoint GUIDs is invisible to the fingerprint — the per-row
+    /// `m.guid IS meta.guid` join condition is what refuses it. The old
+    /// body must not serve under the row's new chat; the diverged row
+    /// drops like a deleted one.
+    func testInteriorReplacementCannotServeOldBodyUnderNewChat() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        try insertSourceChat(source, chatID: 2, displayName: "Bravo")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "interiortoken alpha \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // In-place interior rewrite: endpoints (rows 1 and 6) untouched,
+        // row 2 becomes a different message in a different chat.
+        try source.write { db in
+            try db.execute(sql: """
+                UPDATE message SET guid = 'changed-2', text = 'replacement body'
+                WHERE ROWID = 2
+            """)
+            try db.execute(sql: "UPDATE chat_message_join SET chat_id = 2 WHERE message_id = 2")
+        }
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        // Documented fingerprint limitation: endpoint sampling cannot see
+        // this — the per-row join is the layer that must hold.
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready)
+
+        let fts = FTSSearcher(store: store, chatDB: chatDB, contacts: emptyContacts)
+        let served = try fts.search(phrase: "interiortoken")
+        XCTAssertEqual(served.count, 5, "the diverged row drops like a deleted one")
+        XCTAssertFalse(
+            served.contains { $0.message.id == 2 || $0.message.chatRowID == 2 },
+            "old body must never surface under the new chat: \(served.map { "\($0.message.id)@\($0.message.chatRowID)" })"
+        )
+        XCTAssertEqual(
+            try fts.aggregateCount(phrase: "", dateRange: nil), 5,
+            "the filter-only count must not include the diverged row"
+        )
+    }
+
+    /// Codex round-4 (round 3 #3): the in-transaction serving gate must
+    /// demand checkpoint PARITY, not just identity — a row appended after
+    /// the caller's `.ready` pre-filter is real content the mirror lacks,
+    /// and an FTS result would silently miss it. The searcher must fall
+    /// back to the source and return the complete set.
+    func testAttachedGateRefusesABehindMirror() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // Appended AFTER the build — the mirror is identity-valid but one
+        // row behind, exactly the state between a `.ready` pre-filter and
+        // the serving transaction.
+        try appendSourceRow(
+            source, rowID: 7, chatID: 1, body: "alpha turn 6",
+            minuteOffset: 6, isFromMe: false, handleID: 101
+        )
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        let fts = FTSSearcher(store: store, chatDB: chatDB, contacts: emptyContacts)
+        XCTAssertEqual(
+            try fts.search(phrase: "alpha").count, 7,
+            "the gate must refuse the behind mirror and the fallback must include row 7"
+        )
+        // After catch-up restores parity, the mirror serves again — and
+        // completely.
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try fts.search(phrase: "alpha").count, 7)
+    }
+
     /// Codex round-3 (round 2 #5a): the WARM verdict must notice rows
     /// restored BELOW the mirror's anchor — both cached endpoint GUIDs
     /// survive that restore, so the warm gate needs the boundary check

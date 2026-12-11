@@ -883,6 +883,14 @@ extension IndexStore {
         let liveMax = try Int64.fetchOne(
             db, sql: "SELECT MAX(ROWID) FROM main.message"
         ) ?? 0
+        // SERVING requires checkpoint PARITY, not just identity: a message
+        // appended after the caller's `.ready` pre-filter but before this
+        // snapshot opened is real, searchable source content the mirror
+        // does not hold yet — identity alone would bless an FTS result
+        // that silently misses it (same `last >= live` rule `freshness`
+        // applies; the catch-up verifier tolerates growth because its job
+        // is to INGEST the growth, not serve around it).
+        if liveMax > lastIndexed { return false }
 
         let fingerprint = SourceIdentityFingerprint(
             low: try point(db, sql: """

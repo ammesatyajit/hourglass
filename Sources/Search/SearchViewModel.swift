@@ -56,6 +56,7 @@
 //
 
 import Foundation
+import GRDB
 import Observation
 import os
 
@@ -171,6 +172,38 @@ public final class SearchViewModel {
     /// advertising another page. nil when nothing is loaded.
     private var olderPageCursor: MessageSearch.PageCursor?
 
+    /// Content lineage stamp of the database the CURRENT `results` were
+    /// drawn from: the source's lowest ingest-eligible (ROWID, guid) row.
+    /// Pages may only be APPENDED while the live source still carries this
+    /// anchor — an engine decision (`usingIndex`) can't establish that,
+    /// because the mirror can be rebuilt (or the source restored in place)
+    /// between pages without flipping any engine or displacement signal
+    /// (Codex round 3 #1: 500 old rows + 10 replacement rows in one list).
+    /// Appends are cheap-stamped, restarts rare: ordinary growth never
+    /// moves the anchor; retention pruning moves it once a purge cycle.
+    private struct SourceAnchor: Equatable {
+        let rowid: Int64
+        let guid: String
+    }
+    private var resultsSourceAnchor: SourceAnchor?
+
+    /// The live source's anchor right now (µs point lookup), or nil when
+    /// there is no database/eligible row.
+    private func currentSourceAnchor() -> SourceAnchor? {
+        guard let db = database else { return nil }
+        return try? db.dbQueue.read { d -> SourceAnchor? in
+            guard let row = try Row.fetchOne(d, sql: """
+                SELECT ROWID, guid FROM message
+                WHERE guid IS NOT NULL AND date IS NOT NULL
+                ORDER BY ROWID ASC LIMIT 1
+                """),
+                let rowid: Int64 = row["ROWID"],
+                let guid: String = row["guid"]
+            else { return nil }
+            return SourceAnchor(rowid: rowid, guid: guid)
+        } ?? nil
+    }
+
     /// Fetch the next (older) page of the CURRENT query and append it.
     ///
     /// Strict keyset pagination: the engine resumes STRICTLY after
@@ -186,7 +219,7 @@ public final class SearchViewModel {
         // file was replaced, they cannot be EXTENDED — the keyset boundary
         // and the ROWID dedupe below would splice two databases into one
         // list. Restart the query from page one on the fresh handle.
-        if reopenIfDisplaced() {
+        if reopenIfDisplaced() == .reopened {
             await search()
             return
         }
@@ -265,6 +298,18 @@ public final class SearchViewModel {
         guard searchGeneration == myGen else { return }
         switch outcome {
         case .success(let page):
+            // LINEAGE check, after the fetch and immediately before the
+            // append: the page may only extend `results` if the live source
+            // still carries the anchor the results were drawn from. The
+            // in-page engine can fall back internally (its own gate), and
+            // the mirror can be rebuilt between pages — both leave every
+            // engine-level signal green while the fetched rows describe a
+            // DIFFERENT database than the rows on screen. Splicing is the
+            // one failure no lower layer can see; restart instead.
+            guard currentSourceAnchor() == resultsSourceAnchor else {
+                await search()
+                return
+            }
             // The strict cursor can't re-serve earlier pages' rows, but a
             // message joined to TWO chat rows (re-homed groups) can still
             // appear twice — dedupe by ROWID across and within pages.
@@ -334,27 +379,51 @@ public final class SearchViewModel {
     /// pins every query onto the INSTR fallback). Cheap when nothing
     /// changed: one stat.
     ///
-    /// Returns true when a reopen happened. Callers caching engine
-    /// references (the NL agent's tools) must rebuild them.
+    /// Outcome of a displacement check — the three states need DIFFERENT
+    /// caller behavior (Codex round 3): `.current` keeps caches, `.reopened`
+    /// invalidates them, `.unavailable` (file gone, reopen impossible) must
+    /// not be mistaken for "unchanged" — the NL getters refuse their cached
+    /// agent rather than serve a handle whose file no longer exists.
+    public enum ReopenOutcome {
+        /// The open handle still matches the file on disk (or there is no
+        /// handle to check). Nothing changed.
+        case current
+        /// The file was replaced; the handle and engines were rebuilt.
+        case reopened
+        /// The file is GONE from the path and could not be reopened. The
+        /// old handle remains installed (stale-but-working beats dead for
+        /// the keyword path, whose UI has no not-ready state mid-type; the
+        /// mirror stays refused by the identity gates either way), but
+        /// callers WITH a refusal affordance should refuse.
+        case unavailable
+    }
+
+    /// Callers caching engine references (the NL agent's tools) must
+    /// rebuild them on `.reopened` and refuse on `.unavailable`.
     @discardableResult
-    public func reopenIfDisplaced() -> Bool {
-        guard let current = database, current.isDisplaced() else { return false }
+    public func reopenIfDisplaced() -> ReopenOutcome {
+        guard let current = database, current.isDisplaced() else { return .current }
         guard let fresh = try? ChatDatabase(url: current.url) else {
-            // The file is gone entirely (not replaced). Keep the old
-            // handle: stale-but-working beats dead, and the freshness gate
-            // already refuses the mirror when identity can't be verified.
-            return false
+            return .unavailable
         }
         nlBarLogger.notice("reopenIfDisplaced: chat.db replaced on disk — reopening handle + engines")
-        // Invalidate ALL in-flight work against the old handle: a search
-        // mid-hydration on the dead database must neither publish its
-        // results (generation bump) nor keep burning CPU (cancel). Loaded
-        // pages are old-handle data too — disarm the infinite scroll so
-        // pagination can't splice replacement rows onto them (the next
-        // search() repopulates from the fresh handle).
+        // Invalidate ALL in-flight work AND published state from the old
+        // handle: a search mid-hydration on the dead database must neither
+        // publish its results (generation bump) nor keep burning CPU
+        // (cancel), a stranded `isSearching` spinner must settle, and the
+        // loaded pages are old-handle data — clear them and disarm the
+        // infinite scroll so pagination can't splice replacement rows onto
+        // them. Callers repopulate: `search()` reopens before running,
+        // `loadOlderResults` restarts via `search()`, and an NL-triggered
+        // reopen leaves an empty keyword list that the next keystroke or
+        // submit refills.
         searchGeneration += 1
         activeSearchTask?.cancel()
+        isSearching = false
+        results = []
+        resultsSourceAnchor = nil
         canLoadOlder = false
+        olderPageCursor = nil
         self.instrEngine = MessageSearch(database: fresh, contacts: resolvedContacts)
         if let store = indexStore {
             self.ftsEngine = FTSSearcher(store: store, chatDB: fresh, contacts: resolvedContacts)
@@ -366,7 +435,7 @@ public final class SearchViewModel {
             self.allChats = chats
         }
         self.database = fresh
-        return true
+        return .reopened
     }
 
     public func adoptOpenDatabase(_ db: ChatDatabase) {
@@ -808,6 +877,9 @@ public final class SearchViewModel {
             // message ID — exactly as `loadOlderResults()` already does.
             var seen = Set<Int64>()
             self.results = res.filter { seen.insert($0.message.id).inserted }
+            // Stamp the lineage these results came from — pagination may
+            // only append while the live source still carries this anchor.
+            self.resultsSourceAnchor = currentSourceAnchor()
             // Arm the panel's infinite scroll from the strict cursor: a
             // full first page means older matches may exist, and the last
             // row's `(raw date, ROWID)` is where the next page resumes.

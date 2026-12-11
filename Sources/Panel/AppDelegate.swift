@@ -84,22 +84,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// were built over is no longer the view model's current handle.
     /// Also runs the displacement reopen itself so a cold Ask path reopens
     /// even when keyword search hasn't run.
-    private func invalidateNLAgentIfHandleChanged() {
-        viewModel.reopenIfDisplaced()
-        guard _nlAgent != nil else { return }
-        if _nlAgentDatabase !== viewModel.database {
+    ///
+    /// Returns false when NL must not serve AT ALL right now: the chat.db
+    /// file is gone from disk and could not be reopened. Unlike the keyword
+    /// path (which keeps the old handle because its UI has no not-ready
+    /// state), Ask HAS a refusal affordance — returning a cached agent
+    /// bound to a vanished file would answer questions from a database
+    /// that no longer exists.
+    private func invalidateNLAgentIfHandleChanged() -> Bool {
+        switch viewModel.reopenIfDisplaced() {
+        case .unavailable:
+            nlBarLogger.error("NL cache: chat.db is gone from disk — refusing cached agent")
+            _nlAgent = nil
+            _nlSearchViewModel = nil
+            _nlAgentDatabase = nil
+            return false
+        case .current, .reopened:
+            break
+        }
+        if _nlAgent != nil, _nlAgentDatabase !== viewModel.database {
             nlBarLogger.notice("NL cache: chat.db handle changed — dropping cached agent/VM")
             _nlAgent = nil
             _nlSearchViewModel = nil
             _nlAgentDatabase = nil
         }
+        return true
     }
 
     var nlAgent: NLAgent? {
         // Need the chat.db handle from the existing search view model.
         // If FDA is denied / setup failed, return nil — the NL bar then
         // shows a setup-needed state via its runtimeNotReadyReason path.
-        invalidateNLAgentIfHandleChanged()
+        guard invalidateNLAgentIfHandleChanged() else { return nil }
         if let cached = _nlAgent {
             nlBarLogger.debug("nlAgent getter: returning cached agent")
             return cached
@@ -163,7 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // WITHOUT going through the agent getter, so the handle check must
         // run here too or Ask submissions keep using tools bound to a
         // replaced database.
-        invalidateNLAgentIfHandleChanged()
+        guard invalidateNLAgentIfHandleChanged() else { return nil }
         if let cached = _nlSearchViewModel {
             nlBarLogger.debug("nlSearchViewModel getter: returning cached VM")
             return cached
