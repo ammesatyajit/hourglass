@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 /// Renders a contact's profile photo as a circular avatar, or falls back to
@@ -96,13 +97,44 @@ public struct AvatarView: View {
     /// Shared cached decode — same bytes → same `NSImage` instance. Exposed
     /// so OTHER avatar renderers (e.g. the group-composite circles in
     /// `TopList`) reuse this cache instead of re-decoding per body eval.
+    ///
+    /// The cached image is DOWNSAMPLED to at most `maxThumbnailPixel` on its
+    /// long edge. Caching the full-resolution photo was not enough: every
+    /// avatar in the app renders at ≤48pt (≤96px @2x), and compositing a
+    /// megapixel AddressBook photo into a 36pt circle with high
+    /// interpolation — ~50 rows at a time in the leaderboards — is what made
+    /// the "People you text the most" panel stutter during scroll. ImageIO's
+    /// thumbnail path decodes straight to the small size without inflating
+    /// the full bitmap first.
     static func cachedDecode(_ data: Data?) -> NSImage? {
         guard let data, !data.isEmpty else { return nil }
         let key = data as NSData
         if let cached = decodeCache.object(forKey: key) { return cached }
-        guard let image = NSImage(data: data) else { return nil }
+        guard let image = downsampledImage(data) else { return nil }
         decodeCache.setObject(image, forKey: key)
         return image
+    }
+
+    /// Largest pixel dimension kept in the cache. 128px covers the app's
+    /// biggest avatar (48pt @2x = 96px) with headroom; bump this if a
+    /// larger avatar size ever ships.
+    private static let maxThumbnailPixel = 128
+
+    /// Decode-and-downsample through ImageIO. Falls back to `NSImage(data:)`
+    /// for byte blobs ImageIO can't read but AppKit can, so nothing that
+    /// rendered before goes blank.
+    private static func downsampledImage(_ data: Data) -> NSImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxThumbnailPixel,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        return NSImage(cgImage: cg, size: .zero)
     }
 
     /// Garbage-in (corrupt bytes, non-image data) returns nil and we fall
