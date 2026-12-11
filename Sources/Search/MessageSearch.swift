@@ -882,9 +882,18 @@ public struct MessageSearch: Sendable {
                         case .on, .last:
                             dateRanges.append(r)
                         case .before:
-                            dateRanges.append(Date.distantPast...r.lowerBound)
+                            // Clamped: a parsed bound beyond the sentinel
+                            // would violate ClosedRange's precondition and
+                            // CRASH — a Japanese-calendar literal once
+                            // resolved to Gregorian 4042, past
+                            // `distantFuture` (4001) (codex round-7 P1).
+                            // The parse is Gregorian now; the clamp is the
+                            // crash-proof backstop.
+                            dateRanges.append(
+                                Date.distantPast...max(r.lowerBound, Date.distantPast))
                         case .after:
-                            dateRanges.append(r.upperBound...Date.distantFuture)
+                            dateRanges.append(
+                                min(r.upperBound, Date.distantFuture)...Date.distantFuture)
                         default: break
                         }
                     case .instant(let d):

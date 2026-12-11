@@ -279,11 +279,56 @@ public enum DateParser {
     static func currentPeriod(
         of unit: Calendar.Component, now: Date, calendar cal: Calendar
     ) -> ClosedRange<Date>? {
-        guard let current = cal.dateInterval(of: unit, for: cal.gapProofAnchor(for: now)) else { return nil }
+        guard var current = cal.dateInterval(of: unit, for: cal.gapProofAnchor(for: now)) else { return nil }
+        if current.end <= now {
+            // Foundation returned a STALE preceding period — one that does
+            // not even contain its reference instant. When a period's
+            // nominal FIRST civil day was skipped entirely (Pacific/Apia,
+            // Friday-start weeks: Friday Dec 30 2011 never existed),
+            // Foundation reports the PRECEDING week for EVERY day of the
+            // orphaned week — probing Dec 31 through Jan 5 all return
+            // [Dec 23, Dec 31) (codex round-7 P3). The real current period
+            // tiles between the stale period's end and the start of the
+            // NEXT period Foundation can resolve: walk forward by civil-day
+            // steps (bounded) until the reported interval advances.
+            var probe = current.end
+            var advanced: DateInterval?
+            for _ in 0..<40 {
+                if let candidate = cal.dateInterval(of: unit, for: cal.gapProofAnchor(for: probe)),
+                   candidate.start > current.start {
+                    advanced = candidate
+                    break
+                }
+                probe = probe.addingTimeInterval(86_400)
+            }
+            if let advanced {
+                if advanced.start > now {
+                    // `now` lies in the ORPHAN period Foundation cannot
+                    // name: [stale end, next resolvable start).
+                    return current.end...advanced.start
+                }
+                current = advanced
+            }
+        }
         guard let next = cal.dateInterval(of: unit, for: cal.gapProofAnchor(for: current.end)),
               next.start > current.start, next.start <= current.end
         else { return current.start...current.end }
         return current.start...next.start
+    }
+
+    /// The NEXT calendar period, tiling with `currentPeriod`: its lower
+    /// bound IS the current period's exclusive upper, and its own upper is
+    /// the period after's resolved start (same construction — Apia-proof,
+    /// codex rounds 6–7).
+    static func nextPeriod(
+        of unit: Calendar.Component, now: Date, calendar cal: Calendar
+    ) -> ClosedRange<Date>? {
+        guard let current = currentPeriod(of: unit, now: now, calendar: cal),
+              let next = currentPeriod(
+                  of: unit, now: cal.gapProofAnchor(for: current.upperBound), calendar: cal),
+              next.lowerBound >= current.upperBound
+        else { return nil }
+        return next
     }
 
     /// The previous calendar period, for ANY unit and ANY calendar:
@@ -306,13 +351,20 @@ public enum DateParser {
     static func previousPeriod(
         of unit: Calendar.Component, now: Date, calendar cal: Calendar
     ) -> ClosedRange<Date>? {
-        guard let current = cal.dateInterval(of: unit, for: cal.gapProofAnchor(for: now)),
+        // The current period comes from `currentPeriod` — NOT a bare
+        // interval lookup — so the Apia Friday-start pathology (Foundation
+        // returning a STALE preceding interval that doesn't contain `now`;
+        // codex round-7 P3) can't make "last week" mean the week BEFORE
+        // last. The previous period is then probed at the noon of its last
+        // civil day, and the exclusive upper is the resolved current start
+        // (construction tiling — rounds 5–6).
+        guard let current = currentPeriod(of: unit, now: now, calendar: cal),
               let prev = cal.dateInterval(
                   of: unit,
-                  for: cal.gapProofAnchor(for: current.start.addingTimeInterval(-1))),
-              prev.start < current.start
+                  for: cal.gapProofAnchor(for: current.lowerBound.addingTimeInterval(-1))),
+              prev.start < current.lowerBound
         else { return nil }
-        return prev.start...current.start
+        return prev.start...current.lowerBound
     }
 
     static func previousWeek(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
@@ -336,16 +388,12 @@ public enum DateParser {
     }
 
     static func year(_ year: Int, calendar cal: Calendar) -> ClosedRange<Date>? {
-        var comps = DateComponents()
-        comps.year = year
-        comps.month = 1
-        comps.day = 1
-        guard let start = cal.date(from: comps) else { return nil }
-        var endComps = DateComponents()
-        endComps.year = year + 1
-        endComps.month = 1
-        endComps.day = 1
-        guard let end = cal.date(from: endComps) else { return nil }
+        // A numeric year literal is a GREGORIAN year (codex round-7 P1 —
+        // "in 2024" searched Gregorian 4042 under a Japanese user
+        // calendar). `dateFrom` composes in Gregorian with cal's zone.
+        guard let start = dateFrom(year: year, month: 1, day: 1, calendar: cal),
+              let end = dateFrom(year: year + 1, month: 1, day: 1, calendar: cal)
+        else { return nil }
         return start...end
     }
 
@@ -389,12 +437,20 @@ public enum DateParser {
             guard let yy = Int(cleaned[2]) else { return nil }
             y = yy
         } else {
-            y = cal.component(.year, from: now)
+            // Year-less "March 1" means the GREGORIAN year containing now
+            // (`component(.year)` is an era year under non-Gregorian user
+            // calendars — codex round-7 P1).
+            y = gregorianYear(of: now, calendar: cal)
         }
         return dateFrom(year: y, month: m, day: d, calendar: cal)
     }
 
     static func monthIndex(_ s: String) -> Int? {
+        // "sept" is the one common extra abbreviation ("Sept 1st") — the
+        // needle's grammar accepted it while this rejected it, so the
+        // recognized endpoint silently vanished and the query ran
+        // UNFILTERED (codex round-7 P2, 2026-12-10).
+        if s == "sept" || s == "sept." { return 9 }
         let names: [(short: String, long: String, index: Int)] = [
             ("jan", "january", 1), ("feb", "february", 2), ("mar", "march", 3),
             ("apr", "april", 4), ("may", "may", 5), ("jun", "june", 6),
@@ -415,6 +471,16 @@ public enum DateParser {
         comps.hour = 0
         comps.minute = 0
         comps.second = 0
+        // LITERAL date digits are GREGORIAN by definition — "2024-04-05",
+        // "March 1", "in 2024" name Gregorian dates no matter which
+        // calendar system the user has selected. Composing them in the
+        // user's calendar read the year as an ERA year: with Japanese
+        // selected, year 2024 became Gregorian AD 4042, which is beyond
+        // `Date.distantFuture` and CRASHED the keyword engine's open-range
+        // construction (`upper...distantFuture`); with Coptic, 2024-04-05
+        // landed in Gregorian 2307 (codex round-7 P1, 2026-12-10). Only
+        // the TIME ZONE tracks the user.
+        let greg = gregorian(matching: cal)
         // `Calendar.date(from:)` is LENIENT — it normalizes invalid
         // components silently: 2024-02-31 becomes 2024-03-02, 2025-13-01
         // becomes 2026-01-01, etc. Codex audit M1 (2026-05-25) caught
@@ -424,11 +490,66 @@ public enum DateParser {
         // Round-trip the year/month/day components and require an exact
         // match. If the calendar's normalization changed any of them,
         // the input wasn't a valid calendar date and we return nil.
-        guard let candidate = cal.date(from: comps) else { return nil }
-        let roundTrip = cal.dateComponents([.year, .month, .day], from: candidate)
+        guard let candidate = greg.date(from: comps) else { return nil }
+        let roundTrip = greg.dateComponents([.year, .month, .day], from: candidate)
         guard roundTrip.year == year,
               roundTrip.month == month,
               roundTrip.day == day else { return nil }
         return candidate
+    }
+
+    /// A Gregorian calendar in `cal`'s time zone — the composer/decomposer
+    /// for every LITERAL date (digits in queries, the `YYYY-MM-DD` wire
+    /// form). See `dateFrom` (codex round-7 P1).
+    static func gregorian(matching cal: Calendar) -> Calendar {
+        if cal.identifier == .gregorian { return cal }
+        var greg = Calendar(identifier: .gregorian)
+        greg.timeZone = cal.timeZone
+        return greg
+    }
+
+    /// The GREGORIAN year containing `date` — for year-less literals
+    /// ("March 1") and year inference. `cal.component(.year)` is an ERA
+    /// year under non-Gregorian user calendars (codex round-7 P1).
+    static func gregorianYear(of date: Date, calendar cal: Calendar) -> Int {
+        gregorian(matching: cal).component(.year, from: date)
+    }
+
+    /// Keyword-grammar operators reproducing `[lower, upper)` — for the
+    /// "See all in keyword search" escalation, whose saved query DROPPED
+    /// the date filter and searched all history (codex round-7 P2,
+    /// 2026-12-10). `after:X` means [X's next day start, ∞) and `before:Y`
+    /// means (−∞, Y's first instant), so day-aligned bounds reproduce
+    /// exactly; mid-day bounds (rolling windows) widen OUTWARD to whole
+    /// civil days — never inward, so nothing the Ask answer counted is
+    /// missing from the keyword view. An EMPTY window reproduces as an
+    /// empty operator pair.
+    static func keywordDateOperators(
+        reproducing range: ClosedRange<Date>, calendar cal: Calendar = .current
+    ) -> String? {
+        guard let loDay = cal.dateInterval(of: .day, for: range.lowerBound),
+              let hiDay = cal.dateInterval(of: .day, for: range.upperBound)
+        else { return nil }
+        if range.lowerBound >= range.upperBound {
+            // after:X ∩ before:X = [X.end, ∞) ∩ (−∞, X.start) = ∅.
+            let name = gregorianDayName(loDay.start, calendar: cal)
+            return "after:\(name) before:\(name)"
+        }
+        let afterName = gregorianDayName(loDay.start.addingTimeInterval(-1), calendar: cal)
+        let beforeRef = range.upperBound == hiDay.start ? hiDay.start : hiDay.end
+        let beforeName = gregorianDayName(beforeRef, calendar: cal)
+        return "after:\(afterName) before:\(beforeName)"
+    }
+
+    /// Gregorian `YYYY-MM-DD` name of the civil day containing `date`
+    /// (user's zone — the wire/operator convention).
+    static func gregorianDayName(_ date: Date, calendar cal: Calendar) -> String {
+        let df = DateFormatter()
+        let greg = gregorian(matching: cal)
+        df.calendar = greg
+        df.timeZone = greg.timeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        return df.string(from: date)
     }
 }

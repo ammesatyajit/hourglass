@@ -369,8 +369,17 @@ final class NeedleRoutingTests: XCTestCase {
             contactNames: contacts,
             now: now
         )
-        XCTAssertEqual(decision.call.args["in"], .string("2026-08-04..2026-08-14"))
-        XCTAssertNotNil(NLAgent.resolveDateArg(decision.call.args, now: now))
+        // Round 7 (codex P2): rolling windows are EXACT instants, not civil
+        // days — day-naming admitted the whole morning of day −10. The wire
+        // carries full ISO-8601 timestamps; resolved bounds are exactly
+        // now−10d and now.
+        let serialized = decision.call.args["in"]?.asString ?? "(missing)"
+        XCTAssertTrue(serialized.contains("T"),
+                      "rolling windows carry timestamped bounds — got \(serialized)")
+        let range = NLAgent.resolveDateArg(decision.call.args, now: now)
+        XCTAssertEqual(range?.upperBound, now)
+        XCTAssertEqual(range?.lowerBound,
+                       Calendar.current.date(byAdding: .day, value: -10, to: now))
         XCTAssertNil(decision.call.args["query"])
     }
 
@@ -666,7 +675,10 @@ final class NeedleRoutingTests: XCTestCase {
             ),
             Case(
                 query: "messages with Beck over the past three months",
-                expected: ["with": .string("Beck Peterson"), "in": .string("2026-05-14..2026-08-14")],
+                // Round 8 (codex P2): rolling windows carry EXACT instants —
+                // day-naming admitted the whole morning of the first day.
+                expected: ["with": .string("Beck Peterson"),
+                           "in": .string("2026-05-14T21:30:00Z..2026-08-14T21:30:00Z")],
                 absent: ["query"]
             ),
             Case(

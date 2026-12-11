@@ -770,7 +770,7 @@ public final class NLAgent: Sendable {
     /// Doesn't aim for correctness; aims for *plausibility* so the search
     /// engine has something to chew on instead of an unfiltered "all messages".
     public static func bestEffortKeywordQuery(from userQuery: String) -> String {
-        let cleaned = userQuery
+        var cleaned = userQuery
             .replacingOccurrences(of: "?", with: " ")
             .replacingOccurrences(of: ".", with: " ")
             .replacingOccurrences(of: ",", with: " ")
@@ -788,14 +788,22 @@ public final class NLAgent: Sendable {
         // and "this week / last week / this year" patterns.
         var dateOperator: String? = nil
         let lower = cleaned.lowercased()
-        if lower.contains("this week") { dateOperator = "on:\"this week\"" }
-        else if lower.contains("last week") { dateOperator = "on:\"last week\"" }
-        else if lower.contains("this month") { dateOperator = "on:\"this month\"" }
-        else if lower.contains("last month") { dateOperator = "on:\"last month\"" }
-        else if lower.contains("this year") { dateOperator = "on:\"this year\"" }
-        else if lower.contains("last year") { dateOperator = "on:\"last year\"" }
-        else if lower.contains("yesterday") { dateOperator = "on:yesterday" }
-        else if lower.contains("today") { dateOperator = "on:today" }
+        // Each matched phrase is STRIPPED from the body — leaving it in
+        // produced free text like "photos last" that the keyword engine
+        // then required to co-occur (codex round-7 P3, 2026-12-10).
+        let calendarPhrases: [(String, String)] = [
+            ("this week", "on:\"this week\""), ("last week", "on:\"last week\""),
+            ("this month", "on:\"this month\""), ("last month", "on:\"last month\""),
+            ("this year", "on:\"this year\""), ("last year", "on:\"last year\""),
+            ("yesterday", "on:yesterday"), ("today", "on:today"),
+            ("recently", "last:30d"),
+        ]
+        for (phrase, op) in calendarPhrases where lower.contains(phrase) {
+            dateOperator = op
+            cleaned = cleaned.replacingOccurrences(
+                of: phrase, with: " ", options: [.caseInsensitive])
+            break
+        }
         // Match patterns like "2 weeks ago", "three days ago"
         let regex = try? NSRegularExpression(
             pattern: #"(\d+)\s+(day|week|month|year)s?\s+ago"#,

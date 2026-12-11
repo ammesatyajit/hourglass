@@ -1176,6 +1176,308 @@ final class SearchDateReviewRound7Tests: XCTestCase {
     }
 }
 
+// MARK: - Codex review round 8 (2026-12-10)
+
+final class SearchDateReviewRound8Tests: XCTestCase {
+
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+
+    private func needleWindow(
+        _ query: String, now: Date
+    ) -> (serialized: String?, resolved: ClosedRange<Date>?) {
+        let args = NeedleCallValidator.arguments(
+            for: NeedleCallValidator.highSignalTool(for: query) ?? "countMessages",
+            query: query, modelArgs: [:], contactNames: [], now: now)
+        return (args["in"]?.asString, NLAgent.resolveDateArg(args, now: now))
+    }
+
+    /// P1: literal date digits are GREGORIAN no matter which calendar
+    /// system the user selected. Composing them in the user's calendar
+    /// read 2024 as an ERA year — Japanese `after:2024-04-05` resolved to
+    /// Gregorian 4042, which is past `Date.distantFuture` and CRASHED the
+    /// keyword engine's open-range construction.
+    func testGregorianLiteralsUnderNonGregorianCalendars() throws {
+        var japanese = Calendar(identifier: .japanese)
+        japanese.timeZone = TimeZone(identifier: "UTC")!
+        japanese.locale = Locale(identifier: "en_US_POSIX")
+        var coptic = Calendar(identifier: .coptic)
+        coptic.timeZone = TimeZone(identifier: "UTC")!
+        coptic.locale = Locale(identifier: "en_US_POSIX")
+        let now = utc.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+
+        guard case .range(let gregDay)? = DateParser.parse(
+            "2024-04-05", now: now, calendar: utc) else {
+            return XCTFail("range expected")
+        }
+        for cal in [japanese, coptic] {
+            guard case .range(let day)? = DateParser.parse(
+                "2024-04-05", now: now, calendar: cal) else {
+                return XCTFail("range expected under \(cal.identifier)")
+            }
+            XCTAssertEqual(day, gregDay,
+                           "\(cal.identifier): 2024-04-05 is a GREGORIAN literal")
+        }
+
+        // The crash shape: `after:` builds [day.end, distantFuture]. Under
+        // the old era-year parse the lower exceeded distantFuture and the
+        // ClosedRange precondition trapped.
+        let parsed = MessageSearch.parseQuery(
+            "pizza after:2024-04-05", contacts: nil, now: now, calendar: japanese)
+        let range = try XCTUnwrap(parsed.dateRange)
+        XCTAssertEqual(range.lowerBound, gregDay.upperBound,
+                       "after: begins at the Gregorian day's exclusive end")
+
+        // Scoped named month under Japanese: Gregorian March 2024.
+        let scoped = try XCTUnwrap(ScopedPersonQuery.parseNamedMonth(
+            from: "plans with Sam in March 2024", now: now, calendar: japanese))
+        XCTAssertEqual(scoped.0.lowerBound,
+                       utc.date(from: DateComponents(year: 2024, month: 3, day: 1))!)
+        XCTAssertEqual(scoped.0.upperBound,
+                       utc.date(from: DateComponents(year: 2024, month: 4, day: 1))!)
+
+        // Year literal under Coptic: Gregorian 2024.
+        let year = try XCTUnwrap(DateParser.year(2024, calendar: coptic))
+        XCTAssertEqual(year.lowerBound,
+                       utc.date(from: DateComponents(year: 2024, month: 1, day: 1))!)
+        XCTAssertEqual(year.upperBound,
+                       utc.date(from: DateComponents(year: 2025, month: 1, day: 1))!)
+    }
+
+    /// Clause order must not break a bounded pair: "before Y and after X"
+    /// fell through to the standalone `after` matcher (half the
+    /// constraint), and "after A through B" lost after-exclusivity to the
+    /// generic connected matcher.
+    func testReversedClauseOrderAndThroughKeepBoundedSemantics() throws {
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+
+        let (s1, r1) = needleWindow(
+            "how many messages before 2024-03-29 and after 2024-04-05", now: now)
+        let empty = try XCTUnwrap(r1, "recognized constraint must execute: \(s1 ?? "nil")")
+        XCTAssertEqual(empty.lowerBound, empty.upperBound,
+                       "no day is before Mar 29 AND after Apr 5 — got \(s1 ?? "nil")")
+
+        let (s2, r2) = needleWindow(
+            "how many messages after 2024-03-29 through 2024-03-31", now: now)
+        XCTAssertEqual(s2, "2024-03-30..2024-03-31",
+                       "after is exclusive, through keeps the final day")
+        let included = try XCTUnwrap(r2)
+        XCTAssertEqual(included.lowerBound,
+                       cal.date(from: DateComponents(year: 2024, month: 3, day: 30))!)
+    }
+
+    /// "Sept" parses (the needle grammar accepted it, `monthIndex`
+    /// rejected it — the recognized endpoint vanished and the query ran
+    /// unfiltered), and an endpoint that genuinely cannot resolve becomes
+    /// an EMPTY window rather than a half-reparsed or dropped constraint.
+    func testSeptAbbreviationAndUnresolvableEndpoints() throws {
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+
+        let (sept, rSept) = needleWindow("top contacts on Sept 1st", now: now)
+        let (september, rSeptember) = needleWindow("top contacts on September 1", now: now)
+        XCTAssertEqual(sept, september, "\"Sept 1st\" IS \"September 1\"")
+        XCTAssertEqual(try XCTUnwrap(rSept), try XCTUnwrap(rSeptember))
+
+        // A recognized bounded pair with one unresolvable endpoint must
+        // NOT discard just that endpoint.
+        let (s2, r2) = needleWindow(
+            "messages after 2024-03-01 and before Sept 1st", now: now)
+        XCTAssertEqual(s2, "2024-03-02..2024-08-31")
+        XCTAssertNotNil(r2)
+
+        // "February 31" matches the date-shaped grammar but is no date —
+        // EMPTY, not an unfiltered query.
+        let (s3, r3) = needleWindow("messages on February 31", now: now)
+        let empty = try XCTUnwrap(r3, "recognized shape must execute: \(s3 ?? "nil")")
+        XCTAssertEqual(empty.lowerBound, empty.upperBound)
+    }
+
+    /// A two-digit US year is an explicit year: "between 12/20/21 and 1/5"
+    /// used to infer 2023 for the lower and resolve the upper in 2024.
+    func testTwoDigitExplicitYearGuidesTheOtherEndpoint() throws {
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+        let (s, r) = needleWindow("messages between 12/20/21 and 1/5", now: now)
+        XCTAssertEqual(s, "2021-12-20..2022-01-05")
+        let window = try XCTUnwrap(r)
+        XCTAssertEqual(window.lowerBound,
+                       cal.date(from: DateComponents(year: 2021, month: 12, day: 20))!)
+    }
+
+    /// Invalid wire dates must not execute as something else: Feb 31 was
+    /// silently normalized to March 2 by the lenient composer, and a
+    /// malformed endpoint resolved to NIL — which every caller treats as
+    /// "no date filter".
+    func testInvalidWireDatesResolveEmptyNotNormalizedOrDropped() throws {
+        let now = Date()
+        func assertEmpty(_ value: String) throws {
+            let r = try XCTUnwrap(
+                NLAgent.resolveDateArg(["in": .string(value)], now: now),
+                "nonempty invalid `in` must reach execution: \(value)")
+            XCTAssertEqual(r.lowerBound, r.upperBound, "zero rows for \(value)")
+        }
+        try assertEmpty("2024-03-01..2024-02-31")
+        try assertEmpty("2024-03-01..bad")
+        try assertEmpty("2024-02-31")
+        try assertEmpty("garbage_window")
+        XCTAssertNil(NLAgent.resolveDateArg(["in": .string("all_time")], now: now))
+        XCTAssertNil(NLAgent.resolveDateArg(["in": .string("")], now: now))
+        XCTAssertNil(NLAgent.resolveDateArg([:], now: now))
+    }
+
+    /// friends_made_since must keep recognized constraints: "last week"
+    /// fell to the START OF THE YEAR, and a contradictory pair kept its
+    /// first half as the cutoff.
+    func testFriendsSinceKeepsRecognizedWindows() throws {
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+
+        let lastWeek = NeedleCallValidator.arguments(
+            for: "friends_made_since",
+            query: "who did I meet last week", modelArgs: [:], contactNames: [], now: now)
+        let expected = try XCTUnwrap(DateParser.previousWeek(now: now, calendar: cal))
+        let since = try XCTUnwrap(lastWeek["since"]?.asString)
+        let sinceDay = try XCTUnwrap(NLAgent.localDayStart(since))
+        XCTAssertEqual(sinceDay, expected.lowerBound,
+                       "the cutoff is LAST WEEK's start, not January 1")
+
+        let reversed = NeedleCallValidator.arguments(
+            for: "friends_made_since",
+            query: "new friends between 2024-04-05 and 2024-03-29",
+            modelArgs: [:], contactNames: [], now: now)
+        XCTAssertNil(reversed["since"],
+                     "a contradictory window must not donate half a cutoff")
+        let window = try XCTUnwrap(NLAgent.resolveDateArg(reversed, now: now))
+        XCTAssertEqual(window.lowerBound, window.upperBound,
+                       "the contradiction reaches execution as EMPTY")
+    }
+
+    /// The "See all in keyword search" escalation reproduces the date
+    /// window — the saved query used to drop it and search all history.
+    func testSeeAllQueryCarriesTheDateWindow() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.locale = Locale(identifier: "en_US_POSIX")
+        let now = cal.date(from: DateComponents(year: 2026, month: 4, day: 20, hour: 12))!
+
+        // Day-aligned windows reproduce EXACTLY through the keyword grammar.
+        let lastWeek = try XCTUnwrap(DateParser.previousWeek(now: now, calendar: cal))
+        let ops = try XCTUnwrap(DateParser.keywordDateOperators(
+            reproducing: lastWeek, calendar: cal))
+        let parsed = MessageSearch.parseQuery(
+            "type:image \(ops)", contacts: nil, now: now, calendar: cal)
+        XCTAssertEqual(try XCTUnwrap(parsed.dateRange), lastWeek,
+                       "ops \(ops) must reproduce the window")
+
+        // Mid-day (rolling) windows widen OUTWARD only.
+        let rolling = cal.date(byAdding: .day, value: -7, to: now)!...now
+        let rollingOps = try XCTUnwrap(DateParser.keywordDateOperators(
+            reproducing: rolling, calendar: cal))
+        let rollingParsed = MessageSearch.parseQuery(
+            "x \(rollingOps)", contacts: nil, now: now, calendar: cal)
+        let widened = try XCTUnwrap(rollingParsed.dateRange)
+        XCTAssertLessThanOrEqual(widened.lowerBound, rolling.lowerBound)
+        XCTAssertGreaterThanOrEqual(widened.upperBound, rolling.upperBound)
+
+        // The needle escalation composes base + ops.
+        let seeAll = NeedleCallValidator.seeAllKeywordQuery(
+            base: "type:image", args: ["in": .string("last_week")], now: now)
+        XCTAssertTrue(seeAll.hasPrefix("type:image after:"),
+                      "got \(seeAll)")
+        XCTAssertTrue(seeAll.contains("before:"), "got \(seeAll)")
+        XCTAssertEqual(
+            NeedleCallValidator.seeAllKeywordQuery(
+                base: "rent", args: [:], now: now),
+            "rent", "no window — base query unchanged")
+    }
+
+    /// Scoped questions keep explicit single days and "next week" — these
+    /// returned nil windows labeled "recently", and "on March 1st"
+    /// returned the whole month.
+    func testScopedExplicitDayAndNextPeriodWindows() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.locale = Locale(identifier: "en_US_POSIX")
+        let now = cal.date(from: DateComponents(year: 2024, month: 9, day: 18, hour: 12))!
+
+        let (isoWindow, isoLabel) = ScopedPersonQuery.parseWindow(
+            from: "what did I plan with Sam on 2024-04-05", now: now, calendar: cal)
+        XCTAssertEqual(isoLabel, "on 2024-04-05")
+        let isoDay = try XCTUnwrap(isoWindow)
+        XCTAssertEqual(isoDay.lowerBound,
+                       cal.date(from: DateComponents(year: 2024, month: 4, day: 5))!)
+        XCTAssertEqual(isoDay.upperBound,
+                       cal.date(from: DateComponents(year: 2024, month: 4, day: 6))!)
+
+        let (dayWindow, dayLabel) = ScopedPersonQuery.parseWindow(
+            from: "what did I plan with Sam on March 1st", now: now, calendar: cal)
+        XCTAssertTrue(dayLabel.lowercased().contains("march 1"), "got \(dayLabel)")
+        let day = try XCTUnwrap(dayWindow)
+        XCTAssertEqual(day.lowerBound,
+                       cal.date(from: DateComponents(year: 2024, month: 3, day: 1))!)
+        XCTAssertEqual(day.upperBound,
+                       cal.date(from: DateComponents(year: 2024, month: 3, day: 2))!,
+                       "March 1st is a DAY, not the month of March")
+
+        let (nextWindow, nextLabel) = ScopedPersonQuery.parseWindow(
+            from: "what do I have planned with Sam next week", now: now, calendar: cal)
+        XCTAssertEqual(nextLabel, "next week")
+        XCTAssertEqual(try XCTUnwrap(nextWindow),
+                       try XCTUnwrap(DateParser.nextPeriod(
+                           of: .weekOfYear, now: now, calendar: cal)))
+    }
+
+    /// Apia, FRIDAY-start weeks: the week that should begin on the skipped
+    /// Friday (Dec 30 2011 never existed) begins Saturday Dec 31 —
+    /// Foundation returns the PRECEDING week for a Dec-31 reference, an
+    /// interval that doesn't even contain it. currentPeriod walks forward;
+    /// previousPeriod tiles against the walked current.
+    func testApiaFridayStartWeekContainsNow() throws {
+        var apia = Calendar(identifier: .gregorian)
+        apia.timeZone = TimeZone(identifier: "Pacific/Apia")!
+        apia.locale = Locale(identifier: "en_US_POSIX")
+        apia.firstWeekday = 6 // Friday — the repro configuration
+        let now = apia.date(from: DateComponents(year: 2011, month: 12, day: 31, hour: 12))!
+
+        let current = try XCTUnwrap(DateParser.currentPeriod(
+            of: .weekOfYear, now: now, calendar: apia))
+        XCTAssertTrue(current.containsHalfOpen(now),
+                      "the current week must contain now — got \(current)")
+        XCTAssertEqual(current.lowerBound,
+                       apia.date(from: DateComponents(year: 2011, month: 12, day: 31))!,
+                       "the week missing its Friday begins Saturday Dec 31")
+
+        let previous = try XCTUnwrap(DateParser.previousWeek(now: now, calendar: apia))
+        XCTAssertEqual(previous.upperBound, current.lowerBound,
+                       "last week tiles against the WALKED current week")
+        XCTAssertTrue(previous.containsHalfOpen(
+            apia.date(from: DateComponents(year: 2011, month: 12, day: 28))!))
+    }
+
+    /// The best-effort fallback strips the date phrase from the body and
+    /// knows "recently" — "photos last week" produced free text
+    /// "photos last", requiring the word "last" to co-occur.
+    func testBestEffortFallbackStripsDatePhrases() {
+        let q = NLAgent.bestEffortKeywordQuery(from: "show me photos from last week")
+        XCTAssertTrue(q.contains("on:\"last week\""), "got \(q)")
+        XCTAssertFalse(
+            q.replacingOccurrences(of: "on:\"last week\"", with: "")
+                .lowercased().contains("last"),
+            "the phrase must not survive as free text — got \(q)")
+        XCTAssertTrue(q.contains("photos"), "got \(q)")
+
+        let recent = NLAgent.bestEffortKeywordQuery(from: "photos recently")
+        XCTAssertTrue(recent.contains("last:30d"), "got \(recent)")
+        XCTAssertFalse(recent.lowercased().contains("recently"), "got \(recent)")
+    }
+}
+
 /// Minimal chat.db fixture (same shape as the pagination one; private copy
 /// so this file stays self-contained). Top-level + synchronous on purpose —
 /// see SearchPaginationTests.swift for the @MainActor/GRDB rationale.

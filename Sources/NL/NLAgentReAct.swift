@@ -1041,16 +1041,38 @@ public extension NLAgent {
             // "Who did I become friends with since <date>." Contact-merged
             // before/after-cutoff volume split — the right answer for "new
             // friends", where topContacts (volume) returns your OLDEST friends.
-            // Cutoff = the `since` arg (YYYY-MM-DD) or the resolved range's
-            // lower bound; default 1 year ago. Guard a future cutoff (the
-            // temporal-hallucination failure: "since September" → 2026-09).
-            var cutoff = call.args["since"]?.asString.flatMap(NLAgent.parseISODate)
+            // Cutoff = the `since` arg (YYYY-MM-DD, anchored to the LOCAL
+            // calendar day — the old UTC parse started 7 h early in LA;
+            // codex round-7 P2) or the resolved range's lower bound;
+            // default 1 year ago.
+            if let dateRange, dateRange.lowerBound >= dateRange.upperBound {
+                // A recognized-but-contradictory window reaches execution
+                // as EMPTY — zero friends, honestly, not a broadened
+                // half-constraint (codex round-7 P2, 2026-12-10).
+                lastCandidates = []
+                lastContacts = []
+                return ToolObservation(
+                    observation: "The requested date window admits no days — 0 new friends.",
+                    summary: "empty date window",
+                    failed: false
+                )
+            }
+            let cutoff = call.args["since"]?.asString
+                .flatMap { Self.localDayStart($0) ?? NLAgent.parseISODate($0) }
                 ?? dateRange?.lowerBound
                 ?? Calendar.current.date(byAdding: .year, value: -1, to: now)!
             if cutoff > now {
-                // The model picked a future cutoff — clamp to the most recent
-                // PAST occurrence of that month/day (≈ "since September" → last Sept).
-                cutoff = Calendar.current.date(byAdding: .year, value: -1, to: cutoff) ?? now
+                // A FUTURE cutoff can only come from the model (the needle
+                // resolves month names to their most recent PAST
+                // occurrence). Don't silently rewrite the user-visible
+                // date by a year (codex round-7 P2) — answer honestly.
+                lastCandidates = []
+                lastContacts = []
+                return ToolObservation(
+                    observation: "The cutoff \(NLAgent.formatISODate(cutoff)) is in the future — 0 new friends yet.",
+                    summary: "future cutoff",
+                    failed: false
+                )
             }
             let limit = call.args["limit"]?.asInt ?? 12
             do {
@@ -1471,7 +1493,15 @@ public extension NLAgent {
         now: Date,
         scratchpad: String
     ) -> String {
+        // GREGORIAN digits, like every other date on the wire: the default
+        // (.current) formatter told the model "Today's date: 0006-09-18"
+        // under a Japanese user calendar, and the model copied era digits
+        // into `in` args the executor reads as Gregorian (codex round-7
+        // P3, 2026-12-10).
         let df = DateFormatter()
+        df.calendar = DateParser.gregorian(matching: .current)
+        df.timeZone = Calendar.current.timeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd"
         let today = df.string(from: now)
         if scratchpad.isEmpty {
@@ -1630,7 +1660,13 @@ public extension NLAgent {
            let lo = localDayStart(trimmed), let hi = localDayEnd(trimmed) {
             return lo...hi
         }
-        return nil
+        // A NONEMPTY `in` the executor cannot read is a recognized-but-
+        // invalid constraint: it must reach execution as the EMPTY window,
+        // never as nil — every caller treats nil as "no date filter" and
+        // silently searches ALL history ("2024-03-01..bad" did exactly
+        // that; codex round-7 P2, 2026-12-10). `[now, now)` matches zero
+        // rows on every engine (half-open convention).
+        return now...now
     }
 
     /// Start (00:00:00) of the LOCAL calendar day named by a date-only
@@ -1654,7 +1690,13 @@ public extension NLAgent {
         // track the user (codex round-6 P2, 2026-12-10).
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = Calendar.current.timeZone
-        return cal.date(from: comps)
+        // `date(from:)` is LENIENT — "2024-02-31" silently normalized to
+        // March 2 and a bogus wire range EXECUTED (codex round-7 P2,
+        // 2026-12-10). Round-trip and reject, like DateParser.dateFrom.
+        guard let candidate = cal.date(from: comps) else { return nil }
+        let roundTrip = cal.dateComponents([.year, .month, .day], from: candidate)
+        guard roundTrip.year == y, roundTrip.month == mo, roundTrip.day == day else { return nil }
+        return candidate
     }
 
     /// EXCLUSIVE end (the NEXT local day's first instant) of the LOCAL

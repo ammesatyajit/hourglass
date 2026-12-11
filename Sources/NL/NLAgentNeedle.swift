@@ -137,10 +137,26 @@ enum NeedleCallValidator {
             return date.map { ["in": .string($0)] } ?? [:]
 
         case "friends_made_since":
+            // Prefer the FULL recognized window ("last week", "between A
+            // and B"): the cutoff is its resolved lower bound, and the
+            // window travels in `in` so the executor can honor an EMPTY
+            // one — the old path fell to the START OF THE YEAR for any
+            // phrase `sinceDate` didn't know, and took the first half of
+            // a contradictory pair (codex round-7 P2, 2026-12-10).
+            var args: [String: NLToolArg] = ["limit": .int(20)]
+            if let date, date != "all_time" {
+                args["in"] = .string(date)
+                if let range = NLAgent.resolveDateArg(["in": .string(date)], now: now),
+                   range.lowerBound < range.upperBound {
+                    args["since"] = .string(isoDate(range.lowerBound))
+                }
+                return args
+            }
             let since = sinceDate(query, now: now)
                 ?? groundedString(modelArgs["since"], in: query)
                 ?? startOfCurrentYear(now)
-            return ["since": .string(since), "limit": .int(20)]
+            args["since"] = .string(since)
+            return args
 
         case "plans_in_window":
             return ["in": .string(date ?? "this_week"), "limit": .int(80)]
@@ -399,18 +415,25 @@ enum NeedleCallValidator {
             return window.components(separatedBy: "..").first
         }
         if let iso = firstCapture(#"(?i)\bsince\s+(20\d{2}-\d{2}-\d{2})\b"#, in: query) { return iso }
-        let months = Calendar.current.monthSymbols
+        // GREGORIAN month names and year digits (era years under a
+        // Japanese/Coptic user calendar — codex rounds 6–7); only the zone
+        // tracks the user, via DateParser.dateFrom.
+        let greg = DateParser.gregorian(matching: Calendar.current)
+        let months = greg.monthSymbols
         let lower = normalized(query)
         for (index, month) in months.enumerated() {
             let monthLower = month.lowercased()
             guard lower.contains("since \(monthLower)") else { continue }
             let dayText = firstCapture("(?i)since\\s+\(monthLower)\\s+(\\d{1,2})", in: query)
             let day = Int(dayText ?? "1") ?? 1
-            var components = Calendar.current.dateComponents([.year], from: now)
-            components.month = index + 1
-            components.day = day
-            guard var date = Calendar.current.date(from: components) else { continue }
-            if date > now, let previous = Calendar.current.date(byAdding: .year, value: -1, to: date) { date = previous }
+            let year = DateParser.gregorianYear(of: now, calendar: Calendar.current)
+            guard var date = DateParser.dateFrom(
+                year: year, month: index + 1, day: day, calendar: Calendar.current) else { continue }
+            if date > now,
+               let previous = DateParser.dateFrom(
+                   year: year - 1, month: index + 1, day: day, calendar: Calendar.current) {
+                date = previous
+            }
             return isoDate(date)
         }
         return nil
@@ -431,54 +454,33 @@ enum NeedleCallValidator {
         let between = "(?i)\\bbetween\\s+(\(endpoint))\\s+and\\s+(\(endpoint))\\b"
         if let values = captures(between, in: query), values.count == 2 {
             return canonicalRange(from: values[0], through: values[1], now: now)
+                ?? unresolvableWindow(now: now)
         }
 
         // `bounded` MUST run before `connected`: "after 2024-03-29 until
         // 2024-03-31" matches the generic `X until Y` shape too, and
         // letting `connected` consume it first dropped the `after`
         // semantics and INCLUDED March 29 (codex round-5 P2, 2026-12-10).
-        let bounded = "(?i)\\b(since|after)\\s+(\(endpoint))\\s+(?:and\\s+)?(before|until)\\s+(\(endpoint))\\b"
-        if let values = captures(bounded, in: query), values.count == 4,
-           let bounds = canonicalBounds(from: values[1], through: values[3], now: now) {
-            let cal = Calendar.current
-            let lowerEndpoint = endpointBounds(
-                values[1],
-                now: now,
-                preferredYear: cal.component(.year, from: bounds.lower)
-            )
-            let upperEndpoint = endpointBounds(
-                values[3],
-                now: now,
-                preferredYear: cal.component(.year, from: bounds.upper)
-            )
-            // "after X" starts the day AFTER X's final included day: take
-            // that day's `dateInterval.end` (the next day's genuine first
-            // instant). Day-ADDITION on the 23:59:59 reference lands inside
-            // a DST-skipped hour and Foundation advances PAST the next day —
-            // "after 2024-03-29" skipped March 30 entirely in America/Nuuk
-            // (codex round-4 P2, 2026-12-08). "before Y" mirrors with the
-            // instant 1 s before Y's first instant — always inside the last
-            // included civil day, no calendar arithmetic to go wrong.
-            let lowerRef = lowerEndpoint?.upper ?? bounds.lower
-            let lower = values[0].lowercased() == "after"
-                ? (cal.dateInterval(of: .day, for: lowerRef)?.end ?? lowerRef)
-                : bounds.lower
-            let upper = values[2].lowercased() == "before"
-                ? (upperEndpoint?.lower ?? bounds.upper).addingTimeInterval(-1)
-                : bounds.upper
-            // Return UNCONDITIONALLY — a recognized-but-contradictory pair
-            // ("after 2024-03-29 and before 2024-03-30" admits no day)
-            // serializes REVERSED, and `resolveDateArg` turns a reversed
-            // range into an EMPTY one at execution. Falling through here
-            // let the standalone `after` matcher reparse HALF the
-            // constraint and silently broaden the search (codex round-5
-            // P2, 2026-12-10).
-            return "\(isoDate(lower))..\(isoDate(upper))"
+        // "through|thru|to" close the bounded pair too — without them the
+        // generic matcher consumed "after A through B" and included A
+        // (codex round-7 P2). BOTH clause orders are bounded pairs:
+        // "before Y and after X" fell through to the standalone `after`
+        // matcher, which reparsed HALF the constraint (codex round-7 P2).
+        let bounded = "(?i)\\b(since|after)\\s+(\(endpoint))\\s+(?:and\\s+)?(before|until|through|thru|to)\\s+(\(endpoint))\\b"
+        if let values = captures(bounded, in: query), values.count == 4 {
+            return boundedWindow(lowerOp: values[0], lowerRaw: values[1],
+                                 upperOp: values[2], upperRaw: values[3], now: now)
+        }
+        let boundedReversed = "(?i)\\b(before|until)\\s+(\(endpoint))\\s+(?:and\\s+)?(since|after)\\s+(\(endpoint))\\b"
+        if let values = captures(boundedReversed, in: query), values.count == 4 {
+            return boundedWindow(lowerOp: values[2], lowerRaw: values[3],
+                                 upperOp: values[0], upperRaw: values[1], now: now)
         }
 
         let connected = "(?i)\\b(\(endpoint))\\s*(?:\\.\\.|to|through|thru|until|[-–—])\\s*(\(endpoint))\\b"
         if let values = captures(connected, in: query), values.count == 2 {
             return canonicalRange(from: values[0], through: values[1], now: now)
+                ?? unresolvableWindow(now: now)
         }
 
         let since = "(?i)\\b(since|after)\\s+(\(endpoint))\\b"
@@ -488,22 +490,23 @@ enum NeedleCallValidator {
             var preferredYear: Int? = explicitYear(in: raw)
             var bounds = endpointBounds(raw, now: now, preferredYear: preferredYear)
             if preferredYear == nil, let candidate = bounds, candidate.lower > now {
-                preferredYear = Calendar.current.component(.year, from: now) - 1
+                preferredYear = DateParser.gregorianYear(of: now, calendar: Calendar.current) - 1
                 bounds = endpointBounds(raw, now: now, preferredYear: preferredYear)
             }
-            if let bounds {
-                // Day-interval end, not day-addition — see the bounded
-                // branch above (codex round-4 P2, Nuuk skipped-hour).
-                let lower = operation == "after"
-                    ? (Calendar.current.dateInterval(of: .day, for: bounds.upper)?.end ?? bounds.upper)
-                    : bounds.lower
-                return "\(isoDate(lower))..\(isoDate(now))"
-            }
+            guard let bounds else { return unresolvableWindow(now: now) }
+            // Day-interval end, not day-addition — see `boundedWindow`
+            // (codex round-4 P2, Nuuk skipped-hour).
+            let lower = operation == "after"
+                ? (Calendar.current.dateInterval(of: .day, for: bounds.upper)?.end ?? bounds.upper)
+                : bounds.lower
+            return "\(isoDate(lower))..\(isoDate(now))"
         }
 
         let upperBoundary = "(?i)\\b(before|until)\\s+(\(endpoint))\\b"
-        if let values = captures(upperBoundary, in: query), values.count == 2,
-           let bounds = endpointBounds(values[1], now: now, preferredYear: nil) {
+        if let values = captures(upperBoundary, in: query), values.count == 2 {
+            guard let bounds = endpointBounds(values[1], now: now, preferredYear: nil) else {
+                return unresolvableWindow(now: now)
+            }
             // 1 s before the excluded day's first instant is always inside
             // the last included civil day — day-subtraction could land in a
             // DST gap and be advanced out of it (codex round-4 P2).
@@ -514,11 +517,79 @@ enum NeedleCallValidator {
         }
 
         let single = "(?i)\\b(?:on|in|during)\\s+(\(endpoint))\\b"
-        if let raw = captures(single, in: query)?.first,
-           let bounds = endpointBounds(raw, now: now, preferredYear: nil) {
+        if let raw = captures(single, in: query)?.first {
+            guard let bounds = endpointBounds(raw, now: now, preferredYear: nil) else {
+                return unresolvableWindow(now: now)
+            }
             return "\(isoDate(bounds.lower))..\(isoDate(bounds.upper))"
         }
         return nil
+    }
+
+    /// Shared body for BOTH clause orders of a bounded pair. Returns
+    /// UNCONDITIONALLY once the shape matched — a contradictory pair
+    /// serializes REVERSED (→ EMPTY at execution, codex round-5 P2) and an
+    /// unresolvable endpoint becomes `unresolvableWindow` (codex round-7
+    /// P2: "after 2024-03-01 and before Sept 1st" used to discard JUST the
+    /// upper bound).
+    private static func boundedWindow(
+        lowerOp: String, lowerRaw: String,
+        upperOp: String, upperRaw: String, now: Date
+    ) -> String {
+        guard let bounds = canonicalBounds(from: lowerRaw, through: upperRaw, now: now) else {
+            return unresolvableWindow(now: now)
+        }
+        let cal = Calendar.current
+        let lowerEndpoint = endpointBounds(
+            lowerRaw, now: now,
+            preferredYear: DateParser.gregorianYear(of: bounds.lower, calendar: cal))
+        let upperEndpoint = endpointBounds(
+            upperRaw, now: now,
+            preferredYear: DateParser.gregorianYear(of: bounds.upper, calendar: cal))
+        // "after X" starts the day AFTER X's final included day: take
+        // that day's `dateInterval.end` (the next day's genuine first
+        // instant). Day-ADDITION on the 23:59:59 reference lands inside
+        // a DST-skipped hour and Foundation advances PAST the next day —
+        // "after 2024-03-29" skipped March 30 entirely in America/Nuuk
+        // (codex round-4 P2, 2026-12-08). "before Y" mirrors with the
+        // instant 1 s before Y's first instant — always inside the last
+        // included civil day, no calendar arithmetic to go wrong.
+        // "until/through/thru/to Y" keep Y's whole final day.
+        let lowerRef = lowerEndpoint?.upper ?? bounds.lower
+        let lower = lowerOp.lowercased() == "after"
+            ? (cal.dateInterval(of: .day, for: lowerRef)?.end ?? lowerRef)
+            : bounds.lower
+        let upper = upperOp.lowercased() == "before"
+            ? (upperEndpoint?.lower ?? bounds.upper).addingTimeInterval(-1)
+            : bounds.upper
+        return "\(isoDate(lower))..\(isoDate(upper))"
+    }
+
+    /// The keyword query saved for the "See all in keyword search"
+    /// escalation: the tool call's `query` PLUS operators reproducing its
+    /// date window — saving the bare query searched ALL history for
+    /// "how many photos last week" (codex round-7 P2, 2026-12-10).
+    static func seeAllKeywordQuery(
+        base: String, args: [String: NLToolArg], now: Date
+    ) -> String {
+        guard let inArg = args["in"]?.asString,
+              inArg.lowercased() != "all_time",
+              let range = NLAgent.resolveDateArg(["in": .string(inArg)], now: now),
+              let ops = DateParser.keywordDateOperators(reproducing: range)
+        else { return base }
+        let trimmed = base.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? ops : "\(trimmed) \(ops)"
+    }
+
+    /// A recognized date expression whose endpoints could not be resolved
+    /// must reach execution as an EMPTY window — never fall through for a
+    /// later matcher to reparse half of it, and never silently vanish into
+    /// an unfiltered query (codex round-7 P2). Today's day name paired
+    /// with yesterday's resolves to [today 00:00, today 00:00): zero rows
+    /// on every engine (half-open convention).
+    private static func unresolvableWindow(now: Date) -> String {
+        let dayStart = Calendar.current.dateInterval(of: .day, for: now)?.start ?? now
+        return "\(isoDate(now))..\(isoDate(dayStart.addingTimeInterval(-1)))"
     }
 
     private static var dateEndpointPattern: String {
@@ -538,7 +609,7 @@ enum NeedleCallValidator {
 
     private static func canonicalBounds(from lowerRaw: String, through upperRaw: String, now: Date) -> DateBounds? {
         let cal = Calendar.current
-        let currentYear = cal.component(.year, from: now)
+        let currentYear = DateParser.gregorianYear(of: now, calendar: cal)
         let lowerExplicitYear = explicitYear(in: lowerRaw)
         let upperExplicitYear = explicitYear(in: upperRaw)
         var lowerYear = lowerExplicitYear ?? upperExplicitYear
@@ -591,7 +662,7 @@ enum NeedleCallValidator {
             let explicit: Int? = values.count == 3 ? Int(values[2]).map { value in
                 values[2].count == 2 ? (value >= 70 ? 1900 + value : 2000 + value) : value
             } : nil
-            let year = explicit ?? preferredYear ?? cal.component(.year, from: now)
+            let year = explicit ?? preferredYear ?? DateParser.gregorianYear(of: now, calendar: cal)
             if case .range(let parsed)? = DateParser.parse("\(values[0])/\(values[1])/\(year)", now: now) {
                 let end = cal.date(byAdding: .second, value: -1, to: parsed.upperBound) ?? parsed.upperBound
                 return DateBounds(lower: parsed.lowerBound, upper: end)
@@ -605,17 +676,20 @@ enum NeedleCallValidator {
             || (endpointWords.count == 2 && Int(endpointWords[1]).map({ $0 >= 1900 && $0 <= 2200 }) == true) {
             var year = preferredYear
                 ?? endpointWords.dropFirst().first.flatMap(Int.init)
-                ?? cal.component(.year, from: now)
-            var components = DateComponents(year: year, month: month, day: 1)
-            guard var start = cal.date(from: components) else { return nil }
+                ?? DateParser.gregorianYear(of: now, calendar: cal)
+            // Month NAMES are Gregorian months — compose and step in
+            // Gregorian (user's zone), NOT the user's calendar system:
+            // "June 2025" became an era-year month under Japanese/Coptic
+            // (codex round-7 P1). `dateFrom` pins Gregorian internally.
+            let greg = DateParser.gregorian(matching: cal)
+            guard var start = DateParser.dateFrom(year: year, month: month, day: 1, calendar: cal) else { return nil }
             if preferredYear == nil, endpointWords.count == 1, start > now {
                 year -= 1
-                components.year = year
-                guard let adjusted = cal.date(from: components) else { return nil }
+                guard let adjusted = DateParser.dateFrom(year: year, month: month, day: 1, calendar: cal) else { return nil }
                 start = adjusted
             }
-            guard let next = cal.date(byAdding: .month, value: 1, to: start),
-                  let end = cal.date(byAdding: .day, value: -1, to: next) else { return nil }
+            guard let next = greg.date(byAdding: .month, value: 1, to: start),
+                  let end = greg.date(byAdding: .day, value: -1, to: next) else { return nil }
             return DateBounds(lower: start, upper: end)
         }
 
@@ -644,7 +718,22 @@ enum NeedleCallValidator {
         default: return nil
         }
         guard let lower = Calendar.current.date(byAdding: component, value: -amount, to: now) else { return nil }
-        return "\(isoDate(lower))..\(isoDate(now))"
+        // ROLLING windows are exact instants, not civil days: day-naming
+        // widened "past 7 days" at 12:30 to include the whole morning of
+        // day −7, while the equivalent `last_7d` vocabulary starts at
+        // 12:30 sharp (codex round-7 P2, 2026-12-10). The wire format
+        // passes full ISO-8601 timestamps straight through to exact
+        // instants (`resolveBound` → `parseISODate`), upper EXCLUSIVE.
+        return "\(isoInstant(lower))..\(isoInstant(now))"
+    }
+
+    /// Full ISO-8601 UTC instant for ROLLING windows — see
+    /// `rollingDateWindow`. Calendar-free: an instant is an instant.
+    private static func isoInstant(_ date: Date) -> String {
+        let df = ISO8601DateFormatter()
+        df.formatOptions = [.withInternetDateTime]
+        df.timeZone = TimeZone(identifier: "UTC")
+        return df.string(from: date)
     }
 
     private static func nextCalendarWindow(in q: String, now: Date) -> String? {
@@ -654,33 +743,29 @@ enum NeedleCallValidator {
         else if containsPhrase(q, "next month") { component = .month }
         else if containsPhrase(q, "next year") { component = .year }
         else { return nil }
-        // Gap-proof lookups, no period arithmetic: the raw-`now` lookup
-        // returned NIL at a gap-adjacent instant (America/Nuuk Sat 23:30)
-        // and "next week" silently searched ALL history (codex round-5 P2,
-        // 2026-12-10). `current.end` IS the next period's first instant;
-        // anchoring on ITS civil day's noon resolves the next period, and
-        // `next.end − 1 s` is inside the next period's final civil day —
-        // the inclusive day name the canonical form wants.
-        guard let current = cal.dateInterval(of: component, for: cal.gapProofAnchor(for: now)),
-              let next = cal.dateInterval(of: component, for: cal.gapProofAnchor(for: current.end))
-        else { return nil }
-        // Foundation's `next.end` is NOT the exclusive cutoff: across
-        // Samoa's skipped civil day (Pacific/Apia, Dec 2011) it OVERLAPS
-        // the following week's start, and "next week" from Dec 21 included
-        // Jan 1 — a day belonging to the week AFTER (codex round-6 P3,
-        // 2026-12-10). The cutoff is the FOLLOWING period's resolved start;
-        // 1 s before it is inside the next period's final civil day — the
+        // ONE derivation: `DateParser.nextPeriod` tiles with
+        // `currentPeriod` by construction — gap-proof anchors (Nuuk,
+        // codex round-5), a tiling exclusive upper from the following
+        // period's resolved start (Apia skipped civil day, codex round-6
+        // P3), and the forward walk past Foundation's stale preceding
+        // interval (Apia Friday-start weeks, codex round-7 P3). 1 s before
+        // the exclusive upper is inside the period's final civil day — the
         // inclusive day name the canonical form wants.
-        var exclusiveUpper = next.end
-        if let following = cal.dateInterval(of: component, for: cal.gapProofAnchor(for: next.end)),
-           following.start > next.start, following.start <= next.end {
-            exclusiveUpper = following.start
-        }
-        return "\(isoDate(next.start))..\(isoDate(exclusiveUpper.addingTimeInterval(-1)))"
+        guard let next = DateParser.nextPeriod(
+            of: component, now: now, calendar: cal) else { return nil }
+        return "\(isoDate(next.lowerBound))..\(isoDate(next.upperBound.addingTimeInterval(-1)))"
     }
 
     private static func explicitYear(in raw: String) -> Int? {
-        firstCapture(#"\b(20\d{2})\b"#, in: raw).flatMap(Int.init)
+        if let four = firstCapture(#"\b(20\d{2})\b"#, in: raw).flatMap(Int.init) { return four }
+        // US dates carry 2-digit years the endpoint parser understands
+        // ("12/20/21"); failing to see them here fed the wrong preferred
+        // year to the OTHER endpoint ("between 12/20/21 and 1/5" resolved
+        // the upper to 2024, not 2022 — codex round-7 P2, 2026-12-10).
+        if let two = firstCapture(#"\b\d{1,2}/\d{1,2}/(\d{2})\b"#, in: raw).flatMap(Int.init) {
+            return two >= 70 ? 1900 + two : 2000 + two
+        }
+        return nil
     }
 
     private static func chatName(in query: String) -> String? {
@@ -1058,8 +1143,11 @@ public extension NLAgent {
                     status: .complete,
                     duration: Date().timeIntervalSince(started)
                 ))
-                let fallback = NeedleCallValidator.legacyCall(from: validated.call)?
-                    .args["query"]?.asString ?? userQuery
+                let legacyForFallback = NeedleCallValidator.legacyCall(from: validated.call)
+                let fallback = NeedleCallValidator.seeAllKeywordQuery(
+                    base: legacyForFallback?.args["query"]?.asString ?? userQuery,
+                    args: legacyForFallback?.args ?? [:],
+                    now: now)
                 return NLQueryResult(
                     hero: outcome.candidates.first,
                     candidates: outcome.candidates,
@@ -1114,7 +1202,13 @@ public extension NLAgent {
         let explanation = messageTools.contains(validated.call.tool)
             ? nil
             : cleanObservation(observation.observation)
-        let query = legacy.args["query"]?.asString ?? userQuery
+        // The escalation CTA ("See all in keyword search") must carry the
+        // DATE constraint too — saving only `query` searched photos across
+        // all history for "how many photos last week" (codex round-7 P2).
+        let query = NeedleCallValidator.seeAllKeywordQuery(
+            base: legacy.args["query"]?.asString ?? userQuery,
+            args: legacy.args,
+            now: now)
         return NLQueryResult(
             hero: candidates.first,
             candidates: Array(candidates.prefix(maxCandidates)),

@@ -152,7 +152,12 @@ public actor Needle2Runtime: NeedleRoutingRuntime {
 
     private static func systemDateString(_ date: Date) -> String {
         let formatter = DateFormatter()
-        formatter.calendar = .current
+        // GREGORIAN digits — `.current` emitted era years ("0006-09-18")
+        // under a Japanese user calendar, and the model copies this date
+        // into args the executor reads as Gregorian (codex round-7 P3,
+        // 2026-12-10). Only the zone tracks the user.
+        formatter.calendar = DateParser.gregorian(matching: .current)
+        formatter.timeZone = Calendar.current.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd E HH:mm"
         return formatter.string(from: date)

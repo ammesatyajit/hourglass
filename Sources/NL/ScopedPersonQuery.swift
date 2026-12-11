@@ -309,6 +309,26 @@ public enum ScopedPersonQuery {
         }
         if lower.contains("recently"), let r = range(daysBack: 30) { return (r, "recently") }
 
+        // 2b. "next week/month/year" — real calendar windows. These used to
+        // fall through to a NIL window labeled "recently", so the direct-
+        // chat reader answered from the past (codex round-7 P2, 2026-12-10).
+        let nextPhrases: [(String, Calendar.Component)] = [
+            ("next week", .weekOfYear), ("next month", .month), ("next year", .year),
+        ]
+        for (phrase, unit) in nextPhrases where lower.contains(phrase) {
+            if let r = DateParser.nextPeriod(of: unit, now: now, calendar: cal) {
+                return (r, phrase)
+            }
+        }
+
+        // 2c. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
+        // MUST run before the named-month branch: "on March 1st" is that DAY,
+        // not the whole month (codex round-7 P2); an ISO date used to produce
+        // a nil window entirely.
+        if let day = explicitDayWindow(in: query, now: now, calendar: cal) {
+            return day
+        }
+
         // 3. "in <Month> [<Year>]".
         if let monthRange = parseNamedMonth(from: query, now: now, calendar: cal) {
             return monthRange
@@ -316,6 +336,40 @@ public enum ScopedPersonQuery {
 
         // No time hint.
         return (nil, "recently")
+    }
+
+    /// A single explicit calendar day in the query: ISO (`2024-04-05`) or
+    /// month-name + day with optional ordinal suffix and year ("March 1st",
+    /// "March 1, 2024"). Resolved through DateParser (Gregorian literals,
+    /// user zone — codex round-7 P1/P2).
+    static func explicitDayWindow(
+        in query: String, now: Date, calendar cal: Calendar
+    ) -> (ClosedRange<Date>, String)? {
+        func captures(_ pattern: String) -> [String]? {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            let ns = NSRange(query.startIndex..., in: query)
+            guard let m = regex.firstMatch(in: query, range: ns) else { return nil }
+            return (0..<m.numberOfRanges).compactMap { i in
+                Range(m.range(at: i), in: query).map { String(query[$0]) }
+            }
+        }
+        if let iso = captures(#"\b(20\d{2}-\d{2}-\d{2})\b"#)?.first,
+           case .range(let r)? = DateParser.parse(iso, now: now, calendar: cal) {
+            return (r, "on \(iso)")
+        }
+        let month = "(?:january|february|march|april|august|september|october|"
+            + "november|december|june|july|jan|feb|mar|apr|may|jun|jul|aug|"
+            + "sept|sep|oct|nov|dec)"
+        let pattern = "(?i)\\b(\(month))\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?\\b"
+        guard let values = captures(pattern), values.count >= 3 else { return nil }
+        let monthName = values[1]
+        let dayNumber = values[2]
+        let year = values.count >= 4 ? values[3] : nil
+        let phrase = year.map { "\(monthName) \(dayNumber) \($0)" } ?? "\(monthName) \(dayNumber)"
+        guard case .range(let r)? = DateParser.parse(phrase, now: now, calendar: cal) else {
+            return nil
+        }
+        return (r, "on \(phrase)")
     }
 
     static let monthNames: [String: Int] = [
@@ -337,33 +391,35 @@ public enum ScopedPersonQuery {
         let tokens = query.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
         for (i, tok) in tokens.enumerated() {
             guard let month = monthNames[tok] else { continue }
-            // Optional trailing year.
-            var year = cal.component(.year, from: now)
+            // Optional trailing year. Month names and year digits are
+            // GREGORIAN — compose the month in Gregorian (user's zone):
+            // "in March 2024" searched Gregorian 4042 under a Japanese
+            // user calendar (codex round-7 P1). `DateParser.dateFrom`
+            // pins Gregorian internally; only the zone tracks `cal`.
+            var year = DateParser.gregorianYear(of: now, calendar: cal)
             var hasExplicitYear = false
             if i + 1 < tokens.count, let y = Int(tokens[i + 1]), y >= 2000, y <= 2100 {
                 year = y
                 hasExplicitYear = true
             }
-            var comps = DateComponents()
-            comps.year = year
-            comps.month = month
-            comps.day = 1
-            guard var start = cal.date(from: comps) else { continue }
+            guard var start = DateParser.dateFrom(
+                year: year, month: month, day: 1, calendar: cal) else { continue }
             // No explicit year + this month is in the FUTURE → use last year.
             if !hasExplicitYear, start > now {
-                comps.year = year - 1
-                guard let prev = cal.date(from: comps) else { continue }
+                guard let prev = DateParser.dateFrom(
+                    year: year - 1, month: month, day: 1, calendar: cal) else { continue }
                 start = prev
             }
-            // Bounds from the month's `dateInterval`: `end` is the NEXT
-            // month's genuine first instant, EXCLUSIVE under the
+            // Bounds from the month's `dateInterval` in GREGORIAN: `end` is
+            // the NEXT month's genuine first instant, EXCLUSIVE under the
             // consumers' `date < upper` (the old `− 1 s` lost the month's
             // final second — codex round-2 P2). Month-ADDITION would
             // preserve the clock time across a skipped midnight (a month
             // starting at 01:00 would leak the next month's first hour in
             // — codex round-3 P2, 2026-12-08, America/Asuncion Oct 2023).
-            guard let interval = cal.dateInterval(
-                of: .month, for: cal.gapProofAnchor(for: start)) else { continue }
+            let greg = DateParser.gregorian(matching: cal)
+            guard let interval = greg.dateInterval(
+                of: .month, for: greg.gapProofAnchor(for: start)) else { continue }
             let label = "in \(tok.capitalized)\(hasExplicitYear ? " \(year)" : "")"
             return (interval.start...interval.end, label)
         }
@@ -557,12 +613,19 @@ public extension NLAgent {
     }
 
     /// A structured-query string the user can drop into the Spotlight panel
-    /// to reproduce the window. Uses `chat:` (1:1-scoped) when we have a 1:1.
+    /// to reproduce the window. Uses `chat:` (1:1-scoped) when we have a 1:1,
+    /// PLUS operators reproducing the time window — the bare chat token
+    /// searched the whole conversation history for a windowed question
+    /// (codex round-7 P2, 2026-12-10).
     private func scopedFallbackQuery(chat: ScopedPersonChat, question: ScopedPersonQuestion) -> String {
         // Use the resolved name; `chat:` matches the 1:1 by participant.
         let nameToken = chat.resolvedName.contains(" ")
             ? "chat:\"\(chat.resolvedName)\""
             : "chat:\(chat.resolvedName)"
+        if let window = question.window,
+           let ops = DateParser.keywordDateOperators(reproducing: window) {
+            return "\(nameToken) \(ops)"
+        }
         return nameToken
     }
 
