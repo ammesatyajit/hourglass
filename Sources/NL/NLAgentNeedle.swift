@@ -270,11 +270,14 @@ enum NeedleCallValidator {
             if genericBodyWords.contains(c) { return false }
             if hasMedia && mediaWords.contains(c) { return false }
             if hasReaction && reactionWords.contains(c) { return false }
-            // Temporal vocabulary is a backstop only; date-SHAPED tokens are
-            // NOT blanket-filtered here any more — the caller strips the
-            // recognized date spans first, so a surviving "1st" is genuine
-            // body text ("mentioned 1st last week"; codex round-9 P2).
-            if hasDate && temporalBodyWords.contains(c) { return false }
+            // CONNECTORS only, not month/day names: the caller strips the
+            // RECOGNIZED date spans first, so a surviving "March" is genuine
+            // body text — the blanket month-name filter emptied the body of
+            // "mentioned March last week" and counted every message that
+            // week (codex round-10 P2; "mentioned 1st" was round 9). But
+            // phrase residue like the "over" of "over the past three
+            // months" is never body signal.
+            if hasDate && temporalConnectorWords.contains(c) { return false }
             return person.map { normalized($0).contains(c) } != true
         }
         if !filtered.isEmpty {
@@ -328,6 +331,20 @@ enum NeedleCallValidator {
         "during", "past", "previous", "recent", "recently", "january", "jan", "february", "feb",
         "march", "mar", "april", "apr", "may", "june", "jun", "july", "jul", "august", "aug",
         "september", "sep", "sept", "october", "oct", "november", "nov", "december", "dec",
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ]
+
+    /// The CONNECTOR/UNIT subset of the temporal vocabulary — date-phrase
+    /// residue ("over", "past", "week") that survives span-stripping but is
+    /// never body signal. Month and day NAMES are deliberately absent: once
+    /// the recognized date spans are stripped, a surviving "March" is
+    /// genuine body text ("mentioned March last week" searches "march" —
+    /// codex round-10 P2, 2026-12-11; the blanket set stays for the
+    /// model-provided-args path, which has no span stripping).
+    private static let temporalConnectorWords: Set<String> = [
+        "today", "yesterday", "tomorrow", "week", "weeks", "month", "months", "year", "years",
+        "day", "days", "between", "through", "thru", "until", "since", "before", "after", "over",
+        "during", "past", "previous", "recent", "recently",
         "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
     ]
 
@@ -402,35 +419,36 @@ enum NeedleCallValidator {
     }
 
     private static func dateArgument(_ query: String, now: Date) -> String? {
-        let q = normalized(query)
-        if containsPhrase(q, "all time") { return "all_time" }
+        if containsPhrase(normalized(query), "all time") { return "all_time" }
 
-        // Resolve explicit user ranges and boundaries before coarse phrases.
-        // This keeps "between May 1 and June 15" from collapsing to a single
-        // named month and ensures every emitted value is executable by
-        // NLAgent.resolveDateArg.
-        if let explicit = explicitDateWindow(in: query, now: now) {
-            // EVERY recognized constraint applies: "recently in 1999"
-            // counted all of 1999, dropping the rolling 30-day constraint
-            // whose intersection with 1999 is EMPTY (codex round-9 P2,
-            // 2026-12-11).
-            if containsPhrase(q, "recently"),
-               let recentLower = Calendar.current.date(byAdding: .day, value: -30, to: now),
-               let resolved = NLAgent.resolveDateArg(["in": .string(explicit)], now: now) {
-                let lo = max(resolved.lowerBound, recentLower)
-                let hi = min(resolved.upperBound, now)
-                guard lo < hi else { return unresolvableWindow(now: now) }
-                return "\(isoInstant(lo))..\(isoInstant(hi))"
-            }
-            return explicit
-        }
+        // EVERY recognized constraint applies, by INTERSECTION — "recently
+        // in 1999" counted all of 1999, "in 1999 in the past 7 days" too,
+        // and "on 6/12/1999 and on 6/13/1999" kept June 12 alone (codex
+        // rounds 9–10, 2026-12-11). A single constraint keeps its original
+        // serialization (vocabulary values, day-named ranges); multiple
+        // constraints resolve and intersect into exact instants, and a
+        // disjoint set is the EMPTY sentinel, never a dropped filter.
+        let explicit = explicitDateWindowsWithSpans(in: query, now: now)
+        var constraints = explicit.windows
+        // Phrase constraints come from the REST of the query only — a
+        // phrase inside a consumed span is part of THAT constraint
+        // ("since last week" must stay open-ended, not intersect down to
+        // the closed week its own endpoint names).
+        let residual = residualQuery(query, removing: explicit.consumed)
+        let q = normalized(residual)
 
         let named: [(String, String)] = [
             ("today", "today"), ("yesterday", "yesterday"),
             ("this week", "this_week"), ("last week", "last_week"),
             ("this month", "this_month"), ("last month", "last_month"),
         ]
-        for (phrase, value) in named where containsPhrase(q, phrase) { return value }
+        // FIRST named phrase only: "today and yesterday" is a union
+        // request, and intersecting adjacent days would empty it — the
+        // longstanding first-match rule stands for the coarse vocabulary.
+        for (phrase, value) in named where containsPhrase(q, phrase) {
+            constraints.append(value)
+            break
+        }
         // Calendar-derived, NOT year arithmetic: `component(.year)` returns
         // the ERA year under a non-Gregorian user calendar — with Japanese
         // selected, "last year" serialized "5-01-01..5-12-31" and the
@@ -441,38 +459,54 @@ enum NeedleCallValidator {
         // `YYYY-MM-DD..` wire form is Gregorian by definition).
         if containsPhrase(q, "this year"),
            let r = DateParser.currentYear(now: now, calendar: Calendar.current) {
-            return "\(isoDate(r.lowerBound))..\(isoDate(now))"
+            constraints.append("\(isoDate(r.lowerBound))..\(isoDate(now))")
         }
         if containsPhrase(q, "last year"),
            let r = DateParser.previousYear(now: now, calendar: Calendar.current) {
             // The range's upper bound is the current year's EXCLUSIVE first
             // instant; 1 s before it is inside the previous year's final
             // civil day — the inclusive day name the canonical form wants.
-            return "\(isoDate(r.lowerBound))..\(isoDate(r.upperBound.addingTimeInterval(-1)))"
+            constraints.append("\(isoDate(r.lowerBound))..\(isoDate(r.upperBound.addingTimeInterval(-1)))")
         }
         // "recently" = rolling 30 days, same as the rule-based and
         // best-effort paths — the needle DROPPED it and counted/searched
         // all history (codex round-8 P2, 2026-12-10).
         if containsPhrase(q, "recently"),
            let lower = Calendar.current.date(byAdding: .day, value: -30, to: now) {
-            return "\(isoInstant(lower))..\(isoInstant(now))"
+            constraints.append("\(isoInstant(lower))..\(isoInstant(now))")
         }
 
         // Center "N units ago" around its target rather than treating it as
-        // an ever-widening lookback from now.
-        if let window = NLAgent.extractCenteredWindow(fromQuery: query, now: now, padDays: 3) {
-            return "\(isoDate(window.lower))..\(isoDate(window.upper))"
+        // an ever-widening lookback from now — only when nothing firmer
+        // matched (the ago-window is deliberately fuzzy padding).
+        if constraints.isEmpty,
+           let window = NLAgent.extractCenteredWindow(fromQuery: residual, now: now, padDays: 3) {
+            constraints.append("\(isoDate(window.lower))..\(isoDate(window.upper))")
         }
 
         // Arbitrary rolling windows MUST be concrete ranges. `last_10d`, for
         // example, is not a PlanJSON.TimeWindow and used to silently resolve
         // to nil (all history).
-        if let rolling = rollingDateWindow(in: query, now: now) { return rolling }
+        if let rolling = rollingDateWindow(in: residual, now: now) {
+            constraints.append(rolling)
+        }
 
-        if let year = firstCapture(#"(?i)\b(?:in|during)\s+((?:19|20)\d{2})\b"#, in: query),
-           let value = Int(year) { return yearRange(value) }
-        if let future = nextCalendarWindow(in: q, now: now) { return future }
-        return nil
+        // Bare "in <year>" fallback. The lookahead skips year RANGES
+        // ("in 1999-2000", "in 1999 - 2000") the connected matcher owns —
+        // firing here kept only the first year (codex round-10 P2).
+        if let year = firstCapture(#"(?i)\b(?:in|during)\s+((?:19|20)\d{2})(?!\s*[-–—/]\s*\d)\b"#, in: residual),
+           let value = Int(year) {
+            constraints.append(yearRange(value))
+        }
+        if let future = nextCalendarWindow(in: q, now: now) {
+            constraints.append(future)
+        }
+
+        var seen = Set<String>()
+        constraints = constraints.filter { seen.insert($0).inserted }
+        if constraints.isEmpty { return nil }
+        if constraints.count == 1 { return constraints[0] }
+        return intersectionWindow(of: constraints, now: now)
     }
 
     private static func sinceDate(_ query: String, now: Date) -> String? {
@@ -518,16 +552,52 @@ enum NeedleCallValidator {
     /// "between A and B", "on March 1st") in free-form questions — the
     /// scoped parser used to grab the bare date out of "after 2024-03-29"
     /// and search March 29 ITSELF (codex round-8 P2, 2026-12-10).
-    static func explicitWindow(in query: String, now: Date) -> String? {
-        explicitDateWindow(in: query, now: now)
+    /// The FULL date recognizer (explicit + named + rolling + year +
+    /// next), for surfaces that need a last-resort window — the scoped
+    /// reader returned a nil window for "in 1999" and "in the past 7 days"
+    /// (codex round-10 P2, 2026-12-11).
+    static func recognizedDateWindow(in query: String, now: Date) -> String? {
+        dateArgument(query, now: now)
     }
 
-    private static func explicitDateWindow(in query: String, now: Date) -> String? {
+    static func explicitWindow(in query: String, now: Date) -> String? {
+        let all = explicitDateWindows(in: query, now: now)
+        if all.isEmpty { return nil }
+        if all.count == 1 { return all[0] }
+        return intersectionWindow(of: all, now: now)
+    }
+
+    /// ALL non-overlapping explicit date expressions in the query, highest-
+    /// priority matcher first. EVERY recognized constraint applies — "on
+    /// 6/12/1999 and on 6/13/1999" used to keep June 12 alone and drop the
+    /// (empty) intersection (codex round-10 P2, 2026-12-11). A matcher only
+    /// claims text no earlier matcher consumed, preserving the round-5
+    /// pair-before-connected ordering within a single query.
+    private static func explicitDateWindows(in query: String, now: Date) -> [String] {
+        explicitDateWindowsWithSpans(in: query, now: now).windows
+    }
+
+    private static func explicitDateWindowsWithSpans(
+        in query: String, now: Date
+    ) -> (windows: [String], consumed: [NSRange]) {
         let endpoint = dateEndpointPattern
+        var consumed: [NSRange] = []
+        var results: [String] = []
+        func scan(_ pattern: String, groups: Int, _ handler: ([String]) -> String?) {
+            for match in allCaptures(pattern, in: query) {
+                guard match.groups.count >= groups else { continue }
+                guard !consumed.contains(where: {
+                    NSIntersectionRange($0, match.range).length > 0
+                }) else { continue }
+                guard let serialized = handler(match.groups) else { continue }
+                consumed.append(match.range)
+                results.append(serialized)
+            }
+        }
 
         let between = "(?i)\\bbetween\\s+(\(endpoint))\\s+and\\s+(\(endpoint))\\b"
-        if let values = captures(between, in: query), values.count == 2 {
-            return canonicalRange(from: values[0], through: values[1], now: now)
+        scan(between, groups: 2) { values in
+            canonicalRange(from: values[0], through: values[1], now: now)
                 ?? unresolvableWindow(now: now)
         }
 
@@ -546,24 +616,24 @@ enum NeedleCallValidator {
         // set ("through X and after Y" discarded its upper bound when the
         // reversed pattern knew only before|until).
         let bounded = "(?i)\\b(since|after)\\s+(\(endpoint))[\\s,;]+(?:(?:and|but)\\s+)?(before|until|through|thru|to)\\s+(\(endpoint))\\b"
-        if let values = captures(bounded, in: query), values.count == 4 {
-            return boundedWindow(lowerOp: values[0], lowerRaw: values[1],
-                                 upperOp: values[2], upperRaw: values[3], now: now)
+        scan(bounded, groups: 4) { values in
+            boundedWindow(lowerOp: values[0], lowerRaw: values[1],
+                          upperOp: values[2], upperRaw: values[3], now: now)
         }
         let boundedReversed = "(?i)\\b(before|until|through|thru)\\s+(\(endpoint))[\\s,;]+(?:(?:and|but)\\s+)?(since|after)\\s+(\(endpoint))\\b"
-        if let values = captures(boundedReversed, in: query), values.count == 4 {
-            return boundedWindow(lowerOp: values[2], lowerRaw: values[3],
-                                 upperOp: values[0], upperRaw: values[1], now: now)
+        scan(boundedReversed, groups: 4) { values in
+            boundedWindow(lowerOp: values[2], lowerRaw: values[3],
+                          upperOp: values[0], upperRaw: values[1], now: now)
         }
 
         let connected = "(?i)\\b(\(endpoint))\\s*(?:\\.\\.|to|through|thru|until|[-–—])\\s*(\(endpoint))\\b"
-        if let values = captures(connected, in: query), values.count == 2 {
-            return canonicalRange(from: values[0], through: values[1], now: now)
+        scan(connected, groups: 2) { values in
+            canonicalRange(from: values[0], through: values[1], now: now)
                 ?? unresolvableWindow(now: now)
         }
 
         let since = "(?i)\\b(since|after)\\s+(\(endpoint))\\b"
-        if let values = captures(since, in: query), values.count == 2 {
+        scan(since, groups: 2) { values in
             let operation = values[0].lowercased()
             let raw = values[1]
             var preferredYear: Int? = explicitYear(in: raw)
@@ -582,7 +652,7 @@ enum NeedleCallValidator {
         }
 
         let upperBoundary = "(?i)\\b(before|until)\\s+(\(endpoint))\\b"
-        if let values = captures(upperBoundary, in: query), values.count == 2 {
+        scan(upperBoundary, groups: 2) { values in
             guard let bounds = endpointBounds(values[1], now: now, preferredYear: nil) else {
                 return unresolvableWindow(now: now)
             }
@@ -600,13 +670,48 @@ enum NeedleCallValidator {
         }
 
         let single = "(?i)\\b(?:on|in|during)\\s+(\(endpoint))\\b"
-        if let raw = captures(single, in: query)?.first {
-            guard let bounds = endpointBounds(raw, now: now, preferredYear: nil) else {
+        scan(single, groups: 1) { values in
+            guard let bounds = endpointBounds(values[0], now: now, preferredYear: nil) else {
                 return unresolvableWindow(now: now)
             }
             return "\(isoDate(bounds.lower))..\(isoDate(bounds.upper))"
         }
-        return nil
+        return (results, consumed)
+    }
+
+    /// `query` with the spans the explicit matchers consumed removed —
+    /// phrase/rolling constraints must come from the REST of the query.
+    /// "since last week" is ONE constraint; re-reading "last week" out of
+    /// its own span intersected the open window down to the closed week.
+    private static func residualQuery(_ query: String, removing spans: [NSRange]) -> String {
+        guard !spans.isEmpty else { return query }
+        let ns = query as NSString
+        var keep = ""
+        for index in 0..<ns.length {
+            if spans.contains(where: { NSLocationInRange(index, $0) }) {
+                if !keep.hasSuffix(" ") { keep.append(" ") }
+            } else {
+                keep.append(Character(UnicodeScalar(ns.character(at: index)) ?? " "))
+            }
+        }
+        return keep
+    }
+
+    /// Intersection of resolved constraints, serialized as exact instants —
+    /// or the EMPTY sentinel when they don't overlap.
+    private static func intersectionWindow(of constraints: [String], now: Date) -> String {
+        var lo = Date.distantPast
+        var hi = Date.distantFuture
+        for constraint in constraints {
+            guard let r = NLAgent.resolveDateArg(
+                ["in": .string(constraint)], now: now) else { continue }
+            lo = max(lo, r.lowerBound)
+            hi = min(hi, r.upperBound)
+        }
+        guard lo < hi, lo > Date.distantPast || hi < Date.distantFuture else {
+            return unresolvableWindow(now: now)
+        }
+        return "\(isoInstant(lo))..\(isoInstant(hi))"
     }
 
     /// Shared body for BOTH clause orders of a bounded pair. Returns
@@ -656,8 +761,22 @@ enum NeedleCallValidator {
     /// plus operators reproducing the date window (the bare query searched
     /// ALL history for "how many photos last week"; codex round-7 P2).
     /// Falls back to the user's own words only when the args carry nothing.
+    /// The exact chat ROWIDs a `with:`-scoped read resolves to — the
+    /// escalation reproduces THAT scope, not a name substring (codex
+    /// round-10 P2, 2026-12-11).
+    static func resolvedChatRowIDs(
+        for args: [String: NLToolArg], tools: NLAgentTools
+    ) async -> [Int64]? {
+        guard let with = args["with"]?.asString, !with.isEmpty,
+              args["chat"]?.asString == nil else { return nil }
+        guard let chat = try? await tools.resolveScopedPersonChat(named: with),
+              !chat.chatRowIDs.isEmpty else { return nil }
+        return chat.chatRowIDs
+    }
+
     static func seeAllKeywordQuery(
-        args: [String: NLToolArg], userQuery: String, now: Date
+        args: [String: NLToolArg], userQuery: String, now: Date,
+        chatRowIDs: [Int64]? = nil
     ) -> String {
         var parts: [String] = []
         let base = args["query"]?.asString?
@@ -666,8 +785,14 @@ enum NeedleCallValidator {
         func quoted(_ value: String) -> String {
             value.contains(where: { $0.isWhitespace }) ? "\"\(value)\"" : value
         }
-        if let with = args["with"]?.asString, !with.isEmpty,
-           !base.contains("with:"), !base.contains("in:") {
+        if let chatRowIDs, !chatRowIDs.isEmpty {
+            // EXACT scope: the chat ROWIDs `readMessages` actually resolved.
+            // The name forms are substring matches — `in:"Sam"` also
+            // selected a group named "Sam reunion" through display_name
+            // LIKE (codex round-10 P2, 2026-12-11).
+            parts.append("chatid:\(chatRowIDs.map(String.init).joined(separator: ","))")
+        } else if let with = args["with"]?.asString, !with.isEmpty,
+                  !base.contains("with:"), !base.contains("in:") {
             // `in:` (the 1:1 conversation), NOT `with:` (the person across
             // ALL chats): a read_conversation escalation resolved the
             // direct chat's row IDs, but `with:Sam` also selected Sam's
@@ -704,12 +829,12 @@ enum NeedleCallValidator {
 
     private static var dateEndpointPattern: String {
         let month = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        let iso = "(?:19|20)\\d{2}-\\d{1,2}-\\d{1,2}"
-        let us = "\\d{1,2}/\\d{1,2}(?:/(?:(?:19|20)\\d{2}|\\d{2}))?"
+        let iso = "(?:19|20)\\d{2}-\\d{1,2}-\\d{1,4}"
+        let us = "\\d{1,2}/\\d{1,2}(?:/(?:(?:19|20)\\d{2}|\\d{2}))?(?![\\d/])"
         let namedDay = "\(month)\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+(?:19|20)\\d{2})?"
         let namedMonth = "\(month)(?:\\s+(?:19|20)\\d{2})?"
         let relative = "(?:today|yesterday|this\\s+week|last\\s+week|this\\s+month|last\\s+month|this\\s+year|last\\s+year)"
-        return "(?:\(iso)|\(us)|\(namedDay)|\(namedMonth)|(?:19|20)\\d{2}(?![-/\\d])|\(relative))"
+        return "(?:\(iso)|\(us)|\(namedDay)|\(namedMonth)|(?:19|20)\\d{2}(?!\\d)(?!/)(?!-\\d{1,2}(?!\\d))|\(relative))"
     }
 
     private static func canonicalRange(from lowerRaw: String, through upperRaw: String, now: Date) -> String? {
@@ -818,7 +943,12 @@ enum NeedleCallValidator {
         let pattern = #"(?i)\b(?:last|past|previous|recent)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(day|week|month|year)s?\b"#
         guard let values = captures(pattern, in: query), values.count == 2 else { return nil }
         let amount = Int(values[0].lowercased()) ?? RuleBasedQueryBuilder.wordToInt(values[0].lowercased())
-        guard let amount, amount > 0 else { return nil }
+        guard let amount, amount > 0 else {
+            // The rolling SHAPE matched but the count is unusable ("last 0
+            // days") — a recognized constraint resolves EMPTY, it doesn't
+            // vanish into an unfiltered search (codex round-10 P2).
+            return unresolvableWindow(now: now)
+        }
         let component: Calendar.Component
         switch values[1].lowercased() {
         case "day": component = .day
@@ -827,7 +957,11 @@ enum NeedleCallValidator {
         case "year": component = .year
         default: return nil
         }
-        guard let lower = Calendar.current.date(byAdding: component, value: -amount, to: now) else { return nil }
+        guard let lower = Calendar.current.date(byAdding: component, value: -amount, to: now) else {
+            // Unrepresentable lookback ("last 99999999999 days") — same
+            // doctrine: recognized, EMPTY.
+            return unresolvableWindow(now: now)
+        }
         // ROLLING windows are exact instants, not civil days: day-naming
         // widened "past 7 days" at 12:30 to include the whole morning of
         // day −7, while the equivalent `last_7d` vocabulary starts at
@@ -1095,6 +1229,25 @@ enum NeedleCallValidator {
         }
         return values
     }
+
+    /// EVERY match of `pattern`, with its full span (for overlap
+    /// bookkeeping) and its present capture groups — `explicitDateWindows`
+    /// collects all independent date expressions (codex round-10 P2).
+    private static func allCaptures(
+        _ pattern: String, in input: String
+    ) -> [(range: NSRange, groups: [String])] {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let full = NSRange(input.startIndex..., in: input)
+        return regex.matches(in: input, range: full).map { match in
+            var values: [String] = []
+            for index in 1..<match.numberOfRanges {
+                guard match.range(at: index).location != NSNotFound,
+                      let range = Range(match.range(at: index), in: input) else { continue }
+                values.append(String(input[range]))
+            }
+            return (match.range, values)
+        }
+    }
     private static func escape(_ value: String) -> String {
         value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     }
@@ -1259,10 +1412,13 @@ public extension NLAgent {
                     duration: Date().timeIntervalSince(started)
                 ))
                 let legacyForFallback = NeedleCallValidator.legacyCall(from: validated.call)
+                let fallbackScopeIDs = await NeedleCallValidator.resolvedChatRowIDs(
+                    for: legacyForFallback?.args ?? [:], tools: tools)
                 let fallback = NeedleCallValidator.seeAllKeywordQuery(
                     args: legacyForFallback?.args ?? [:],
                     userQuery: userQuery,
-                    now: now)
+                    now: now,
+                    chatRowIDs: fallbackScopeIDs)
                 return NLQueryResult(
                     hero: outcome.candidates.first,
                     candidates: outcome.candidates,
@@ -1321,8 +1477,11 @@ public extension NLAgent {
         // scope AND date constraints — saving only `query` searched photos
         // across all history for "how many photos last week" (codex
         // round-7/8 P2).
+        let scopeIDs = await NeedleCallValidator.resolvedChatRowIDs(
+            for: legacy.args, tools: tools)
         let query = NeedleCallValidator.seeAllKeywordQuery(
-            args: legacy.args, userQuery: userQuery, now: now)
+            args: legacy.args, userQuery: userQuery, now: now,
+            chatRowIDs: scopeIDs)
         return NLQueryResult(
             hero: candidates.first,
             candidates: Array(candidates.prefix(maxCandidates)),

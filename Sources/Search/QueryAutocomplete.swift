@@ -61,11 +61,17 @@ public enum TokenPrefix: String, CaseIterable, Sendable, Hashable {
     /// Content-type filter — `image`, `video`, `audio`, `sticker`, `link`,
     /// `file`, `text`, `attachment`. See `MessageSearch.TypeFilter`.
     case type = "type:"
+    /// EXACT chat scope by ROWID (`chatid:841`, `chatid:841,842`). Emitted
+    /// by the Ask→keyword escalation so "See all" reproduces the precise
+    /// chat the answer read — name-based `in:` LIKE-matched same-named
+    /// groups (codex round-10 P2, 2026-12-11). Users can type it, but the
+    /// suggestion UI doesn't advertise it.
+    case chatid = "chatid:"
 
     /// Display category for tinting/icons in the chip layer.
     public var category: TokenCategory {
         switch self {
-        case .chat, .in, .with: return .chat
+        case .chat, .in, .with, .chatid: return .chat
         case .from, .to: return .person
         case .before, .after, .on, .last: return .date
         case .reactions: return .reaction
@@ -79,7 +85,10 @@ public enum TokenPrefix: String, CaseIterable, Sendable, Hashable {
     public static func matching(_ partial: String) -> [TokenPrefix] {
         guard !partial.isEmpty else { return [] }
         let lower = partial.lowercased()
-        return allCases.filter { $0.rawValue.hasPrefix(lower) }
+        // `chatid:` is machine-facing (emitted by the Ask escalation); it
+        // parses when typed but is never SUGGESTED — "cha" must offer
+        // `chat:` alone.
+        return allCases.filter { $0 != .chatid && $0.rawValue.hasPrefix(lower) }
     }
 }
 

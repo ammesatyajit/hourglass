@@ -128,6 +128,12 @@ extension HelpSection {
                     example: "in:Vegas",
                     category: .chat
                 ),
+                .init(
+                    token: "chatid:ID",
+                    description: "An exact chat by internal ID — Ask's \"See all\" uses this to reproduce precisely the chat it read. Comma-separate for several.",
+                    example: "chatid:841",
+                    category: .chat
+                ),
             ]
         ),
         HelpSection(

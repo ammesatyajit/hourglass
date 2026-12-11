@@ -433,7 +433,23 @@ public enum DateParser {
     ///   Dec 30 2011 as a LOCAL day, but "2011-12-30T12:00:00Z" is a real
     ///   UTC instant and must parse.
     public static func parseStrictTimestamp(_ s: String) -> Date? {
-        let pattern = #"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:Z|([+-])(\d{2}):(\d{2}))$"#
+        parseStrictTimestampBounds(s)?.nearest
+    }
+
+    /// Directional parse: `floor <= true instant <= ceil`, each within one
+    /// ulp of the decimal the string names. `Date` is a Double — a decimal
+    /// fraction finer than the local ulp cannot be represented, so boundary
+    /// CONSUMERS pick the safe side: `before:`/range-uppers use `ceil` and
+    /// `after:`/range-lowers use `floor`, so a row the TRUE bound admits is
+    /// never excluded (a row at exactly noon vanished from
+    /// `before:…T12:00:00.000000001Z` when nearest-rounding collapsed the
+    /// bound onto noon — codex round-10 P2, 2026-12-11). The offset is
+    /// bounded as a TOTAL (±14:00) — hour/minute checked independently let
+    /// "+14:59" through (codex round-10 P2).
+    public static func parseStrictTimestampBounds(
+        _ s: String
+    ) -> (floor: Date, ceil: Date, nearest: Date)? {
+        let pattern = #"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,18}))?(?:Z|([+-])(\d{2}):(\d{2}))$"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
         else { return nil }
@@ -446,7 +462,8 @@ public enum DateParser {
               h < 24, mi < 60, se < 60 else { return nil }
         var offsetSeconds = 0
         if let sign = group(8) {
-            guard let oh = int(9), let om = int(10), oh <= 14, om < 60 else { return nil }
+            guard let oh = int(9), let om = int(10),
+                  om < 60, oh * 60 + om <= 14 * 60 else { return nil }
             offsetSeconds = (oh * 3600 + om * 60) * (sign == "-" ? -1 : 1)
         }
         guard let zone = TimeZone(secondsFromGMT: offsetSeconds) else { return nil }
@@ -458,8 +475,23 @@ public enum DateParser {
         comps.year = y; comps.month = mo; comps.day = d
         comps.hour = h; comps.minute = mi; comps.second = se
         guard let base = greg.date(from: comps) else { return nil }
-        let fraction = group(7).flatMap { Double("0.\($0)") } ?? 0
-        return base.addingTimeInterval(fraction)
+        guard let digits = group(7), !digits.isEmpty else { return (base, base, base) }
+        guard let frac = Double("0.\(digits)") else { return nil }
+        let nearest = base.addingTimeInterval(frac)
+        let t = nearest.timeIntervalSinceReferenceDate
+        // Which side of the TRUE decimal did rounding land on? Compare in
+        // fixed-width decimal space (18 digits matches the regex width;
+        // the subtraction below is exact — Sterbenz).
+        let candFrac = t - base.timeIntervalSinceReferenceDate
+        if candFrac >= 1 {
+            return (Date(timeIntervalSinceReferenceDate: t.nextDown), nearest, nearest)
+        }
+        let candStr = String(String(format: "%.18f", candFrac).dropFirst(2))
+        let padded = digits.padding(toLength: 18, withPad: "0", startingAt: 0)
+        if candStr == padded { return (nearest, nearest, nearest) }
+        return candStr < padded
+            ? (nearest, Date(timeIntervalSinceReferenceDate: t.nextUp), nearest)
+            : (Date(timeIntervalSinceReferenceDate: t.nextDown), nearest, nearest)
     }
 
     /// Exact ISO-8601 UTC serialization of an instant — the wire form for
@@ -474,28 +506,34 @@ public enum DateParser {
         df.timeZone = TimeZone(identifier: "UTC")
         let t = date.timeIntervalSinceReferenceDate
         var whole = t.rounded(.down)
-        var frac = t - whole
-        if String(format: "%.9f", frac).hasPrefix("1") {
-            // The fraction rounds UP to a full second even at 9 digits.
-            whole += 1
-            frac = 0
-        }
+        let frac = t - whole
         let baseDate = Date(timeIntervalSinceReferenceDate: whole)
         let base = df.string(from: baseDate)
         guard frac > 0 else { return base }
-        // SHORTEST digits that round-trip to the same Date: ms, then µs,
-        // then ns ("12:00:00.123456" serialized as ".123456001" when the
-        // raw 9-digit print exposed binary noise beyond the Date's own
-        // resolution). At 9 digits the printed decimal is within half an
-        // ulp of the stored Double, so the loop always terminates exactly.
+        // SHORTEST digits that round-trip to the same Date: ms, µs, ns and
+        // beyond ("12:00:00.123456" serialized as ".123456001" when the raw
+        // 9-digit print exposed binary noise). Near the reference epoch a
+        // Date resolves finer than a nanosecond, so widths extend to 15
+        // (codex round-10 P3: 0.9999999996 carried to a full second at 9
+        // digits and came back as 1.0).
         var digits = ""
-        for width in [3, 6, 9] {
+        var exact = false
+        for width in [3, 6, 9, 12, 15] {
             var candidate = String(format: "%.\(width)f", frac)
             guard !candidate.hasPrefix("1") else { continue } // carried up
             candidate.removeFirst(2) // "0."
             digits = candidate
             if let value = Double("0.\(candidate)"),
-               baseDate.addingTimeInterval(value) == date { break }
+               baseDate.addingTimeInterval(value) == date {
+                exact = true
+                break
+            }
+        }
+        if digits.isEmpty, !exact {
+            // Every width carried: the fraction is within 5e-16 of the next
+            // whole second — serialize that second.
+            whole += 1
+            return df.string(from: Date(timeIntervalSinceReferenceDate: whole))
         }
         while digits.count > 3, digits.hasSuffix("0") { digits.removeLast() }
         guard digits.contains(where: { $0 != "0" }) else { return base }
@@ -639,12 +677,23 @@ public enum DateParser {
             let name = gregorianDayName(loDay.start, calendar: cal)
             return "after:\(name) before:\(name)"
         }
-        let afterPart = range.lowerBound == loDay.start
-            ? "after:\(gregorianDayName(loDay.start.addingTimeInterval(-1), calendar: cal))"
-            : "after:\(instantName(range.lowerBound))"
+        let afterPart: String?
+        if range.lowerBound == loDay.start {
+            let previousDay = loDay.start.addingTimeInterval(-1)
+            // A floor at year 1 has no namable previous day: formatting the
+            // BCE day without an era produced "0001-12-31", which re-parses
+            // as Dec 31 of year 1 AD — a year LATE (codex round-10 P3).
+            // The floor is artificial; an open lower reproduces it exactly.
+            afterPart = gregorian(matching: cal).component(.era, from: previousDay) == 1
+                ? "after:\(gregorianDayName(previousDay, calendar: cal))"
+                : nil
+        } else {
+            afterPart = "after:\(instantName(range.lowerBound))"
+        }
         let beforePart = range.upperBound == hiDay.start
             ? "before:\(gregorianDayName(hiDay.start, calendar: cal))"
             : "before:\(instantName(range.upperBound))"
+        guard let afterPart else { return beforePart }
         return "\(afterPart) \(beforePart)"
     }
 

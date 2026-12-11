@@ -290,6 +290,16 @@ public enum ScopedPersonQuery {
             return (r, boundedWindowLabel(for: r, serialized: serialized))
         }
 
+        // 1c. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
+        // BEFORE the coarse phrases, for the same reason the operator bridge
+        // is: "today on 2/31/2024" let the substring "today" win and read
+        // TODAY instead of the recognized-invalid date's EMPTY window (codex
+        // round-10 P2, 2026-12-11; previously it also had to precede the
+        // named-month branch — "on March 1st" is that DAY, codex round-7 P2).
+        if let day = explicitDayWindow(in: query, now: now, calendar: cal) {
+            return day
+        }
+
         // 2. Coarse relative phrases.
         func range(daysBack: Int) -> ClosedRange<Date>? {
             guard let lo = cal.date(byAdding: .day, value: -daysBack, to: now) else { return nil }
@@ -337,17 +347,20 @@ public enum ScopedPersonQuery {
             }
         }
 
-        // 2d. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
-        // MUST run before the named-month branch: "on March 1st" is that DAY,
-        // not the whole month (codex round-7 P2); an ISO date used to produce
-        // a nil window entirely.
-        if let day = explicitDayWindow(in: query, now: now, calendar: cal) {
-            return day
-        }
-
         // 3. "in <Month> [<Year>]".
         if let monthRange = parseNamedMonth(from: query, now: now, calendar: cal) {
             return monthRange
+        }
+
+        // 4. Anything the needle's FULL recognizer still finds — "in 1999",
+        // "in the past 7 days" returned a nil window labeled "recently" and
+        // the scoped reader answered from ALL history (codex round-10 P2,
+        // 2026-12-11). `all_time` stays a nil window: that's an explicit
+        // no-constraint, not a missing one.
+        if let serialized = NeedleCallValidator.recognizedDateWindow(in: query, now: now),
+           serialized != "all_time",
+           let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
+            return (r, boundedWindowLabel(for: r, serialized: serialized))
         }
 
         // No time hint.

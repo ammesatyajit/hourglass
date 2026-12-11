@@ -1065,9 +1065,20 @@ public extension NLAgent {
             // that resolves to zero, never the one-year default.
             var sinceInvalid = false
             var sinceCutoff: Date? = nil
-            if let s = call.args["since"]?.asString, !s.isEmpty,
-               s.lowercased() != "all_time" {
-                if let d = Self.localDayStart(s) ?? DateParser.parseStrictTimestamp(s) {
+            if let s = call.args["since"]?.asString {
+                // STRICT shape first: `localDayStart` splits on "-" and
+                // dropped the empty component of "2024--03-01"; and an
+                // explicitly SUPPLIED empty since is a recognized
+                // constraint, not the one-year default (codex round-10 P2,
+                // 2026-12-11).
+                let trimmed = s.trimmingCharacters(in: .whitespaces)
+                if trimmed.lowercased() == "all_time" {
+                    // explicit no-constraint
+                } else if trimmed.range(of: #"^\d{4}-\d{2}-\d{2}$"#,
+                                        options: .regularExpression) != nil,
+                          let d = Self.localDayStart(trimmed) {
+                    sinceCutoff = d
+                } else if let d = DateParser.parseStrictTimestamp(trimmed) {
                     sinceCutoff = d
                 } else {
                     sinceInvalid = true
@@ -1722,6 +1733,11 @@ public extension NLAgent {
     /// machine's timezone — the same anchor the `on:`/`before:`/`after:`
     /// operators and the UI use. Returns nil if the string isn't a bare date.
     static func localDayStart(_ dateOnly: String) -> Date? {
+        // Shape check BEFORE splitting: `split` omits empty subsequences,
+        // so "2024--03-01" silently became (2024, 03, 01) — a malformed
+        // wire value executed as March 1 (codex round-10 P2, 2026-12-11).
+        guard dateOnly.range(of: #"^\d{1,4}-\d{1,2}-\d{1,2}$"#,
+                             options: .regularExpression) != nil else { return nil }
         let parts = dateOnly.split(separator: "-")
         guard parts.count == 3,
               let y = Int(parts[0]), let mo = Int(parts[1]), let day = Int(parts[2]) else {
@@ -1785,8 +1801,11 @@ public extension NLAgent {
         // validates in the timestamp's OWN zone — the process-zone check
         // rejected a real UTC instant on Apia's skipped civil day, and the
         // offset "+05:99" slipped past the clock-only validation (codex
-        // round-9 P2, 2026-12-11).
-        return DateParser.parseStrictTimestamp(s)
+        // round-9 P2, 2026-12-11). DIRECTIONAL: a sub-ulp decimal takes the
+        // safe side per bound — floor for lowers, ceiling for uppers — so a
+        // row the true bound admits is never excluded (codex round-10 P2).
+        guard let ts = DateParser.parseStrictTimestampBounds(s) else { return nil }
+        return asHigh ? ts.ceil : ts.floor
     }
 
     /// Whole-string ISO-8601 timestamp with REAL components — see

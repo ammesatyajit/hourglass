@@ -255,6 +255,7 @@ public struct MessageSearch: Sendable {
         )
         let (phraseSQL, phraseArgs) = Self.phraseClause(ast: phraseAST, caseSensitive: caseSensitive)
         let (chatSQL, chatArgs) = Self.chatClause(parsed.chatFilters, contacts: contacts)
+        let (chatIDSQL, chatIDArgs) = Self.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = Self.fromClause(parsed.fromFilters, contacts: contacts)
         let (toSQL, toArgs) = Self.toClause(parsed.toFilters, contacts: contacts)
         let (withSQL, withArgs) = Self.withClause(parsed.withFilters, contacts: contacts)
@@ -284,6 +285,7 @@ public struct MessageSearch: Sendable {
               \(cursorSQL)
               \(phraseSQL)
               \(chatSQL)
+              \(chatIDSQL)
               \(fromSQL)
               \(toSQL)
               \(withSQL)
@@ -298,6 +300,7 @@ public struct MessageSearch: Sendable {
         args.append(contentsOf: cursorArgs)
         args.append(contentsOf: phraseArgs)
         args.append(contentsOf: chatArgs)
+        args.append(contentsOf: chatIDArgs)
         args.append(contentsOf: fromArgs)
         args.append(contentsOf: toArgs)
         args.append(contentsOf: withArgs)
@@ -546,6 +549,7 @@ public struct MessageSearch: Sendable {
         // to `search`'s emitted SQL minus the SELECT/ORDER/LIMIT.
         let (dateSQL, dateArgs) = Self.dateClause(constraint: combinedConstraint)
         let (chatSQL, chatArgs) = Self.chatClause(parsed.chatFilters, contacts: contacts)
+        let (chatIDSQL, chatIDArgs) = Self.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = Self.fromClause(parsed.fromFilters, contacts: contacts)
         let (toSQL, toArgs) = Self.toClause(parsed.toFilters, contacts: contacts)
         let (withSQL, withArgs) = Self.withClause(parsed.withFilters, contacts: contacts)
@@ -561,6 +565,7 @@ public struct MessageSearch: Sendable {
             WHERE m.associated_message_type = 0
               \(dateSQL)
               \(chatSQL)
+              \(chatIDSQL)
               \(fromSQL)
               \(toSQL)
               \(withSQL)
@@ -570,6 +575,7 @@ public struct MessageSearch: Sendable {
 
         var args: [DatabaseValueConvertible] = dateArgs
         args.append(contentsOf: chatArgs)
+        args.append(contentsOf: chatIDArgs)
         args.append(contentsOf: fromArgs)
         args.append(contentsOf: toArgs)
         args.append(contentsOf: withArgs)
@@ -750,6 +756,11 @@ public struct MessageSearch: Sendable {
         /// The tokens we recognized, in order, with their original spelling.
         /// Used by the UI to highlight active filters inline.
         public let tokens: [Token]
+        /// `chatid:` tokens — EXACT chat ROWID scope. The escalation from an
+        /// Ask answer must reproduce the chat the answer actually read;
+        /// `in:"Sam"` also matched a group named "Sam reunion" through the
+        /// display-name LIKE (codex round-10 P2, 2026-12-11).
+        public let chatRowIDFilters: [Int64]
 
         public init(
             freeText: String,
@@ -762,7 +773,8 @@ public struct MessageSearch: Sendable {
             invalidDateTokens: [Token] = [],
             reactionFilters: [ReactionFilter] = [],
             typeFilters: [TypeFilter] = [],
-            tokens: [Token] = []
+            tokens: [Token] = [],
+            chatRowIDFilters: [Int64] = []
         ) {
             self.freeText = freeText
             self.chatFilters = chatFilters
@@ -775,6 +787,7 @@ public struct MessageSearch: Sendable {
             self.reactionFilters = reactionFilters
             self.typeFilters = typeFilters
             self.tokens = tokens
+            self.chatRowIDFilters = chatRowIDFilters
         }
     }
 
@@ -814,6 +827,7 @@ public struct MessageSearch: Sendable {
         var reactionFilters: [ReactionFilter] = []
         var typeFilters: [TypeFilter] = []
         var recognized: [Token] = []
+        var chatRowIDs: [Int64] = []
 
         for token in tokens {
             if token.prefix == nil {
@@ -844,6 +858,18 @@ public struct MessageSearch: Sendable {
             switch prefix {
             case .chat, .in:
                 chats.append(raw)
+            case .chatid:
+                // Comma-separated chat ROWIDs. Garbage values fall through
+                // to free text like any other unreadable operator value.
+                let ids = raw.split(separator: ",").compactMap {
+                    Int64($0.trimmingCharacters(in: .whitespaces))
+                }
+                if ids.isEmpty {
+                    if !freeText.isEmpty { freeText.append(" ") }
+                    freeText.append(String(phrase[token.range]))
+                    continue
+                }
+                chatRowIDs.append(contentsOf: ids)
             case .with:
                 withs.append(raw)
             case .from:
@@ -886,7 +912,25 @@ public struct MessageSearch: Sendable {
                 //
                 // So `after:D-1 before:D+1` is exactly day D, and a message
                 // at local midnight of D matches `on:D` and nothing else.
-                if let expr = DateParser.parse(raw, now: now, calendar: calendar) {
+                if let ts = DateParser.parseStrictTimestampBounds(raw) {
+                    // Directional: the safe side of a sub-ulp decimal —
+                    // `before:` takes the ceiling, `after:` the floor, so a
+                    // row the TRUE bound admits is never excluded (codex
+                    // round-10 P2, 2026-12-11).
+                    switch prefix {
+                    case .before:
+                        dateInstants.append((.before, ts.ceil))
+                    case .after:
+                        dateInstants.append((.after, ts.floor))
+                    case .on:
+                        dateInstants.append((.on, ts.nearest))
+                    default:
+                        // `last:` is a rolling DURATION; an instant value is
+                        // recognized-but-unsatisfiable, never dropped.
+                        invalidDateTokens.append(
+                            Token(prefix: prefix, value: raw, range: token.range))
+                    }
+                } else if let expr = DateParser.parse(raw, now: now, calendar: calendar) {
                     switch expr {
                     case .range(let r):
                         switch prefix {
@@ -908,7 +952,12 @@ public struct MessageSearch: Sendable {
                         default: break
                         }
                     case .instant(let d):
-                        dateInstants.append((prefix, d))
+                        if prefix == .last {
+                            invalidDateTokens.append(
+                                Token(prefix: prefix, value: raw, range: token.range))
+                        } else {
+                            dateInstants.append((prefix, d))
+                        }
                     }
                 } else {
                     // Unparseable date value (`on:nonesuch`). The operator
@@ -954,8 +1003,13 @@ public struct MessageSearch: Sendable {
             if contradictory { break }
             let r: ClosedRange<Date>
             switch op {
-            case .before: r = Date.distantPast...d
-            case .after: r = d...Date.distantFuture
+            // Clamped: an instant beyond the sentinels would violate
+            // ClosedRange's precondition and CRASH — `after:5000-01-01T…Z`
+            // built a lower bound past distantFuture (year 4001); the
+            // calendar-date branch above has carried the same clamp since
+            // codex round-7 (codex round-10 P1, 2026-12-11).
+            case .before: r = Date.distantPast...max(d, Date.distantPast)
+            case .after: r = min(d, Date.distantFuture)...Date.distantFuture
             case .on:
                 guard let day = DateParser.dayRange(containing: d, calendar: calendar) else {
                     continue
@@ -989,7 +1043,8 @@ public struct MessageSearch: Sendable {
             invalidDateTokens: invalidDateTokens,
             reactionFilters: reactionFilters,
             typeFilters: typeFilters,
-            tokens: recognized
+            tokens: recognized,
+            chatRowIDFilters: chatRowIDs
         )
     }
 
@@ -1145,6 +1200,16 @@ public struct MessageSearch: Sendable {
     /// participate. Single-piece values (no commas) keep the original
     /// two-branch semantics — `with:` is still the operator for "any
     /// chat this person is in."
+    /// EXACT chat scope by ROWID — `chatid:841` / `chatid:841,842`. The
+    /// escalation from an Ask answer reproduces the chat(s) the answer
+    /// actually read; the name-based `in:` LIKE also matched same-named
+    /// groups (codex round-10 P2, 2026-12-11).
+    static func chatRowIDClause(_ ids: [Int64]) -> (String, [DatabaseValueConvertible]) {
+        guard !ids.isEmpty else { return ("", []) }
+        let placeholders = ids.map { _ in "?" }.joined(separator: ", ")
+        return ("AND ch.ROWID IN (\(placeholders))", ids.map { $0 as DatabaseValueConvertible })
+    }
+
     static func chatClause(
         _ filters: [String],
         contacts: ResolvedContacts

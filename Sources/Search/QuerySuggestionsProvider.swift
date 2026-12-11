@@ -54,6 +54,10 @@ public enum QuerySuggestionsProvider {
         switch context.prefix {
         case .chat, .in:
             return chatSuggestions(partial: context.partialValue, chats: chats)
+        case .chatid:
+            // Machine-facing exact-ROWID scope (the Ask escalation emits
+            // it); nothing sensible to suggest.
+            return []
         case .with:
             // `with:` accepts a person's name — scopes the search to any
             // chat (1:1 or group) that person participates in. Use the

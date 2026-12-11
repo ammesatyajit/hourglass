@@ -325,13 +325,20 @@ public enum RuleBasedQueryBuilder {
 
     /// Convert a unit and count to days. Months ≈ 30, years ≈ 365.
     static func daysFor(n: Int, unit: String) -> Int {
+        // Clamped multiply: "2000000000000000000 weeks ago" fits Int but
+        // n * 7 TRAPS (codex round-10 P1, 2026-12-11). Int.max days makes
+        // every downstream `date(byAdding:)` return nil — a recognized-but-
+        // unresolvable window, not a crash.
+        let factor: Int
         switch unit {
-        case "day":   return n
-        case "week":  return n * 7
-        case "month": return n * 30
-        case "year":  return n * 365
-        default:      return n
+        case "day":   factor = 1
+        case "week":  factor = 7
+        case "month": factor = 30
+        case "year":  factor = 365
+        default:      factor = 1
         }
+        let (result, overflow) = n.multipliedReportingOverflow(by: factor)
+        return overflow ? Int.max : result
     }
 
     static func wordToInt(_ s: String) -> Int? {
