@@ -126,43 +126,42 @@ public enum IndexBuilder {
         let rowSequence: Int64?
         let rowCount: Int64
         let maxEditStamp: Int64
-        /// Identity sums over EVERY ROWID in the snapshot (linear and
-        /// double-modded quadratic). Count/sequence deltas bound how much
-        /// the table may GROW, but a prune plus a resurrection plus an
-        /// append can net to deltas any ordinary tick produces (Codex
-        /// round 10). The next tick compares these sums restricted to the
-        /// stamped checkpoint: any mismatch is either a legitimate prune
-        /// or a resurrection, distinguished by an exact subset merge
-        /// against the mirror's rowids.
+        /// Identity sums over every INGEST-ELIGIBLE row in the snapshot
+        /// (`date IS NOT NULL` — a dateless row is never mirrored, and its
+        /// date APPEARING must register as a new eligible row; summing all
+        /// rows made that transition invisible, Codex round 11 finding 6):
+        /// the linear ROWID sum plus the `guid#rowid` hash digest under two
+        /// coprime moduli. Count/sequence deltas bound how much the table
+        /// may GROW, but a prune plus a resurrection plus an append can net
+        /// to deltas any ordinary tick produces (Codex round 10). The next
+        /// tick compares these sums restricted to the stamped checkpoint:
+        /// any mismatch runs an exact (rowid, guid) merge against the
+        /// mirror, which separates legitimate prunes from resurrections and
+        /// same-rowid replacements.
         let rowIDSum: Int64
         let rowIDSqSum: Int64
+        let rowIDSq2Sum: Int64
     }
 
-    /// Per-row identity digest: a weighted character sum over the GUID's
-    /// first twelve characters (uniformly random UUID hex in real chat.db),
-    /// with a quadratic-ROWID fallback for GUID-less rows. The watermark
-    /// row-identity sums use it because ANY fixed arithmetic in ROWID is
-    /// locally polynomial — Prouhet–Tarry–Escott families give natural
-    /// prune/resurrect sets whose power sums cancel at every degree, while
-    /// adjacent rows' GUIDs are uncorrelated (collision ≈ 1/1e9 per
-    /// family).
-    static let rowIdentityDigestExpr = """
-        (COALESCE(
-            unicode(substr(guid, 1, 1)) * 134217689 +
-            unicode(substr(guid, 2, 1)) * 67108859 +
-            unicode(substr(guid, 3, 1)) * 33554393 +
-            unicode(substr(guid, 4, 1)) * 16777213 +
-            unicode(substr(guid, 5, 1)) * 8388593 +
-            unicode(substr(guid, 6, 1)) * 4194301 +
-            unicode(substr(guid, 7, 1)) * 2097143 +
-            unicode(substr(guid, 8, 1)) * 1048573 +
-            unicode(substr(guid, 9, 1)) * 524287 +
-            unicode(substr(guid, 10, 1)) * 262139 +
-            unicode(substr(guid, 11, 1)) * 131071 +
-            unicode(substr(guid, 12, 1)) * 65521,
-            ((ROWID % 1048573) * (ROWID % 1048573)) % 1000000007
-        ) % 1000000007)
-        """
+    /// Per-row identity digest: FNV-1a over `guid#rowid` through the
+    /// `hg_digest` SQL function (see `RowDigest`). The predecessor — a
+    /// weighted unicode() character sum — was still a polynomial in any
+    /// single varying character, so structured GUIDs re-enabled the
+    /// Prouhet–Tarry–Escott collisions the digest existed to kill; and a
+    /// GUID-only digest summed identically across two forked histories
+    /// that allocated the SAME GUIDs at DIFFERENT rowids (Codex round 11
+    /// findings 3 and 13). Hashing guid AND rowid together is neither
+    /// polynomial nor rowid-blind.
+    static let rowIdentityDigestExpr = RowDigest.term(
+        RowDigest.identityInput(guid: "guid", rowid: "ROWID"),
+        modulus: RowDigest.modulus1
+    )
+    /// Second coprime modulus of the same digest — both must agree for the
+    /// below-checkpoint identity to pass (≈ 2⁻⁶⁰ combined collision odds).
+    static let rowIdentityDigestExpr2 = RowDigest.term(
+        RowDigest.identityInput(guid: "guid", rowid: "ROWID"),
+        modulus: RowDigest.modulus2
+    )
 
     static func sourceWatermarks(
         _ db: Database,
@@ -181,10 +180,15 @@ public enum IndexBuilder {
             ? "COALESCE(MAX(COALESCE(date_edited, 0)), 0)" : "0"
         let retractExpr = editColumns.retracted
             ? "COALESCE(MAX(COALESCE(date_retracted, 0)), 0)" : "0"
+        // Identity sums restricted to ingest-eligible rows (dated) so an
+        // eligibility flip at an existing rowid moves them; count stays
+        // over ALL rows (its invariant is growth vs the insert sequence,
+        // and dateless inserts bump the sequence too).
         let row = try Row.fetchOne(db, sql: """
             SELECT COUNT(*) AS n, \(editedExpr) AS e, \(retractExpr) AS r,
-                   COALESCE(SUM(ROWID), 0) AS ids,
-                   COALESCE(SUM(\(rowIdentityDigestExpr)), 0) AS idsq
+                   COALESCE(SUM(CASE WHEN date IS NOT NULL THEN ROWID END), 0) AS ids,
+                   COALESCE(SUM(CASE WHEN date IS NOT NULL THEN \(rowIdentityDigestExpr) END), 0) AS idsq,
+                   COALESCE(SUM(CASE WHEN date IS NOT NULL THEN \(rowIdentityDigestExpr2) END), 0) AS idsq2
             FROM message
             """)
         let count = (row?["n"] as Int64?) ?? 0
@@ -192,7 +196,8 @@ public enum IndexBuilder {
         return SourceWatermarks(
             rowSequence: seq, rowCount: count, maxEditStamp: maxStamp,
             rowIDSum: (row?["ids"] as Int64?) ?? 0,
-            rowIDSqSum: (row?["idsq"] as Int64?) ?? 0
+            rowIDSqSum: (row?["idsq"] as Int64?) ?? 0,
+            rowIDSq2Sum: (row?["idsq2"] as Int64?) ?? 0
         )
     }
 
@@ -212,6 +217,7 @@ public enum IndexBuilder {
         try store.setState(.sourceRowCount, value: "\(watermarks.rowCount)")
         try store.setState(.sourceRowIDSum, value: "\(watermarks.rowIDSum)")
         try store.setState(.sourceRowIDSqSum, value: "\(watermarks.rowIDSqSum)")
+        try store.setState(.sourceRowIDSq2Sum, value: "\(watermarks.rowIDSq2Sum)")
         if advanceEditIngest {
             try store.setState(.lastEditIngestStamp, value: "\(watermarks.maxEditStamp)")
         }
@@ -269,6 +275,7 @@ public enum IndexBuilder {
         var srcConfig = Configuration()
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)
+        srcConfig.prepareDatabase { db in RowDigest.register(db) }
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
@@ -521,6 +528,7 @@ public enum IndexBuilder {
         var srcConfig = Configuration()
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)
+        srcConfig.prepareDatabase { db in RowDigest.register(db) }
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
@@ -611,49 +619,114 @@ public enum IndexBuilder {
                 // append nets to deltas any ordinary tick produces (Codex
                 // round 10: FTS stayed one row short through three ticks;
                 // an ignored duplicate insert even supplied the sequence
-                // movement without a row). The sums pin WHICH rowids exist
-                // at or below the stamped checkpoint; on mismatch, an
-                // exact merge against the mirror separates legitimate
-                // prunes (mirror keeps pruned rows) from resurrections
-                // (live row the mirror never ingested = restore).
-                if let stampedIDSum = store.stampedInt64(.sourceRowIDSum),
-                   let stampedIDSq = store.stampedInt64(.sourceRowIDSqSum) {
+                // movement without a row). The sums pin WHICH (rowid, guid)
+                // rows exist at or below the stamped checkpoint. On any
+                // mismatch — or when the stamped sums are MISSING, e.g. a
+                // build that died between its checkpointed batches and the
+                // end-of-pass stamping; skipping used to BLESS whatever the
+                // mirror held (Codex round 11 finding 4) — run an exact
+                // (rowid, guid) merge against the mirror:
+                //   - live eligible row absent from the mirror, or present
+                //     with a DIFFERENT GUID (a fork restored over the same
+                //     rowid — the old integer-only merge accepted the wrong
+                //     message, finding 2): provenance violation;
+                //   - mirror row with no live eligible counterpart: a
+                //     legitimate prune (or an eligibility flip) — DELETE it
+                //     from the mirror and schedule its chat's windows for
+                //     repair, else window reconstruction keeps resurrecting
+                //     the pruned text (finding 11).
+                let stampedIDSum = store.stampedInt64(.sourceRowIDSum)
+                let stampedIDSq = store.stampedInt64(.sourceRowIDSqSum)
+                let stampedIDSq2 = store.stampedInt64(.sourceRowIDSq2Sum)
+                var needIdentityMerge = false
+                if let stampedIDSum, let stampedIDSq, let stampedIDSq2 {
                     let below = try Row.fetchOne(srcDB, sql: """
                         SELECT COALESCE(SUM(ROWID), 0) AS s,
-                               COALESCE(SUM(\(rowIdentityDigestExpr)), 0) AS q
-                        FROM message WHERE ROWID <= \(last)
+                               COALESCE(SUM(\(rowIdentityDigestExpr)), 0) AS q,
+                               COALESCE(SUM(\(rowIdentityDigestExpr2)), 0) AS q2
+                        FROM message WHERE ROWID <= \(last) AND date IS NOT NULL
                         """)
-                    let liveIDSum = (below?["s"] as Int64?) ?? 0
-                    let liveIDSq = (below?["q"] as Int64?) ?? 0
-                    if liveIDSum != stampedIDSum || liveIDSq != stampedIDSq {
-                        let mirrorIDs: [Int64] = try store.dbQueue.read { db in
-                            try Int64.fetchAll(db, sql: """
-                                SELECT rowid FROM message_meta
-                                WHERE rowid <= \(last) ORDER BY rowid ASC
-                                """)
-                        }
-                        var i = 0
-                        // `date IS NOT NULL` mirrors ingestion eligibility:
-                        // a dateless row is never mirrored (PendingRow
-                        // requires a date), so it can never prove the
-                        // mirror is missing anything — demanding it forced
-                        // a spurious full rebuild after ordinary retention
-                        // pruning walked the probe onto one.
-                        let liveIDs = try Int64.fetchCursor(srcDB, sql: """
-                            SELECT ROWID FROM message
-                            WHERE ROWID <= \(last) AND date IS NOT NULL
-                            ORDER BY ROWID ASC
+                    needIdentityMerge =
+                        ((below?["s"] as Int64?) ?? 0) != stampedIDSum ||
+                        ((below?["q"] as Int64?) ?? 0) != stampedIDSq ||
+                        ((below?["q2"] as Int64?) ?? 0) != stampedIDSq2
+                } else {
+                    needIdentityMerge = true
+                }
+                if needIdentityMerge {
+                    let mirrorRows: [(rowid: Int64, guid: String)] = try store.dbQueue.read { db in
+                        var out: [(Int64, String)] = []
+                        let rows = try Row.fetchCursor(db, sql: """
+                            SELECT rowid, guid FROM message_meta
+                            WHERE rowid <= \(last) ORDER BY rowid ASC
                             """)
-                        while let lid = try liveIDs.next() {
-                            while i < mirrorIDs.count, mirrorIDs[i] < lid { i += 1 }
-                            guard i < mirrorIDs.count, mirrorIDs[i] == lid else {
-                                provenanceViolation = true
-                                return
-                            }
+                        while let r = try rows.next() {
+                            out.append((r["rowid"], (r["guid"] as String?) ?? ""))
+                        }
+                        return out
+                    }
+                    var i = 0
+                    var prunedIDs: [Int64] = []
+                    // `date IS NOT NULL` mirrors ingestion eligibility:
+                    // a dateless row is never mirrored (PendingRow
+                    // requires a date), so it can never prove the
+                    // mirror is missing anything — demanding it forced
+                    // a spurious full rebuild after ordinary retention
+                    // pruning walked the probe onto one.
+                    let liveIDs = try Row.fetchCursor(srcDB, sql: """
+                        SELECT ROWID AS rowid, guid FROM message
+                        WHERE ROWID <= \(last) AND date IS NOT NULL
+                        ORDER BY ROWID ASC
+                        """)
+                    while let liveRow = try liveIDs.next() {
+                        let lid: Int64 = liveRow["rowid"]
+                        let lguid = (liveRow["guid"] as String?) ?? ""
+                        while i < mirrorRows.count, mirrorRows[i].rowid < lid {
+                            prunedIDs.append(mirrorRows[i].rowid)
                             i += 1
                         }
-                        // Subset holds: a prune, not a restore. The
-                        // end-of-pass stamping records the new sums.
+                        guard i < mirrorRows.count, mirrorRows[i].rowid == lid,
+                              mirrorRows[i].guid == lguid else {
+                            provenanceViolation = true
+                            return
+                        }
+                        i += 1
+                    }
+                    while i < mirrorRows.count {
+                        prunedIDs.append(mirrorRows[i].rowid)
+                        i += 1
+                    }
+                    // Subset holds: prunes, not a restore. Delete the
+                    // pruned rows from the mirror (serving already refuses
+                    // them row-by-row, but windows are REBUILT from the
+                    // mirror, and retained prunes kept their windows
+                    // nominable by text the source no longer has) and
+                    // record the affected chats' repair obligations
+                    // DURABLY before the deletes commit. The end-of-pass
+                    // stamping records the new sums.
+                    var pruneIndex = 0
+                    while pruneIndex < prunedIDs.count {
+                        let chunk = prunedIDs[pruneIndex ..< min(pruneIndex + 400, prunedIDs.count)]
+                        pruneIndex += 400
+                        let idList = chunk.map(String.init).joined(separator: ",")
+                        let prunedChats = try store.dbQueue.read { db in
+                            try Int64.fetchAll(db, sql: """
+                                SELECT DISTINCT chat_id FROM message_meta
+                                WHERE rowid IN (\(idList)) AND chat_id IS NOT NULL
+                                """)
+                        }
+                        try store.dbQueue.write { db in
+                            for chat in prunedChats {
+                                try db.execute(
+                                    sql: "INSERT OR IGNORE INTO pending_window_repair(chat_id) VALUES (?)",
+                                    arguments: [chat]
+                                )
+                            }
+                            try db.execute(sql: "DELETE FROM messages_fts WHERE rowid IN (\(idList))")
+                            try db.execute(sql: "DELETE FROM message_meta WHERE rowid IN (\(idList))")
+                            try db.execute(sql: "DELETE FROM edit_stamp_orphans WHERE rowid IN (\(idList))")
+                        }
+                        editAffectedChats.formUnion(prunedChats)
                     }
                 }
             }
@@ -681,40 +754,83 @@ public enum IndexBuilder {
             // mirror never saw, AND stamps that vanished live.
             if editCols.edited || editCols.retracted {
                 let windowsSteady = (try store.lastWindowedROWID()) >= last
-                // Signature terms bind each stamp TO ITS ROW (rowid × stamp
-                // under two coprime moduli): plain stamp sums are multiset
-                // sums, and a prune of one stamped row plus a delayed edit
-                // carrying the SAME stamp to a different row leaves count
-                // and both sums unchanged while the mirror serves the old
-                // body (Codex round 10). Mirror-side rows whose live
-                // counterpart was pruned are tracked in edit_stamp_orphans
-                // and excluded, so a prune doesn't force the full per-row
-                // comparison on every quiet tick.
+                // Signature terms hash each stamp TOGETHER WITH its row's
+                // identity (`hg_digest(guid#rowid:stamp)` under two coprime
+                // moduli): plain stamp sums are multiset sums, and even the
+                // rowid × stamp products were bilinear — a prune of two
+                // stamped rows plus delayed edits carrying the SAME stamp
+                // to rows with the same rowid SUM left count and both sums
+                // unchanged while the mirror served the old bodies (Codex
+                // rounds 10 and 11). Live side restricts to ingest-eligible
+                // rows: a stamped DATELESS row can never have a mirror
+                // counterpart, and counting it scheduled a spurious repair
+                // every quiet tick (round 11 finding 8). Mirror-side rows
+                // whose live counterpart was pruned are tracked in
+                // edit_stamp_orphans and excluded, so a prune doesn't force
+                // the full per-row comparison on every quiet tick.
+                let liveStampTerm1 = RowDigest.term(
+                    RowDigest.stampInput(guid: "guid", rowid: "rowid", stamp: "stamp"),
+                    modulus: RowDigest.modulus1
+                )
+                let liveStampTerm2 = RowDigest.term(
+                    RowDigest.stampInput(guid: "guid", rowid: "rowid", stamp: "stamp"),
+                    modulus: RowDigest.modulus2
+                )
                 let liveSig = try Row.fetchOne(srcDB, sql: """
                     SELECT COUNT(*) AS n,
-                           COALESCE(SUM(((rowid % 1000000007) * (stamp % 1000000007)) % 1000000007), 0) AS s1,
-                           COALESCE(SUM(((rowid % 998244353) * (stamp % 998244353)) % 998244353), 0)  AS s2
+                           COALESCE(SUM(\(liveStampTerm1)), 0) AS s1,
+                           COALESCE(SUM(\(liveStampTerm2)), 0) AS s2
                     FROM (
-                        SELECT m.ROWID AS rowid, \(stampExpr) AS stamp
+                        SELECT m.ROWID AS rowid, m.guid AS guid, \(stampExpr) AS stamp
                         FROM message m
-                        WHERE m.ROWID <= \(last)
+                        WHERE m.ROWID <= \(last) AND m.date IS NOT NULL
                     ) WHERE stamp <> 0
                     """)
+                let mirrorStampTerm1 = RowDigest.term(
+                    RowDigest.stampInput(guid: "guid", rowid: "rowid", stamp: "edit_stamp"),
+                    modulus: RowDigest.modulus1
+                )
+                let mirrorStampTerm2 = RowDigest.term(
+                    RowDigest.stampInput(guid: "guid", rowid: "rowid", stamp: "edit_stamp"),
+                    modulus: RowDigest.modulus2
+                )
                 let mirrorSig = try store.dbQueue.read { db in
                     try Row.fetchOne(db, sql: """
                         SELECT COUNT(*) AS n,
-                               COALESCE(SUM(((rowid % 1000000007) * (edit_stamp % 1000000007)) % 1000000007), 0) AS s1,
-                               COALESCE(SUM(((rowid % 998244353) * (edit_stamp % 998244353)) % 998244353), 0)  AS s2
+                               COALESCE(SUM(\(mirrorStampTerm1)), 0) AS s1,
+                               COALESCE(SUM(\(mirrorStampTerm2)), 0) AS s2
                         FROM message_meta
                         WHERE edit_stamp <> 0 AND rowid <= \(last)
                           AND rowid NOT IN (SELECT rowid FROM edit_stamp_orphans)
                         """)
                 }
+                // Orphan markers whose row is LIVE again must re-ingest:
+                // the marker excludes the mirror row from the signature,
+                // and a restore that brings the row back UNSTAMPED is
+                // invisible to both sides — the marker then hid the
+                // restored body forever (Codex round 11 finding 5). The
+                // identity merge usually catches the restore first; this
+                // sweep closes the remaining paths. Orphan sets are tiny.
+                var resurrectedOrphans: [Int64] = []
+                let orphanIDs = try store.dbQueue.read { db in
+                    try Int64.fetchAll(db, sql: "SELECT rowid FROM edit_stamp_orphans")
+                }
+                var orphanIndex = 0
+                while orphanIndex < orphanIDs.count {
+                    let chunk = orphanIDs[orphanIndex ..< min(orphanIndex + 400, orphanIDs.count)]
+                    orphanIndex += 400
+                    let idList = chunk.map(String.init).joined(separator: ",")
+                    let live = try Int64.fetchAll(srcDB, sql: """
+                        SELECT ROWID FROM message
+                        WHERE ROWID IN (\(idList)) AND date IS NOT NULL
+                        """)
+                    resurrectedOrphans.append(contentsOf: live)
+                }
                 let signaturesAgree =
                     (liveSig?["n"] as Int64?) == (mirrorSig?["n"] as Int64?) &&
                     (liveSig?["s1"] as Int64?) == (mirrorSig?["s1"] as Int64?) &&
                     (liveSig?["s2"] as Int64?) == (mirrorSig?["s2"] as Int64?)
-                if signaturesAgree {
+                if signaturesAgree && resurrectedOrphans.isEmpty {
                     editIngestAdvanced = true
                 } else if windowsSteady {
                     // Mirror side: every stamped row's (rowid, stamp).
@@ -732,11 +848,12 @@ public enum IndexBuilder {
                         }
                         return out
                     }
-                    var mismatched: [Int64] = []
+                    var mismatched: [Int64] = resurrectedOrphans
                     let liveCursor = try Row.fetchCursor(srcDB, sql: """
                         SELECT m.ROWID AS rowid, \(stampExpr) AS stamp
                         FROM message m
                         WHERE m.ROWID <= \(last) AND \(stampExpr) <> 0
+                          AND m.date IS NOT NULL
                         ORDER BY m.ROWID ASC
                         """)
                     while let r = try liveCursor.next() {
@@ -770,7 +887,8 @@ public enum IndexBuilder {
                         scanIndex += 400
                         let idList = chunk.map(String.init).joined(separator: ",")
                         let liveExisting = Set(try Int64.fetchAll(srcDB, sql: """
-                            SELECT ROWID FROM message WHERE ROWID IN (\(idList))
+                            SELECT ROWID FROM message
+                            WHERE ROWID IN (\(idList)) AND date IS NOT NULL
                             """))
                         for id in chunk {
                             if liveExisting.contains(id) {
@@ -860,6 +978,165 @@ public enum IndexBuilder {
                 // snapshot as reconciled.
             } else {
                 editIngestAdvanced = true
+            }
+
+            // HOME-MEMBERSHIP signature: a membership-only re-home changes
+            // no ROWID, no GUID, no stamp and no body — nothing above sees
+            // it, the former chat's windows keep serving the moved text and
+            // the mirror keeps filtering it under the old chat (Codex round
+            // 11 finding 11). Both sides reduce multi-chat fanout the same
+            // way ingest does (MAX chat per message), hash `guid#rowid@chat`
+            // under two moduli, and on mismatch re-ingest exactly the moved
+            // rows with durable repair obligations for BOTH chats.
+            if last > 0 {
+                let homeTerm1 = RowDigest.term(
+                    RowDigest.homeInput(guid: "guid", rowid: "rowid", chat: "home"),
+                    modulus: RowDigest.modulus1
+                )
+                let homeTerm2 = RowDigest.term(
+                    RowDigest.homeInput(guid: "guid", rowid: "rowid", chat: "home"),
+                    modulus: RowDigest.modulus2
+                )
+                let liveHomeSig = try Row.fetchOne(srcDB, sql: """
+                    SELECT COUNT(*) AS n,
+                           COALESCE(SUM(\(homeTerm1)), 0) AS h1,
+                           COALESCE(SUM(\(homeTerm2)), 0) AS h2
+                    FROM (
+                        SELECT m.ROWID AS rowid, m.guid AS guid,
+                               MAX(cmj.chat_id) AS home
+                        FROM message m
+                        JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                        WHERE m.ROWID <= \(last) AND m.date IS NOT NULL
+                        GROUP BY m.ROWID
+                    )
+                    """)
+                let mirrorHomeTerm1 = RowDigest.term(
+                    RowDigest.homeInput(guid: "guid", rowid: "rowid", chat: "chat_id"),
+                    modulus: RowDigest.modulus1
+                )
+                let mirrorHomeTerm2 = RowDigest.term(
+                    RowDigest.homeInput(guid: "guid", rowid: "rowid", chat: "chat_id"),
+                    modulus: RowDigest.modulus2
+                )
+                let mirrorHomeSig = try store.dbQueue.read { db in
+                    try Row.fetchOne(db, sql: """
+                        SELECT COUNT(*) AS n,
+                               COALESCE(SUM(\(mirrorHomeTerm1)), 0) AS h1,
+                               COALESCE(SUM(\(mirrorHomeTerm2)), 0) AS h2
+                        FROM message_meta
+                        WHERE rowid <= \(last) AND chat_id IS NOT NULL
+                        """)
+                }
+                let homesAgree =
+                    (liveHomeSig?["n"] as Int64?) == (mirrorHomeSig?["n"] as Int64?) &&
+                    (liveHomeSig?["h1"] as Int64?) == (mirrorHomeSig?["h1"] as Int64?) &&
+                    (liveHomeSig?["h2"] as Int64?) == (mirrorHomeSig?["h2"] as Int64?)
+                if !homesAgree {
+                    // Exact per-row diff: mirror (rowid, chat) pairs merged
+                    // against the live reduced homes. Changed, gained or
+                    // lost homes all re-ingest; old AND new chats get
+                    // durable window-repair obligations BEFORE the body
+                    // writes, same crash contract as the stamp path.
+                    let mirrorHomes: [(rowid: Int64, chat: Int64)] = try store.dbQueue.read { db in
+                        var out: [(Int64, Int64)] = []
+                        let rows = try Row.fetchCursor(db, sql: """
+                            SELECT rowid, chat_id FROM message_meta
+                            WHERE rowid <= \(last) AND chat_id IS NOT NULL
+                            ORDER BY rowid ASC
+                            """)
+                        while let r = try rows.next() {
+                            out.append((r["rowid"], r["chat_id"]))
+                        }
+                        return out
+                    }
+                    var moved: [Int64] = []
+                    var movedChats: Set<Int64> = []
+                    var j = 0
+                    let liveHomes = try Row.fetchCursor(srcDB, sql: """
+                        SELECT m.ROWID AS rowid, MAX(cmj.chat_id) AS home
+                        FROM message m
+                        JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                        WHERE m.ROWID <= \(last) AND m.date IS NOT NULL
+                        GROUP BY m.ROWID
+                        ORDER BY m.ROWID ASC
+                        """)
+                    while let liveRow = try liveHomes.next() {
+                        let rowid: Int64 = liveRow["rowid"]
+                        let home: Int64? = liveRow["home"]
+                        while j < mirrorHomes.count, mirrorHomes[j].rowid < rowid {
+                            // Mirror-homed row with no live join left: its
+                            // membership vanished — re-ingest nulls it.
+                            moved.append(mirrorHomes[j].rowid)
+                            movedChats.insert(mirrorHomes[j].chat)
+                            j += 1
+                        }
+                        if j < mirrorHomes.count, mirrorHomes[j].rowid == rowid {
+                            if mirrorHomes[j].chat != home {
+                                moved.append(rowid)
+                                movedChats.insert(mirrorHomes[j].chat)
+                                if let home { movedChats.insert(home) }
+                            }
+                            j += 1
+                        } else {
+                            // Live joined row the mirror homes as NULL (or
+                            // lacks) — gained a membership.
+                            moved.append(rowid)
+                            if let home { movedChats.insert(home) }
+                        }
+                    }
+                    while j < mirrorHomes.count {
+                        moved.append(mirrorHomes[j].rowid)
+                        movedChats.insert(mirrorHomes[j].chat)
+                        j += 1
+                    }
+                    if !moved.isEmpty {
+                        try store.dbQueue.write { db in
+                            for chat in movedChats {
+                                try db.execute(
+                                    sql: "INSERT OR IGNORE INTO pending_window_repair(chat_id) VALUES (?)",
+                                    arguments: [chat]
+                                )
+                            }
+                        }
+                        editAffectedChats.formUnion(movedChats)
+                        var moveIndex = 0
+                        while moveIndex < moved.count {
+                            let chunk = moved[moveIndex ..< min(moveIndex + 400, moved.count)]
+                            moveIndex += 400
+                            let idList = chunk.map(String.init).joined(separator: ",")
+                            let moveCursor = try Row.fetchCursor(
+                                srcDB,
+                                sql: """
+                                SELECT
+                                    m.ROWID                    AS message_id,
+                                    m.guid                     AS guid,
+                                    m.text                     AS text,
+                                    m.attributedBody           AS attributedBody,
+                                    m.date                     AS date,
+                                    m.is_from_me               AS is_from_me,
+                                    m.handle_id                AS handle_id,
+                                    m.associated_message_type  AS associated_message_type,
+                                    \(balloonExpr)             AS balloon_bundle_id,
+                                    cmj.chat_id                AS chat_id,
+                                    \(hasAttachExpr)           AS has_attachment,
+                                    \(stampExpr)              AS edit_stamp
+                                FROM message m
+                                LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                                WHERE m.ROWID IN (\(idList))
+                                ORDER BY m.ROWID ASC
+                                """
+                            )
+                            var moveBatch: [PendingRow] = []
+                            while let row = try moveCursor.next() {
+                                guard let pr = PendingRow(from: row) else { continue }
+                                moveBatch.append(pr)
+                            }
+                            if !moveBatch.isEmpty {
+                                _ = try writeBatch(moveBatch, store: store)
+                            }
+                        }
+                    }
+                }
             }
 
             if liveMax <= last { return }
@@ -1161,6 +1438,7 @@ public enum IndexBuilder {
         var srcConfig = Configuration()
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)
+        srcConfig.prepareDatabase { db in RowDigest.register(db) }
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
@@ -1209,12 +1487,31 @@ public enum IndexBuilder {
                 }
                 return out
             }
-            var chats: Set<Int64> = []
+            // Reduce the batch's multi-chat fanout the same way writeBatch
+            // will (one row per message, MAX chat_id) BEFORE comparing —
+            // comparing raw join rows against the collapsed mirror value
+            // would schedule a phantom repair for every dual-homed row.
+            var newStamp: [Int64: Int64] = [:]
+            var newHome: [Int64: Int64] = [:]
             for pr in batch {
+                newStamp[pr.rowid] = pr.editStamp
+                let candidate = pr.chatID ?? Int64.min
+                newHome[pr.rowid] = max(newHome[pr.rowid] ?? Int64.min, candidate)
+            }
+            var chats: Set<Int64> = []
+            for (rowid, stamp) in newStamp {
                 // Rows the mirror has never seen belong to the tail
-                // rebuild, not an edit repair.
-                guard let old = prior[pr.rowid], old.stamp != pr.editStamp else { continue }
-                if let chat = pr.chatID { chats.insert(chat) }
+                // rebuild, not an edit repair. A HOME change with no stamp
+                // change is a repair obligation too: the hourly refresh
+                // re-snapshots the row under its new chat, and the former
+                // chat's windows kept serving the moved text while the
+                // stamp-only guard looked away (Codex round 11 finding 11).
+                let home: Int64? = (newHome[rowid] ?? Int64.min) == Int64.min
+                    ? nil : newHome[rowid]
+                guard let old = prior[rowid],
+                      old.stamp != stamp || old.chat != home
+                else { continue }
+                if let chat = home { chats.insert(chat) }
                 if let chat = old.chat { chats.insert(chat) }
             }
             guard !chats.isEmpty else { return }
@@ -1268,13 +1565,18 @@ public enum IndexBuilder {
             batch.reserveCapacity(batchSize)
             while let row = try cursor.next() {
                 guard let pr = PendingRow(from: row) else { continue }
-                batch.append(pr)
-                if batch.count >= batchSize {
+                // ROWID-boundary flush, like every other ingest loop: one
+                // message emits one row PER CHAT it joins, and writeBatch's
+                // max-chat collapse (and the repair diff above it) only see
+                // one batch — splitting a message's join rows across two
+                // batches would home it at whichever chunk came last.
+                if batch.count >= batchSize, batch.last?.rowid != pr.rowid {
                     try recordRepairObligations(batch)
                     let (n, _) = try writeBatch(batch, store: store)
                     refreshed += n
                     batch.removeAll(keepingCapacity: true)
                 }
+                batch.append(pr)
             }
             if !batch.isEmpty {
                 try recordRepairObligations(batch)
@@ -1394,6 +1696,7 @@ public enum IndexBuilder {
         var srcConfig = Configuration()
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)
+        srcConfig.prepareDatabase { db in RowDigest.register(db) }
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
@@ -1521,9 +1824,9 @@ public enum IndexBuilder {
                 """,
                 arguments: [lastIndexed]
             )
-            // Collapse multi-join fanout exactly like a build: the LAST
-            // join row per message ROWID is what writeBatch's
-            // INSERT OR REPLACE leaves behind.
+            // Collapse multi-join fanout exactly like a build: writeBatch
+            // keeps ONE meta row per message, homed at its MAX chat_id
+            // (deterministic — join-scan order is not).
             var current: PendingRow?
             var chunk: [PendingRow] = []
             chunk.reserveCapacity(512)
@@ -1537,8 +1840,15 @@ public enum IndexBuilder {
             }
             while let row = try cursor.next() {
                 guard let pr = PendingRow(from: row) else { continue }
-                if let held = current, held.rowid != pr.rowid {
-                    try emit(held)
+                if let held = current {
+                    if held.rowid != pr.rowid {
+                        try emit(held)
+                    } else if (pr.chatID ?? Int64.min) <= (held.chatID ?? Int64.min) {
+                        // Same message, lower-or-equal chat: the build kept
+                        // the max-chat join row; skip this one.
+                        if diverged { break }
+                        continue
+                    }
                 }
                 current = pr
                 if diverged { break }
@@ -1572,6 +1882,22 @@ public enum IndexBuilder {
     ) throws -> (count: Int64, maxROWID: Int64) {
         var count: Int64 = 0
         var maxROWID: Int64 = 0
+        // Collapse multi-chat fanout DETERMINISTICALLY: one meta row per
+        // message, homed at its MAX chat_id. "Last join row in cursor
+        // order" depended on the source's join-scan order, so the live
+        // home-membership signature (which must reduce the same way) could
+        // disagree with a correct mirror and loop re-ingesting it.
+        var collapsed: [PendingRow] = []
+        collapsed.reserveCapacity(rows.count)
+        for r in rows {
+            if let held = collapsed.last, held.rowid == r.rowid {
+                if (r.chatID ?? Int64.min) > (held.chatID ?? Int64.min) {
+                    collapsed[collapsed.count - 1] = r
+                }
+            } else {
+                collapsed.append(r)
+            }
+        }
         try store.dbQueue.write { db in
             let ftsStmt = try db.makeStatement(
                 sql: "INSERT OR REPLACE INTO messages_fts(rowid, body) VALUES(?, ?)"
@@ -1584,7 +1910,7 @@ public enum IndexBuilder {
                 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """)
 
-            for r in rows {
+            for r in collapsed {
                 try ftsStmt.execute(arguments: [r.rowid, r.body])
                 try metaStmt.execute(arguments: [
                     r.rowid, r.guid, r.date, r.isFromMe, r.chatID,

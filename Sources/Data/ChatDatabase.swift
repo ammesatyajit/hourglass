@@ -112,6 +112,10 @@ public final class ChatDatabase: @unchecked Sendable {
         // implicit transactions try to create journal/shm/wal files we
         // don't have permission to.
         config.busyMode = .timeout(2.0)
+        // The row-digest SQL function backs every continuity signature the
+        // search path computes on this connection (interval checksums, FTS
+        // gate parity) — registering is read-only and per-connection.
+        config.prepareDatabase { db in RowDigest.register(db) }
 
         let dbQueue: DatabaseQueue
         do {

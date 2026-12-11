@@ -484,6 +484,20 @@ public struct FTSSearcher: Sendable {
                         mirrorTrusted = false
                         return .commit
                     }
+                    // Whole-mirror edit-stamp parity, same snapshot: the
+                    // per-row clause below only keeps stale bodies from
+                    // being served — an edit that makes a row NEWLY match
+                    // has no mirror FTS text to find, so a ready mirror
+                    // returned zero while the source held the match (Codex
+                    // round 11 finding 16). Lagging the live max stamp
+                    // means this query must come from the source.
+                    guard try store.attachedEditStampCurrent(
+                        db,
+                        liveStampExpr: IndexBuilder.editStampExpr(chatDB.editStampColumns)
+                    ) else {
+                        mirrorTrusted = false
+                        return .commit
+                    }
                     func fetchPass(_ cap: Int?) throws -> [Row] {
                         var passSQL = selectSQL
                         var passArgs = args
@@ -724,6 +738,16 @@ public struct FTSSearcher: Sendable {
                     guard try IndexStore.verifyAttachedSourceIdentity(
                         db, handleIdentity: handleIdentity,
                         handleChangeCounter: handleCounter
+                    ) else {
+                        count = nil
+                        return .commit
+                    }
+                    // Same whole-mirror edit-stamp parity as `search`: an
+                    // edit the mirror has not re-ingested can change the
+                    // true count (a newly matching row has no mirror text).
+                    guard try store.attachedEditStampCurrent(
+                        db,
+                        liveStampExpr: IndexBuilder.editStampExpr(chatDB.editStampColumns)
                     ) else {
                         count = nil
                         return .commit

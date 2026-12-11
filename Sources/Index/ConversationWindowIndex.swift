@@ -551,7 +551,17 @@ enum ConversationWindowIndexer {
         encoder: (any SemanticTextEncoding)?,
         deleteExisting: Bool
     ) throws -> Int64 {
-        let messages: [SourceMessage] = try store.dbQueue.read { db in
+        // ONE write transaction covers the mirror read AND the window
+        // write. Reading in a separate transaction let a second mirror
+        // writer (hourly refresh through its own store handle) commit a
+        // NEWER body and finish ITS repair between this function's read and
+        // write — the stale read then published windows carrying the old
+        // text over the newer repair, with the pending table empty (Codex
+        // round 11 finding 10). Inside one write transaction the read is
+        // serialized against every other writer, so the published windows
+        // always reflect the mirror state the transaction committed over.
+        var windowCount: Int64 = 0
+        try store.dbQueue.write { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT m.rowid AS rowid, f.body AS body, m.date AS date,
                        m.is_from_me AS is_from_me, m.handle_id AS handle_id
@@ -560,7 +570,7 @@ enum ConversationWindowIndexer {
                 WHERE m.chat_id = ? AND m.associated_message_type = 0
                 ORDER BY m.date ASC, m.rowid ASC
             """, arguments: [chatID])
-            return rows.compactMap { row in
+            let messages: [SourceMessage] = rows.compactMap { row in
                 guard let rowid: Int64 = row["rowid"],
                       let date: Int64 = row["date"] else { return nil }
                 return SourceMessage(
@@ -571,9 +581,8 @@ enum ConversationWindowIndexer {
                     handleID: row["handle_id"]
                 )
             }
-        }
-        let windows = makeWindows(from: messages)
-        try store.dbQueue.write { db in
+            let windows = makeWindows(from: messages)
+            windowCount = Int64(windows.count)
             try IndexStore.bumpWindowGeneration(db: db)
             // Retire this chat's durable repair obligation IN the rebuild's
             // own transaction: committed windows and a still-pending
@@ -629,7 +638,7 @@ enum ConversationWindowIndexer {
                 }
             }
         }
-        return Int64(windows.count)
+        return windowCount
     }
 
     /// Rebuild the suffix affected by newly appended rows so that incremental
@@ -772,9 +781,17 @@ enum ConversationWindowIndexer {
         // windowing this suffix reproduces precisely the clean build's
         // windows from that slot onward (later sessions included); slots
         // before it keep their rows, ids, and backfilled embeddings.
-        let source = try loadSourceMessages(
-            store: store,
-            sql: """
+        //
+        // Read INSIDE the write transaction, like `rebuildChat`: a body
+        // read in an earlier transaction can predate a concurrent writer's
+        // newer commit, and this write would then publish windows carrying
+        // the older text over that writer's finished repair (Codex round 11
+        // finding 10). The boundary walk above is structural (dates/rowids
+        // only, which body re-ingests never change); the TEXT must be
+        // current at commit time.
+        var windowCount: Int64 = 0
+        try store.dbQueue.write { db in
+            let sourceRows = try Row.fetchAll(db, sql: """
                 SELECT m.rowid AS rowid, f.body AS body, m.date AS date,
                        m.is_from_me AS is_from_me, m.handle_id AS handle_id
                 FROM message_meta m
@@ -782,12 +799,20 @@ enum ConversationWindowIndexer {
                 WHERE m.associated_message_type = 0 AND m.chat_id = ?
                   AND (m.date, m.rowid) >= (?, ?)
                 ORDER BY m.date ASC, m.rowid ASC
-            """,
-            arguments: [chatID, affectedFrom.date, affectedFrom.rowid]
-        )
-        let windows = makeWindows(from: source)
-
-        try store.dbQueue.write { db in
+            """, arguments: [chatID, affectedFrom.date, affectedFrom.rowid])
+            let source: [SourceMessage] = sourceRows.compactMap { row in
+                guard let rowid: Int64 = row["rowid"],
+                      let date: Int64 = row["date"] else { return nil }
+                return SourceMessage(
+                    rowid: rowid,
+                    body: (row["body"] as String?) ?? "",
+                    date: date,
+                    isFromMe: ((row["is_from_me"] as Int?) ?? 0) == 1,
+                    handleID: row["handle_id"]
+                )
+            }
+            let windows = makeWindows(from: source)
+            windowCount = Int64(windows.count)
             // A window needs replacing exactly when its first member sits at
             // or after the earliest affected slot (its slot's membership
             // changed, or it belongs to a later session the new rows touch
@@ -828,7 +853,7 @@ enum ConversationWindowIndexer {
             )
             try insert(windows: windows, chatID: chatID, db: db, encoder: encoder)
         }
-        return Int64(windows.count)
+        return windowCount
     }
 
     /// Date/rowid pair in the raw keyset order shared by every build path.
@@ -1271,6 +1296,7 @@ enum ConversationWindowIndex {
                 JOIN conversation_window w ON w.id = window_fts.rowid
                 WHERE window_fts MATCH ?
                   AND length(window_fts.body) <= ?
+                  AND w.chat_id NOT IN (SELECT chat_id FROM pending_window_repair)
                   \(scopeSQL)
                 ORDER BY rank ASC
                 LIMIT ?
@@ -1348,6 +1374,7 @@ enum ConversationWindowIndex {
                 FROM conversation_window w
                 \(senderJoin)
                 WHERE w.embedding_hash IS NOT NULL
+                  AND w.chat_id NOT IN (SELECT chat_id FROM pending_window_repair)
                   \(scopeSQL)
             """, arguments: StatementArguments(queryArgs))
             while let row = try cursor.next() {
@@ -1522,6 +1549,14 @@ enum ConversationWindowIndex {
             // between ranking and this read can hand the same window ID to
             // a different conversation, and ID reuse must yield NOTHING,
             // not another chat's members (Codex round 7).
+            // `pending_window_repair` exclusion in the CAPTURE read too: a
+            // process that died between a body commit and the window
+            // rebuild leaves window text from one body version and member
+            // stamps from another — both "current" to every per-field
+            // check, and a search then served the replacement body for the
+            // old text's query (Codex round 11 finding 9). An obligated
+            // chat's windows are unservable until its repair retires the
+            // obligation in the rebuild transaction.
             let rows = try Row.fetchAll(db, sql: """
                 SELECT wm.window_id      AS window_id,
                        wm.message_rowid  AS message_rowid,
@@ -1537,6 +1572,7 @@ enum ConversationWindowIndex {
                 JOIN conversation_window w ON w.id = wm.window_id
                 LEFT JOIN message_meta meta ON meta.rowid = wm.message_rowid
                 WHERE wm.window_id IN (\(placeholders))
+                  AND w.chat_id NOT IN (SELECT chat_id FROM pending_window_repair)
                 ORDER BY wm.window_id, wm.ordinal
             """, arguments: StatementArguments(selected.map(\.id)))
             var output: [Int64: [ConversationWindowMember]] = [:]

@@ -2020,7 +2020,12 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         }
         let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
         _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
-        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+        // Marker in the UNPRUNED chat: pruning chat 1's rows now repairs
+        // chat 1's windows (round 11 finding 11 — retained prunes kept
+        // nominating), so chat 1's embeddings legitimately reset. A full
+        // rebuild would wipe chat 2's marker too; a targeted repair must
+        // not.
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 2)
 
         try source.write { db in
             try db.execute(sql: "DELETE FROM message WHERE ROWID <= 4")
@@ -2031,7 +2036,16 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             "pruning the oldest rows must not read as replacement"
         )
         XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
-        XCTAssertEqual(try embedding(store: store, windowID: markerID), marker)
+        XCTAssertEqual(
+            try embedding(store: store, windowID: markerID), marker,
+            "a prune repairs only the pruned rows' chat — never a full rebuild"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta WHERE rowid <= 4")
+            }, 0,
+            "pruned rows leave the mirror so windows cannot resurrect their text"
+        )
 
         // Growth after pruning still takes the incremental path.
         try appendSourceRow(
@@ -2039,7 +2053,6 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             minuteOffset: 4, isFromMe: false, handleID: 202
         )
         XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
-        XCTAssertEqual(try embedding(store: store, windowID: markerID), marker)
     }
 
     /// Codex round-2 P1: a crash between a legacy build's batch commit and
@@ -2234,6 +2247,16 @@ final class ConversationWindowRetrievalTests: XCTestCase {
                 handleID: index.isMultiple(of: 2) ? nil : 101
             )
         }
+        // A second chat the prune never touches — its planted embedding
+        // distinguishes a targeted repair (chat 1 only) from a spurious
+        // full rebuild (everything wiped).
+        for index in 0..<4 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 13), chatID: 2,
+                body: "beta turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 202
+            )
+        }
         // Row 5: carries a GUID but no date — the builder skips it.
         try source.write { db in
             try db.execute(sql: """
@@ -2243,8 +2266,8 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         }
         let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
         _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
-        XCTAssertEqual(try store.indexedRowCount(), 11, "the dateless row is never mirrored")
-        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 1)
+        XCTAssertEqual(try store.indexedRowCount(), 15, "the dateless row is never mirrored")
+        let (markerID, marker) = try plantMarkerEmbedding(store: store, chatID: 2)
 
         // Retention prunes rows 1–4; the source's lowest GUID-bearing row
         // is now the dateless one. The probe must walk past it.
@@ -2259,7 +2282,7 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
         XCTAssertEqual(
             try embedding(store: store, windowID: markerID), marker,
-            "no spurious rebuild may be triggered by probe/ingest eligibility skew"
+            "no spurious FULL rebuild may be triggered by probe/ingest eligibility skew"
         )
     }
 
@@ -3291,12 +3314,21 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             let searcher = FTSSearcher(store: store, chatDB: chatDB, contacts: contacts)
             let beforeReingest = try searcher.search(phrase: "alpha")
             XCTAssertFalse(
-                beforeReingest.contains { $0.message.body.contains("alpha turn 3") },
-                "neither the stale mirror body nor any version of the edited row may serve before re-ingest"
+                beforeReingest.contains { $0.message.body == "alpha turn 3" },
+                "the stale pre-edit mirror body may never serve"
+            )
+            // Round 12: the whole-mirror stamp gate sees the live maximum
+            // stamp ahead of the ingest watermark and routes the ENTIRE
+            // query to the source — which serves the edited body
+            // immediately instead of hiding the row until re-ingest
+            // (Codex round 11 finding 16).
+            XCTAssertTrue(
+                beforeReingest.contains { $0.message.body == "alpha turn 3 but better" },
+                "the source fallback serves the edit before the mirror re-ingests"
             )
             XCTAssertEqual(
-                beforeReingest.count, 5,
-                "the other five rows keep serving from the mirror"
+                beforeReingest.count, 6,
+                "all six rows serve — from the source, not the lagging mirror"
             )
 
             // Catch-up re-ingests by STAMP (no new ROWIDs anywhere) — the
@@ -4121,14 +4153,22 @@ final class ConversationWindowRetrievalTests: XCTestCase {
                 sql: "INSERT OR IGNORE INTO pending_window_repair(chat_id) VALUES (1)"
             )
         }
-        // Sanity: the staleness is real before the catch-up.
+        // The staged (crashed) state must be UNSERVABLE, not merely stale:
+        // the window text is from one body version and the member stamp
+        // from another, so every per-field check reads current while a
+        // "zugzwang" query would serve the replacement body (Codex round
+        // 11 finding 9). The pending obligation excludes the chat from
+        // nomination until its repair retires.
         let staleBefore = try ConversationWindowIndex.search(
             semanticQuery: "zugzwang",
             scope: ConversationWindowSearchScope(),
             store: store,
             encoder: TestEncoder()
         )
-        XCTAssertFalse(staleBefore.hits.isEmpty, "staged state: window_fts still stale")
+        XCTAssertTrue(
+            staleBefore.hits.isEmpty,
+            "an obligated chat's windows must not serve before the repair"
+        )
 
         // "Fresh process": a normal catch-up with agreeing signatures.
         XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
@@ -4322,10 +4362,13 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         )
     }
 
-    /// Codex round 10 F12 (P3): a pruned stamped row re-ran the full
-    /// stamped-row reconciliation on every quiet tick. The orphan record
-    /// must absorb it after one pass — and clear if the row returns.
-    func testAPrunedStampedRowReconcilesOnceAndIsRememberedAsAnOrphan() throws {
+    /// Codex round 10 F12 (P3) / round 11 F11: a pruned stamped row used
+    /// to stay in the mirror behind an orphan marker — windows rebuilt
+    /// from the mirror then kept nominating its text. Round 12: the
+    /// identity merge DELETES pruned rows (fts + meta) in the same pass
+    /// and schedules the chat's window repair; later ticks stay quiet
+    /// with nothing to re-enumerate and no marker to maintain.
+    func testAPrunedStampedRowIsDeletedFromTheMirrorInOnePass() throws {
         let (directory, sourceURL) = try makeSourceDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -4358,17 +4401,585 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
         XCTAssertEqual(
             try store.dbQueue.read { db in
-                try Int64.fetchAll(db, sql: "SELECT rowid FROM edit_stamp_orphans")
-            }, [2],
-            "one reconciliation records the orphan durably"
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta WHERE rowid = 2")
+            }, 0,
+            "the pruned row leaves the mirror in the same pass"
         )
-        // Quiet tick: the signature (orphan excluded) agrees again.
-        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM edit_stamp_orphans")
+            }, 0,
+            "no marker to maintain — the row is simply gone"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_window_repair")
+            }, 0,
+            "the chat's window repair retired inside the same pass"
+        )
+        // Quiet ticks: nothing left to reconcile or re-enumerate.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
         XCTAssertEqual(
             try store.dbQueue.read { db in
                 try Int64.fetchOne(db, sql: "SELECT edit_stamp FROM message_meta WHERE rowid = 5")
             }, 84_000_000_000,
             "the surviving stamped row keeps serving through quiet ticks"
+        )
+    }
+
+    // MARK: - Codex round 12: hash-digest signatures and serving gates
+
+    /// Codex round 11 finding 1: every fixed arithmetic signature over
+    /// rowids is a polynomial, and polynomials have Prouhet–Tarry–Escott
+    /// collision families. The canonical fixture: stamps leave rows
+    /// {2, 5} and appear on rows {3, 4} carrying the SAME stamp value —
+    /// equal stamped-row count, equal plain stamp sum, and equal
+    /// rowid-weighted (bilinear) sum, since 2 + 5 = 3 + 4. The FNV
+    /// digest signature hashes each stamp WITH its row identity, so the
+    /// redistribution must be caught and all four rows re-ingested.
+    func testStampRedistributionAcrossARowidCollisionFamilyIsCaught() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // Act one: rows 2 and 5 are edited (same stamp) and re-ingested.
+        let stamp: Int64 = 42_000_000_000
+        try editMessageBody(source, rowID: 2, text: "edited two", stamp: stamp)
+        try editMessageBody(source, rowID: 5, text: "edited five", stamp: stamp)
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int64.fetchOne(db, sql: "SELECT edit_stamp FROM message_meta WHERE rowid = 2")
+            }, stamp
+        )
+
+        // Act two: the collision family. Stamps vanish from {2, 5} (bodies
+        // restored) and appear on {3, 4} with the same value and new
+        // bodies. Count, plain sum, and rowid-weighted sum all cancel.
+        try source.write { db in
+            try db.execute(
+                sql: "UPDATE message SET text = 'alpha turn 1', date_edited = 0 WHERE ROWID = 2"
+            )
+            try db.execute(
+                sql: "UPDATE message SET text = 'alpha turn 4', date_edited = 0 WHERE ROWID = 5"
+            )
+            try db.execute(
+                sql: "UPDATE message SET text = 'sneaky three', date_edited = ? WHERE ROWID = 3",
+                arguments: [stamp]
+            )
+            try db.execute(
+                sql: "UPDATE message SET text = 'sneaky four', date_edited = ? WHERE ROWID = 4",
+                arguments: [stamp]
+            )
+        }
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let searcher = FTSSearcher(store: store, chatDB: chatDB, contacts: contacts)
+        let sneaky = try searcher.search(phrase: "sneaky")
+        XCTAssertEqual(
+            Set(sneaky.map(\.message.body)), ["sneaky three", "sneaky four"],
+            "the redistributed stamps' new bodies must serve"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int64.fetchOne(db, sql: "SELECT edit_stamp FROM message_meta WHERE rowid = 2")
+            }, 0,
+            "the vanished stamp resets on re-ingest"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int64.fetchOne(db, sql: "SELECT edit_stamp FROM message_meta WHERE rowid = 4")
+            }, stamp,
+            "the arrived stamp records on re-ingest"
+        )
+        // Quiet tick afterwards: signatures agree again.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+    }
+
+    /// Codex round 11 findings 2 and 13: the old GUID digest summed
+    /// per-character values, so swapping two ANAGRAM guids between rows
+    /// left every character-sum signature unchanged — a fork restored
+    /// over the same rowids served the wrong message bodies under the
+    /// wrong identities. The FNV digest hashes the ordered bytes of
+    /// guid#rowid; the swap must force the identity merge, which sees a
+    /// different GUID at a mirrored rowid and rebuilds.
+    func testAnagramGUIDSwapAtFixedRowidsForcesARebuild() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<6 {
+            let guid: String?
+            switch index {
+            case 2: guid = "guid-ab"
+            case 3: guid = "guid-ba"
+            default: guid = nil
+            }
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101, guid: guid
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // The swap: same rowids, same character multiset, same count,
+        // same sequence — invisible to every character-sum signature.
+        try source.write { db in
+            try db.execute(sql: "UPDATE message SET guid = 'guid-ba' WHERE ROWID = 3")
+            try db.execute(sql: "UPDATE message SET guid = 'guid-ab' WHERE ROWID = 4")
+        }
+        XCTAssertEqual(
+            try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6,
+            "a different GUID at a mirrored rowid is a provenance violation — full rebuild"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try String.fetchOne(db, sql: "SELECT guid FROM message_meta WHERE rowid = 3")
+            }, "guid-ba",
+            "the rebuilt mirror carries the live identities"
+        )
+    }
+
+    /// Codex round 11 finding 4: when the stamped identity sums were
+    /// MISSING (a build that died between its checkpointed batches and
+    /// the end-of-pass stamping), catch-up skipped the identity check
+    /// entirely and BLESSED whatever the mirror held. Missing sums must
+    /// force the exact merge instead.
+    func testMissingIdentitySumsNeverBlessTheMirror() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<5 {
+            let guid: String?
+            switch index {
+            case 1: guid = "guid-ab"
+            case 2: guid = "guid-ba"
+            default: guid = nil
+            }
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101, guid: guid
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // The crash artifact: identity sums never stamped.
+        try store.dbQueue.write { db in
+            try db.execute(sql: """
+                DELETE FROM index_state
+                WHERE key IN ('source_rowid_sum', 'source_rowid_sq_sum', 'source_rowid_sq2_sum')
+            """)
+        }
+        store.invalidateSourceVerification()
+        // And a divergence the skipped check used to wave through.
+        try source.write { db in
+            try db.execute(sql: "UPDATE message SET guid = 'guid-ba' WHERE ROWID = 2")
+            try db.execute(sql: "UPDATE message SET guid = 'guid-ab' WHERE ROWID = 3")
+        }
+        XCTAssertEqual(
+            try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 5,
+            "missing sums force the merge; the merge sees the fork and rebuilds"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try String.fetchOne(db, sql: "SELECT guid FROM message_meta WHERE rowid = 2")
+            }, "guid-ba"
+        )
+    }
+
+    /// Codex round 11 finding 5: an orphan marker excludes its mirror row
+    /// from the stamp signature — so a restore that brought the row back
+    /// UNSTAMPED was invisible to both signature sides, and the marker
+    /// hid the restored body forever (the serve-path parity clause kept
+    /// dropping it). The resurrection sweep must re-ingest any orphan
+    /// whose rowid is live-and-dated again and clear the marker.
+    func testAStaleOrphanMarkerOnALiveRowIsSweptAndReIngested() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<3 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // Two edits land and re-ingest; the mirror stamps rows 2 and 3.
+        try editMessageBody(source, rowID: 2, text: "edited two", stamp: 42_000_000_000)
+        try editMessageBody(source, rowID: 3, text: "edited three", stamp: 84_000_000_000)
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+
+        // The crash artifact + the restore: a stale orphan marker sits on
+        // row 2 while the live row is back, dated, UNSTAMPED, with a
+        // restored body. Marker excludes row 2 from the mirror signature;
+        // the live signature never contained an unstamped row — both
+        // sides agree, and only the sweep can see the resurrection.
+        try source.write { db in
+            try db.execute(
+                sql: "UPDATE message SET text = 'restored two', date_edited = 0 WHERE ROWID = 2"
+            )
+        }
+        try store.dbQueue.write { db in
+            try db.execute(sql: "INSERT INTO edit_stamp_orphans(rowid) VALUES (2)")
+        }
+        store.invalidateSourceVerification()
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let searcher = FTSSearcher(store: store, chatDB: chatDB, contacts: contacts)
+        // The finding's symptom, held still: parity drops the row.
+        XCTAssertTrue(
+            try searcher.search(phrase: "restored").isEmpty,
+            "pre-sweep, the marker + parity clause hide the restored body"
+        )
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM edit_stamp_orphans")
+            }, 0,
+            "the sweep clears the stale marker"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int64.fetchOne(db, sql: "SELECT edit_stamp FROM message_meta WHERE rowid = 2")
+            }, 0
+        )
+        let healed = try searcher.search(phrase: "restored")
+        XCTAssertEqual(
+            healed.map(\.message.body), ["restored two"],
+            "the restored body serves after the sweep re-ingests it"
+        )
+    }
+
+    /// A dateless row is never mirrored — but Messages CAN fill a date in
+    /// later (delayed delivery metadata). The row then becomes
+    /// ingest-eligible BELOW the checkpoint, where the tail cursor never
+    /// looks. The identity sums (restricted to dated rows, so they track
+    /// eligibility itself) must flip, and the merge must notice the
+    /// mirror is missing an eligible row.
+    func testADatelessRowTurningDatedIsCaughtByTheIdentityMerge() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for rowID in [Int64(1), 2] {
+            try appendSourceRow(
+                source, rowID: rowID, chatID: 1,
+                body: "alpha turn \(rowID)", minuteOffset: Int(rowID),
+                isFromMe: false, handleID: 101
+            )
+        }
+        try source.write { db in
+            try db.execute(sql: """
+                INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id, associated_message_type)
+                VALUES (3, 'message-3', 'phantom cactus story', NULL, 0, 101, 0)
+            """)
+            try db.execute(
+                sql: "INSERT INTO chat_message_join(chat_id, message_id) VALUES (1, 3)"
+            )
+        }
+        for rowID in [Int64(4), 5] {
+            try appendSourceRow(
+                source, rowID: rowID, chatID: 1,
+                body: "alpha turn \(rowID)", minuteOffset: Int(rowID),
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 4, "the dateless row is not mirrored")
+
+        try source.write { db in
+            try db.execute(
+                sql: "UPDATE message SET date = ? WHERE ROWID = 3",
+                arguments: [MessageDate.nanosecondsSinceMacEpoch(
+                    from: Date(timeIntervalSince1970: 1_700_000_150)
+                )]
+            )
+        }
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.indexedRowCount(), 5,
+            "the newly dated row must join the mirror"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta WHERE rowid = 3")
+            }, 1
+        )
+    }
+
+    /// Codex round 11 finding 8: the live stamp signature used to count a
+    /// stamped DATELESS row, which can never have a mirror counterpart —
+    /// a permanent mismatch that re-ran the detailed reconciliation and
+    /// scheduled a window repair on EVERY quiet tick. The live side now
+    /// mirrors ingest eligibility; such a row must stay silent.
+    func testAStampedDatelessRowStaysQuietAcrossTicks() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for rowID in [Int64(1), 2] {
+            try appendSourceRow(
+                source, rowID: rowID, chatID: 1,
+                body: "alpha turn \(rowID)", minuteOffset: Int(rowID),
+                isFromMe: false, handleID: 101
+            )
+        }
+        try source.write { db in
+            try db.execute(sql: """
+                INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id,
+                                    associated_message_type, date_edited)
+                VALUES (3, 'message-3', 'dateless but stamped', NULL, 0, 101, 0, 42000000000)
+            """)
+        }
+        for rowID in [Int64(4), 5] {
+            try appendSourceRow(
+                source, rowID: rowID, chatID: 1,
+                body: "alpha turn \(rowID)", minuteOffset: Int(rowID),
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        for _ in 0..<2 {
+            XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+            XCTAssertEqual(
+                try store.dbQueue.read { db in
+                    try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_window_repair")
+                }, 0,
+                "a stamped dateless row must not schedule repairs on quiet ticks"
+            )
+            XCTAssertEqual(
+                try store.dbQueue.read { db in
+                    try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM edit_stamp_orphans")
+                }, 0,
+                "nor may it accrete orphan markers"
+            )
+        }
+    }
+
+    /// Codex round 11 finding 11: windows are REBUILT from the mirror, so
+    /// a retention prune that left its mirror row in place kept the
+    /// pruned text nominable forever. The merge now deletes pruned rows
+    /// and repairs their chats' windows in the same pass — the text must
+    /// stop nominating immediately after catch-up.
+    func testAPrunedRowStopsNominatingItsWindow() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try appendSourceRow(
+            source, rowID: 1, chatID: 1,
+            body: "camping forest trip soon", minuteOffset: 0,
+            isFromMe: false, handleID: 101
+        )
+        try appendSourceRow(
+            source, rowID: 2, chatID: 1,
+            body: "pack the stove", minuteOffset: 1,
+            isFromMe: true, handleID: nil
+        )
+        try appendSourceRow(
+            source, rowID: 3, chatID: 2,
+            body: "beta filler note", minuteOffset: 0,
+            isFromMe: false, handleID: 202
+        )
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        let before = try ConversationWindowIndex.search(
+            semanticQuery: "camping forest",
+            scope: ConversationWindowSearchScope(),
+            store: store, encoder: TestEncoder()
+        )
+        XCTAssertFalse(before.hits.isEmpty, "sanity: the text nominates pre-prune")
+
+        try source.write { db in
+            try db.execute(sql: "DELETE FROM message WHERE ROWID = 1")
+            try db.execute(sql: "DELETE FROM chat_message_join WHERE message_id = 1")
+        }
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+
+        let after = try ConversationWindowIndex.search(
+            semanticQuery: "camping forest",
+            scope: ConversationWindowSearchScope(),
+            store: store, encoder: TestEncoder()
+        )
+        XCTAssertTrue(
+            after.hits.isEmpty,
+            "pruned text must stop nominating as soon as catch-up completes"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_window_repair")
+            }, 0,
+            "the repair retires inside the same pass"
+        )
+    }
+
+    /// Codex round 11 finding 11, membership half: a chat_message_join
+    /// move with NO body edit and NO stamp was invisible to every
+    /// signature — the mirror kept the old home, chat-scoped search
+    /// filtered against stale membership, and the old chat's windows
+    /// kept nominating the departed text. The home signature
+    /// (hg_digest(guid#rowid@chat)) must catch the bare move; fanout
+    /// collapses to MAX(chat_id) deterministically so dual-homed rows
+    /// don't flap between ticks.
+    func testABareReHomeMovesTheMirrorHomeAndItsWindows() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try appendSourceRow(
+            source, rowID: 1, chatID: 1,
+            body: "camping forest trip soon", minuteOffset: 0,
+            isFromMe: false, handleID: 101
+        )
+        try appendSourceRow(
+            source, rowID: 2, chatID: 1,
+            body: "pack the stove", minuteOffset: 1,
+            isFromMe: true, handleID: nil
+        )
+        try appendSourceRow(
+            source, rowID: 3, chatID: 2,
+            body: "beta filler note", minuteOffset: 0,
+            isFromMe: false, handleID: 202
+        )
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // The bare move: no edit, no stamp, no new rows.
+        try source.write { db in
+            try db.execute(sql: "UPDATE chat_message_join SET chat_id = 2 WHERE message_id = 1")
+        }
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int64.fetchOne(db, sql: "SELECT chat_id FROM message_meta WHERE rowid = 1")
+            }, 2,
+            "the mirror home follows the bare membership move"
+        )
+        let formerChat = try ConversationWindowIndex.search(
+            semanticQuery: "camping forest",
+            scope: ConversationWindowSearchScope(chatIDs: [1]),
+            store: store, encoder: TestEncoder()
+        )
+        XCTAssertTrue(
+            formerChat.hits.isEmpty,
+            "the former chat may not keep nominating by the departed text"
+        )
+        let newChat = try ConversationWindowIndex.search(
+            semanticQuery: "camping forest",
+            scope: ConversationWindowSearchScope(chatIDs: [2]),
+            store: store, encoder: TestEncoder()
+        )
+        XCTAssertFalse(
+            newChat.hits.isEmpty,
+            "the new chat must nominate the arrived text"
+        )
+
+        // Dual-homed fanout: row 2 joins chat 2 WITHOUT leaving chat 1.
+        // The deterministic MAX collapse re-homes it once, then stays
+        // quiet — the old order-dependent last-join flapped between ticks.
+        try source.write { db in
+            try db.execute(sql: "INSERT INTO chat_message_join(chat_id, message_id) VALUES (2, 2)")
+        }
+        _ = try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int64.fetchOne(db, sql: "SELECT chat_id FROM message_meta WHERE rowid = 2")
+            }, 2,
+            "fanout collapses to MAX(chat_id)"
+        )
+        XCTAssertEqual(
+            try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0,
+            "the collapse is deterministic — no flapping on the next tick"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_window_repair")
+            }, 0
+        )
+    }
+
+    /// Codex round 11 finding 12: hybrid materialization dropped only the
+    /// INDIVIDUAL member whose verification failed — the window still
+    /// served, misattributing its remaining members to a context the
+    /// query matched through departed text. A window with ANY failed
+    /// member must drop whole.
+    func testHybridDropsTheWholeWindowWhenAnyMemberFailsVerification() async throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        try appendSourceRow(
+            source, rowID: 1, chatID: 1,
+            body: "camping forest trip soon", minuteOffset: 0,
+            isFromMe: false, handleID: 101
+        )
+        try appendSourceRow(
+            source, rowID: 2, chatID: 1,
+            body: "pack the stove", minuteOffset: 1,
+            isFromMe: true, handleID: nil
+        )
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // The nominating member is rewritten live; the mirror has not
+        // caught up. Its own materialization fails — and the sibling must
+        // fall with it, not serve under a context the query never matched.
+        try editMessageBody(
+            source, rowID: 1,
+            text: "unrelated replacement", stamp: 42_000_000_000
+        )
+        let chatDB = try ChatDatabase(url: sourceURL)
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let tools = MessageSearchTools(
+            instr: MessageSearch(database: chatDB, contacts: contacts),
+            fts: FTSSearcher(store: store, chatDB: chatDB, contacts: contacts),
+            indexStore: store,
+            chatDB: chatDB
+        )
+        let outcome = try await tools.hybridSearch(HybridMessageRetrievalRequest(
+            semanticQuery: "camping forest",
+            chat: nil,
+            dateRange: nil,
+            limit: 4
+        ))
+        let candidates = outcome?.candidates ?? []
+        XCTAssertFalse(
+            candidates.contains { $0.message.body.contains("unrelated replacement") },
+            "the edited-under-nomination member must not serve"
+        )
+        XCTAssertFalse(
+            candidates.contains { $0.message.body.contains("pack the stove") },
+            "the window drops WHOLE — the sibling may not serve either"
         )
     }
 }

@@ -39,7 +39,13 @@ public final class IndexStore: @unchecked Sendable {
     /// and reindex from scratch — cheap (~10s) and avoids ad-hoc migration
     /// bugs. v3: `message_meta.edit_stamp` (per-row edit/retract stamp at
     /// ingest time; the FTS serve path requires live parity with it).
-    public static let schemaVersion: Int = 3
+    /// v4: hash-digest provenance signatures (`hg_digest`), max-chat home
+    /// collapse, prune deletion. A v3 mirror's identity watermarks were
+    /// computed with the old polynomial digests and its meta.chat_id used
+    /// last-join collapse — the FIRST catch-up after upgrading must not
+    /// bless it by skipping checks whose state keys are missing (Codex
+    /// round 11 finding 4), so the version bump wipes and rebuilds.
+    public static let schemaVersion: Int = 4
 
     /// State bookkeeping keys stored in the `index_state` table.
     public enum StateKey: String {
@@ -102,6 +108,7 @@ public final class IndexStore: @unchecked Sendable {
         /// provenance violation).
         case sourceRowIDSum = "source_rowid_sum"
         case sourceRowIDSqSum = "source_rowid_sq_sum"
+        case sourceRowIDSq2Sum = "source_rowid_sq2_sum"
         /// The highest `date_edited`/`date_retracted` stamp whose row
         /// content the mirror has (re-)ingested, captured in the ingest
         /// snapshot. Two jobs: the FTS serve path EXCLUDES rows whose live
@@ -150,6 +157,13 @@ public final class IndexStore: @unchecked Sendable {
     /// sync loop, the search path, and hybrid retrieval.
     private let verificationLock = NSLock()
     private var verificationCache: VerificationSnapshot?
+
+    /// Cached verdict of `attachedEditStampCurrent` — the live MAX stamp is
+    /// a full `message` scan, far too slow per keystroke. `data_version` on
+    /// the serving connection changes whenever ANOTHER connection commits
+    /// to chat.db, so within one (data_version, stamped-watermark) pair the
+    /// scan's answer cannot change. Guarded by `verificationLock`.
+    private var editStampGateCache: (dataVersion: Int64, stamped: Int64, verdict: Bool)?
 
     /// In-memory shadow of `StateKey.rebuildRequested`. The disk flag can
     /// fail to write (mirror lock held by a builder batch at exactly the
@@ -310,6 +324,9 @@ public final class IndexStore: @unchecked Sendable {
         // Open (or create) the DB.
         var config = Configuration()
         config.busyMode = .timeout(2.0)
+        // Mirror-side provenance signatures (identity / stamp / home sums)
+        // hash through the same SQL function the live side uses.
+        config.prepareDatabase { db in RowDigest.register(db) }
         let queue: DatabaseQueue
         do {
             queue = try DatabaseQueue(path: url.path, configuration: config)
@@ -980,7 +997,45 @@ extension IndexStore {
     public func invalidateSourceVerification() {
         verificationLock.lock()
         verificationCache = nil
+        editStampGateCache = nil
         verificationLock.unlock()
+    }
+
+    /// Serve-time edit-stamp parity for the whole mirror, evaluated INSIDE
+    /// the attached serving transaction. The per-row parity clause keeps a
+    /// stale body from being SERVED, but an edit that makes a row NEWLY
+    /// match a query has no mirror FTS row carrying the new text at all —
+    /// a ready mirror then returns zero while the source holds the match,
+    /// from the first search through exhaustion (Codex round 11 finding
+    /// 16). A live maximum stamp ABOVE the ingested watermark means some
+    /// body on file predates an edit; refuse the mirror for this query and
+    /// let the caller's source fallback serve it. Rewinds are provenance
+    /// violations handled elsewhere; this gate is only about lag.
+    public func attachedEditStampCurrent(
+        _ db: Database,
+        schema: String = "idx",
+        liveStampExpr: String
+    ) throws -> Bool {
+        let stamped = try String.fetchOne(db, sql: """
+            SELECT value FROM \(schema).index_state WHERE key = ?
+            """, arguments: [StateKey.lastEditIngestStamp.rawValue])
+            .flatMap(Int64.init) ?? 0
+        let dataVersion = try Int64.fetchOne(db, sql: "PRAGMA data_version") ?? -1
+        verificationLock.lock()
+        if let cached = editStampGateCache,
+           cached.dataVersion == dataVersion, cached.stamped == stamped {
+            verificationLock.unlock()
+            return cached.verdict
+        }
+        verificationLock.unlock()
+        let liveMax = try Int64.fetchOne(db, sql: """
+            SELECT COALESCE(MAX(\(liveStampExpr)), 0) FROM main.message m
+            """) ?? 0
+        let verdict = liveMax <= stamped
+        verificationLock.lock()
+        editStampGateCache = (dataVersion, stamped, verdict)
+        verificationLock.unlock()
+        return verdict
     }
 
     struct VerdictOutcome {

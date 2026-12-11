@@ -292,6 +292,7 @@ public struct MessageSearch: Sendable {
             JOIN chat ch ON ch.ROWID = cmj.chat_id
             LEFT JOIN handle h ON h.ROWID = m.handle_id
             WHERE m.associated_message_type = 0
+              AND m.date IS NOT NULL
               \(dateSQL)
               \(exactSQL)
               \(cursorSQL)
@@ -349,8 +350,13 @@ public struct MessageSearch: Sendable {
             // superseded live search should stop hydrating mid-loop, not
             // finish a result set that will be discarded.
             if rowIndex % 256 == 255 { try Task.checkCancellation() }
-            let rawDate: Int64 = row["date"]
-            let msgRowID: Int64 = row["rowid"]
+            // Defensive optional decode: the WHERE excludes dateless rows,
+            // but a force-decode here turned any unexpected NULL into a
+            // SIGTRAP of the whole process (Codex round 11 finding 7).
+            guard let rawDate = row["date"] as Int64?,
+                  let msgRowID = row["rowid"] as Int64? else {
+                continue
+            }
             let date = MessageDate.date(fromRaw: rawDate)
 
             let isFromMe: Bool = (row["is_from_me"] as Int? ?? 0) == 1
@@ -368,7 +374,7 @@ public struct MessageSearch: Sendable {
                 }
             }
 
-            let chatID: Int64 = row["chat_id"]
+            guard let chatID = row["chat_id"] as Int64? else { continue }
             let senderHandle: String? = row["sender_handle"]
             let chatStyle: Int? = row["chat_style"]
             let chatDisplayName: String? = row["chat_display_name"]
@@ -627,6 +633,7 @@ public struct MessageSearch: Sendable {
             JOIN chat ch ON ch.ROWID = cmj.chat_id
             LEFT JOIN handle h ON h.ROWID = m.handle_id
             WHERE m.associated_message_type = 0
+              AND m.date IS NOT NULL
               \(dateSQL)
               \(exactSQL)
               \(chatSQL)
@@ -1366,8 +1373,21 @@ public struct MessageSearch: Sendable {
         let parsed = parseQuery(phrase, contacts: contacts, now: now)
         guard !parsed.chatFilters.isEmpty else { return nil }
         let (chatSQL, chatArgs) = chatClause(parsed.chatFilters, contacts: contacts)
+        // Only chats that HOLD an eligible message can change any result:
+        // an EMPTY chat renamed into and out of scope flipped this
+        // signature four times, burned the whole continuity-restart budget
+        // and disarmed pagination while the true answer never moved (Codex
+        // round 11 finding 14). The EXISTS is one indexed probe per
+        // name-matched chat.
         return try Int64.fetchAll(db, sql: """
-            SELECT ch.ROWID FROM chat ch WHERE 1=1 \(chatSQL) ORDER BY ch.ROWID
+            SELECT ch.ROWID FROM chat ch
+            WHERE EXISTS (
+                SELECT 1 FROM chat_message_join j
+                JOIN message mm ON mm.ROWID = j.message_id
+                WHERE j.chat_id = ch.ROWID AND mm.date IS NOT NULL
+            )
+            \(chatSQL)
+            ORDER BY ch.ROWID
             """, arguments: StatementArguments(chatArgs))
     }
 

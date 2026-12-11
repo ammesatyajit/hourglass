@@ -624,6 +624,110 @@ final class TraversedIntervalContinuityTests: XCTestCase {
         XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 9)
     }
 
+    /// Codex round 11 finding 1: the old ROWID × stamp term was bilinear,
+    /// and ROWID arithmetic has Prouhet–Tarry–Escott collision families at
+    /// every polynomial degree. The degree-2 family {600,603,605,606} vs
+    /// {601,602,604,607} has equal count, equal linear sum (2414 = 2414)
+    /// and equal square sum (1456870 = 1456870) — so a restore that moves
+    /// four identical stamps from the first set to the second cancels
+    /// count, linear and quadratic terms simultaneously while the list
+    /// keeps serving the pre-edit bodies. The hash term
+    /// (hg_digest(guid#rowid:stamp)) is not a polynomial in anything; it
+    /// must catch the redistribution and refresh the bodies.
+    func testStampRedistributionAcrossAPTECollisionFamilyRestarts() async throws {
+        let url = try makeFixtureURL()
+        // Pre-search: four rows carry the SAME stamp (bodies unchanged —
+        // Messages stamps rows whose text can still match).
+        let stamp = Self.baseRaw
+        try mutatePaginationFixtureDB(at: url) { db in
+            for id in [600, 603, 605, 606] {
+                try db.execute(
+                    sql: "UPDATE message SET date_edited = ? WHERE ROWID = ?",
+                    arguments: [stamp, id]
+                )
+            }
+        }
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+
+        // Between pages: the collision family. Stamps vanish from the
+        // first set (a pre-search backup restored over the file) and four
+        // delayed edits land on the second set with the SAME stamp value,
+        // rewriting bodies that STILL match the query — every aggregate
+        // the old checksum computed is unchanged.
+        try mutatePaginationFixtureDB(at: url) { db in
+            for id in [600, 603, 605, 606] {
+                try db.execute(
+                    sql: "UPDATE message SET date_edited = 0 WHERE ROWID = ?",
+                    arguments: [id]
+                )
+            }
+            for id in [601, 602, 604, 607] {
+                try db.execute(sql: """
+                    UPDATE message SET text = 'cactus row (edited live)', date_edited = ?
+                    WHERE ROWID = ?
+                    """, arguments: [stamp, id])
+            }
+        }
+
+        await drain(vm)
+        let got = vm.results
+        XCTAssertEqual(
+            got.first { $0.message.id == 601 }?.message.body,
+            "cactus row (edited live)",
+            "the redistribution must restart the list and serve the live bodies"
+        )
+        XCTAssertEqual(
+            got.first { $0.message.id == 600 }?.message.body, "cactus row 500",
+            "the restored row serves its restored body"
+        )
+        XCTAssertEqual(got.map(\.message.id).count, Set(got.map(\.message.id)).count)
+    }
+
+    /// Codex round 11 finding 16: an edit can make a row ABOVE page one's
+    /// top (never traversed, never to be revisited by a descending
+    /// cursor) newly MATCH the query. The traversed-interval checksum
+    /// cannot see it (wrong region) and no append probe can either (no
+    /// new ROWID). The above-interval stamp probe must catch it and
+    /// restart so the row becomes reachable.
+    func testAnEditAbovePageOnesTopThatNewlyMatchesRestarts() async throws {
+        let url = try makeFixtureURL()
+        // Pre-search: a NON-matching row far above every match.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                VALUES (3000, 'MSG-3000', 'succulent quiet', 1, 0, ?)
+                """, arguments: [Self.baseRaw + 2000 * Self.hourNS])
+            try db.execute(
+                sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, 3000)"
+            )
+        }
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        XCTAssertFalse(vm.results.contains { $0.message.id == 3000 })
+
+        // Between pages: the edit rewrites it INTO the query. Same ROWID,
+        // same guid, same date — only the body and the stamp move.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'cactus surprise', date_edited = ?
+                WHERE ROWID = 3000
+                """, arguments: [Self.baseRaw])
+        }
+
+        await drain(vm)
+        let got = vm.results.map(\.message.id)
+        XCTAssertTrue(
+            got.contains(3000),
+            "the newly matching row above the traversed region must become reachable"
+        )
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 11,
+                       "all 510 originals plus the newly matching row")
+        XCTAssertEqual(Set(got).count, got.count)
+    }
+
     /// Codex round-7: a group renamed between pages left 500 rows under
     /// the old label and 9 under the new one. The label term of the
     /// checksum must catch the rename and restart, so every displayed row

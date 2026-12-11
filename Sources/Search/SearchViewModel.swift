@@ -385,10 +385,74 @@ public final class SearchViewModel {
             )
         }
     }
+    /// Stamp sums over every row strictly ABOVE a fixed date boundary —
+    /// the region pagination never traverses (pages only go OLDER). An
+    /// edit can make a row above page one's top NEWLY match the query; it
+    /// is invisible to the interval checksum (outside the interval), to
+    /// the displayed-row checks (never displayed) and to the keyset cursor
+    /// (never resumed past), so the list exhausted one short of the source
+    /// (Codex round 11 finding 16). Stamp terms only: ordinary ARRIVALS
+    /// above the boundary carry no edit/retract stamp and must not restart
+    /// every page.
+    private struct AboveIntervalStamps: Equatable {
+        var editCount: Int64 = 0
+        var editModSum: Int64 = 0
+        var editMod2Sum: Int64 = 0
+        var retractCount: Int64 = 0
+        var retractModSum: Int64 = 0
+        var retractMod2Sum: Int64 = 0
+    }
+
+    private nonisolated static func aboveIntervalStamps(
+        in d: Database,
+        aboveRaw: Int64,
+        editColumns: (edited: Bool, retracted: Bool)
+    ) -> AboveIntervalStamps? {
+        let editN = editColumns.edited
+            ? "COUNT(CASE WHEN m.date_edited <> 0 THEN 1 END)" : "0"
+        let editS = editColumns.edited
+            ? stampSumSQL(column: "m.date_edited", modulus: RowDigest.modulus1) : "0"
+        let editS2 = editColumns.edited
+            ? stampSumSQL(column: "m.date_edited", modulus: RowDigest.modulus2) : "0"
+        let retractN = editColumns.retracted
+            ? "COUNT(CASE WHEN m.date_retracted <> 0 THEN 1 END)" : "0"
+        let retractS = editColumns.retracted
+            ? stampSumSQL(column: "m.date_retracted", modulus: RowDigest.modulus1) : "0"
+        let retractS2 = editColumns.retracted
+            ? stampSumSQL(column: "m.date_retracted", modulus: RowDigest.modulus2) : "0"
+        // A legacy seconds row s is above the nano boundary iff s*1e9 >
+        // aboveRaw, i.e. s > floor(aboveRaw / 1e9).
+        let aboveSec = aboveRaw / 1_000_000_000
+        guard let row = try? Row.fetchOne(d, sql: """
+            SELECT \(editN)     AS editn,
+                   \(editS)     AS editsum,
+                   \(editS2)    AS editsum2,
+                   \(retractN)  AS retractn,
+                   \(retractS)  AS retractsum,
+                   \(retractS2) AS retractsum2
+            FROM message m
+            WHERE (m.date > 1000000000000 AND m.date > ?)
+               OR (m.date <= 1000000000000 AND m.date > ?)
+            """, arguments: [aboveRaw, aboveSec]) else { return nil }
+        return AboveIntervalStamps(
+            editCount: (row["editn"] as Int64?) ?? 0,
+            editModSum: (row["editsum"] as Int64?) ?? 0,
+            editMod2Sum: (row["editsum2"] as Int64?) ?? 0,
+            retractCount: (row["retractn"] as Int64?) ?? 0,
+            retractModSum: (row["retractsum"] as Int64?) ?? 0,
+            retractMod2Sum: (row["retractsum2"] as Int64?) ?? 0
+        )
+    }
+
     private struct TraversedInterval: Equatable {
         let loRaw: Int64
         let hiRaw: Int64
         let checksum: IntervalChecksum
+        /// FIXED boundary of the above-interval stamp probe: page one's
+        /// top. Extensions move `hiRaw`, never this — the capture and
+        /// every later recomputation must describe the same region.
+        let aboveHiRaw: Int64
+        let aboveStamps: AboveIntervalStamps
     }
     private var traversedInterval: TraversedInterval?
 
@@ -434,6 +498,27 @@ public final class SearchViewModel {
         return (cols.contains("date_edited"), cols.contains("date_retracted"))
     }
 
+    /// `SUM` term for one stamp column: hash of `guid#rowid:stamp` under
+    /// `modulus`, counted only for rows actually stamped (zero and NULL
+    /// both mean "never edited" — and excluding them keeps ordinary
+    /// ARRIVALS out of the stamp sums, which the above-interval probe
+    /// relies on).
+    private nonisolated static func stampSumSQL(column: String, modulus: Int64) -> String {
+        let term = RowDigest.term(
+            RowDigest.stampInput(guid: "m.guid", rowid: "m.ROWID", stamp: column),
+            modulus: modulus
+        )
+        return "COALESCE(SUM(CASE WHEN \(column) IS NOT NULL AND \(column) <> 0 THEN \(term) END), 0)"
+    }
+
+    /// Per-row home term: hash of `guid#rowid@chat` under `modulus`.
+    private nonisolated static func homeTermSQL(modulus: Int64) -> String {
+        RowDigest.term(
+            RowDigest.homeInput(guid: "m.guid", rowid: "m.ROWID", chat: "cmj.chat_id"),
+            modulus: modulus
+        )
+    }
+
     /// One aggregate scan over [loRaw, hiRaw] (inclusive, Mac-epoch
     /// NANOSECOND wall interval — a seconds-form branch covers legacy rows
     /// whose RAW date is in seconds; a displayed legacy row used to sit
@@ -470,25 +555,27 @@ public final class SearchViewModel {
         editColumns: (edited: Bool, retracted: Bool)
     ) -> IntervalChecksum? {
         guard loRaw <= hiRaw else { return IntervalChecksum() }
-        // TWO coprime moduli per stamp sum, and every term binds the stamp
-        // TO ITS ROW (ROWID × stamp): a single modulus has a blind spot an
-        // ordinary re-edit can hit (advancing by exactly the modulus —
-        // Codex round 9), and a plain stamp sum is a MULTISET sum — a
-        // restore that redistributes the same two stamps across different
-        // rows left count and both sums unchanged while an edited-out row
-        // stayed displayed to exhaustion (Codex round 10, rows 700/701).
+        // TWO coprime moduli per stamp sum, and every term hashes the stamp
+        // TOGETHER WITH its row's identity (`hg_digest(guid#rowid:stamp)`).
+        // A plain stamp sum is a MULTISET sum (Codex round 10: two stamps
+        // swapped across rows), and the round-11 ROWID × stamp products
+        // were bilinear — an A/B/B/A → B/A/A/B stamp restore across four
+        // rows cancelled both moduli while an edited-out row stayed
+        // displayed to exhaustion (Codex round 11 finding 1). The hash is
+        // not a polynomial in anything, so no Messages-shaped redistribution
+        // cancels it.
         let editN = editColumns.edited
             ? "COUNT(CASE WHEN m.date_edited <> 0 THEN 1 END)" : "0"
         let editS = editColumns.edited
-            ? "COALESCE(SUM(((m.ROWID % 1000000007) * (m.date_edited % 1000000007)) % 1000000007), 0)" : "0"
+            ? Self.stampSumSQL(column: "m.date_edited", modulus: RowDigest.modulus1) : "0"
         let editS2 = editColumns.edited
-            ? "COALESCE(SUM(((m.ROWID % 998244353) * (m.date_edited % 998244353)) % 998244353), 0)" : "0"
+            ? Self.stampSumSQL(column: "m.date_edited", modulus: RowDigest.modulus2) : "0"
         let retractN = editColumns.retracted
             ? "COUNT(CASE WHEN m.date_retracted <> 0 THEN 1 END)" : "0"
         let retractS = editColumns.retracted
-            ? "COALESCE(SUM(((m.ROWID % 1000000007) * (m.date_retracted % 1000000007)) % 1000000007), 0)" : "0"
+            ? Self.stampSumSQL(column: "m.date_retracted", modulus: RowDigest.modulus1) : "0"
         let retractS2 = editColumns.retracted
-            ? "COALESCE(SUM(((m.ROWID % 998244353) * (m.date_retracted % 998244353)) % 998244353), 0)" : "0"
+            ? Self.stampSumSQL(column: "m.date_retracted", modulus: RowDigest.modulus2) : "0"
         // Legacy (pre-10.13) rows store `date` in SECONDS since 2001. A
         // seconds row s belongs to the nano interval iff s*1e9 does, i.e.
         // s ∈ [⌈loRaw/1e9⌉, ⌊hiRaw/1e9⌋] — ceil/floor EXACTLY, so adjacent
@@ -497,20 +584,17 @@ public final class SearchViewModel {
         // row and fake a restart).
         let loSec = (loRaw + 999_999_999) / 1_000_000_000
         let hiSec = hiRaw / 1_000_000_000
-        // homeProd is QUADRATIC in ROWID (ROWID² × chat, double-modded to
-        // stay far from overflow) and homeHash weights the chat by a
-        // GUID-CHARACTER digest. Why the GUID: the linear sum alone has
-        // additive collisions two ordinary re-homes can hit (477+480 vs
-        // 478+479 — Codex round 9), linear + quadratic still collide for
-        // {470,474,475} vs {471,472,476} (equal power sums — Codex round
-        // 10), and ANY fixed arithmetic in ROWID is locally polynomial, so
-        // Prouhet–Tarry–Escott families keep producing natural collision
-        // sets no matter the degree. Message GUIDs are uniformly random
-        // UUID strings — adjacent ROWIDs carry UNCORRELATED digests, so no
-        // family of ordinary re-homes cancels the sum (0 collisions in
-        // 200k random-UUID swap trials; chance ≈ 1/1e9 per family).
-        // GUID-less or short-GUID rows fall back to the quadratic ROWID
-        // digest — they are already the documented unverifiable class.
+        // homeProd and homeHash hash the full row identity TOGETHER WITH
+        // the chat (`hg_digest(guid#rowid@chat)`, two coprime moduli). The
+        // predecessors — quadratic-ROWID and GUID-character-digest terms
+        // times `chat % 65521` — were polynomial twice over: ROWID
+        // arithmetic has Prouhet–Tarry–Escott families at every degree, a
+        // single varying GUID character is linear in any unicode() digest,
+        // and chats 65521 apart reduced to the SAME chat factor, making a
+        // re-home between them term-invisible even with random 36-character
+        // UUIDs (Codex round 11 finding 13). The hash leaves nothing to
+        // cancel: chat IDs are hashed as text, and uncorrelated digests
+        // mean no family of ordinary re-homes sums to zero.
         guard let row = try? Row.fetchOne(d, sql: """
             SELECT COUNT(*)                        AS n,
                    COALESCE(SUM(m.ROWID), 0)       AS rowsum,
@@ -522,24 +606,9 @@ public final class SearchViewModel {
                    \(retractS2)                    AS retractsum2,
                    COALESCE(SUM(m.ROWID * COALESCE(cmj.chat_id, 0)), 0)
                                                    AS homesum,
-                   COALESCE(SUM(((((m.ROWID % 1000003) * (m.ROWID % 1000003)) % 1000000007)
-                                 * (COALESCE(cmj.chat_id, 0) % 65521)) % 1000000007), 0)
+                   COALESCE(SUM(\(Self.homeTermSQL(modulus: RowDigest.modulus2))), 0)
                                                    AS homeprod,
-                   COALESCE(SUM(((COALESCE(
-                       unicode(substr(m.guid, 1, 1)) * 134217689 +
-                       unicode(substr(m.guid, 2, 1)) * 67108859 +
-                       unicode(substr(m.guid, 3, 1)) * 33554393 +
-                       unicode(substr(m.guid, 4, 1)) * 16777213 +
-                       unicode(substr(m.guid, 5, 1)) * 8388593 +
-                       unicode(substr(m.guid, 6, 1)) * 4194301 +
-                       unicode(substr(m.guid, 7, 1)) * 2097143 +
-                       unicode(substr(m.guid, 8, 1)) * 1048573 +
-                       unicode(substr(m.guid, 9, 1)) * 524287 +
-                       unicode(substr(m.guid, 10, 1)) * 262139 +
-                       unicode(substr(m.guid, 11, 1)) * 131071 +
-                       unicode(substr(m.guid, 12, 1)) * 65521,
-                       ((m.ROWID % 1048573) * (m.ROWID % 1048573)) % 1000000007
-                   ) % 1000000007) * (COALESCE(cmj.chat_id, 0) % 65521)) % 1000000007), 0)
+                   COALESCE(SUM(\(Self.homeTermSQL(modulus: RowDigest.modulus1))), 0)
                                                    AS homehash
             FROM message m
             LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
@@ -619,14 +688,21 @@ public final class SearchViewModel {
         }
         let myGen = searchGeneration
         let stamped = await Task.detached(priority: .userInitiated) {
-            Self.intervalChecksum(
-                db: db, loRaw: bounds.loRaw, hiRaw: bounds.hiRaw, editColumns: cols
-            )
+            (try? db.dbQueue.read { d -> TraversedInterval? in
+                guard let sum = Self.intervalChecksum(
+                    in: d, loRaw: bounds.loRaw, hiRaw: bounds.hiRaw,
+                    editColumns: cols
+                ), let above = Self.aboveIntervalStamps(
+                    in: d, aboveRaw: bounds.hiRaw, editColumns: cols
+                ) else { return nil }
+                return TraversedInterval(
+                    loRaw: bounds.loRaw, hiRaw: bounds.hiRaw, checksum: sum,
+                    aboveHiRaw: bounds.hiRaw, aboveStamps: above
+                )
+            }) ?? nil
         }.value
         guard searchGeneration == myGen else { return }
-        traversedInterval = stamped.map {
-            TraversedInterval(loRaw: bounds.loRaw, hiRaw: bounds.hiRaw, checksum: $0)
-        }
+        traversedInterval = stamped
     }
 
     /// The append-time interval work, done inside the page-fetch detached
@@ -656,6 +732,15 @@ public final class SearchViewModel {
             editColumns: editColumns
         ) else { return .unverifiable }
         guard now == recorded.checksum else { return .changed }
+        // The region ABOVE page one's top, same snapshot: an edit there can
+        // pull a never-traversed row into the query where no cursor will
+        // ever visit it (Codex round 11 finding 16). Stamp terms only, so
+        // ordinary arrivals stay invisible; the boundary is FIXED at its
+        // capture-time value even when ascending pagination extends hiRaw.
+        guard let aboveNow = aboveIntervalStamps(
+            in: d, aboveRaw: recorded.aboveHiRaw, editColumns: editColumns
+        ) else { return .unverifiable }
+        guard aboveNow == recorded.aboveStamps else { return .changed }
         // Verified. Extend by the page's protrusion beyond the recorded
         // span (disjoint slices; checksums add). Candidate dates bound a
         // SUPERSET of the refined page — a wider verified span is strictly
@@ -681,7 +766,8 @@ public final class SearchViewModel {
             total = total + slice
         }
         return .current(extended: TraversedInterval(
-            loRaw: newLo, hiRaw: newHi, checksum: total
+            loRaw: newLo, hiRaw: newHi, checksum: total,
+            aboveHiRaw: recorded.aboveHiRaw, aboveStamps: recorded.aboveStamps
         ))
     }
 
@@ -722,13 +808,15 @@ public final class SearchViewModel {
         // list. Restart the query from page one on the fresh handle.
         if reopenIfDisplaced() == .reopened {
             // The restart after a mid-list file replacement is the view
-            // model's own, not a user decision: mark it internal so the
-            // source-engine pin (and streak) survive — the reopen used to
-            // reset them and every later page re-picked a rebuilt mirror
-            // while a post-rebuild edit was invisible to it (Codex
-            // round 10).
-            intervalRestartIsInternal = true
-            await search()
+            // model's own, not a user decision — and a replacement is FIRST
+            // EVIDENCE of divergence, exactly what the source pin exists
+            // for. A plain internal search here neither pinned nor counted,
+            // so a replacement with no PRIOR continuity restart rebuilt the
+            // mirror and then served every later page from it while a
+            // post-rebuild edit stayed invisible to exhaustion (Codex
+            // round 11 finding 15). Route through the budgeted restart:
+            // pin + streak + internal flag.
+            await continuityRestart()
             return
         }
         guard canLoadOlder, !isLoadingOlder, !isSearching,
@@ -768,12 +856,18 @@ public final class SearchViewModel {
             case .stale:
                 if usingIndex {
                     // Mirror-sourced pages over a source that changed in
-                    // place: restart. (INSTR-sourced pages stay extendable
-                    // — they are consistent with this handle regardless of
-                    // mirror health, and a stale mirror can take minutes
-                    // to rebuild; restarting every page would break the
+                    // place: restart — through the BUDGETED path, because
+                    // `.stale` is first evidence of divergence and the
+                    // restarted list must pin to source; a plain restart
+                    // re-picked the mirror the moment a rebuild flipped
+                    // freshness back to `.ready`, while a post-rebuild
+                    // edit was invisible to it (Codex round 11 finding
+                    // 15). (INSTR-sourced pages stay extendable — they are
+                    // consistent with this handle regardless of mirror
+                    // health, and a stale mirror can take minutes to
+                    // rebuild; restarting every page would break the
                     // infinite scroll for that whole window.)
-                    await search()
+                    await continuityRestart()
                     return
                 }
                 useFTS = false
@@ -1603,12 +1697,16 @@ public final class SearchViewModel {
                     guard let detected,
                           let bounds = Self.intervalBounds(ofRawDates: dates)
                     else { return }
-                    baseline = Self.intervalChecksum(
+                    if let sum = Self.intervalChecksum(
                         in: d, loRaw: bounds.loRaw, hiRaw: bounds.hiRaw,
                         editColumns: detected
-                    ).map {
-                        TraversedInterval(
-                            loRaw: bounds.loRaw, hiRaw: bounds.hiRaw, checksum: $0
+                    ), let above = Self.aboveIntervalStamps(
+                        in: d, aboveRaw: bounds.hiRaw, editColumns: detected
+                    ) {
+                        baseline = TraversedInterval(
+                            loRaw: bounds.loRaw, hiRaw: bounds.hiRaw,
+                            checksum: sum,
+                            aboveHiRaw: bounds.hiRaw, aboveStamps: above
                         )
                     }
                 }

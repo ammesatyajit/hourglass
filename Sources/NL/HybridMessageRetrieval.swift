@@ -135,6 +135,18 @@ extension MessageSearchTools {
         rankedWindows.reserveCapacity(distinctHits.count)
 
         for hit in distinctHits {
+            // ALL-OR-NOTHING membership: if ANY nominated member of this
+            // window failed identity/stamp verification at materialization
+            // (edited, unsent, pruned, or re-identified since capture), the
+            // whole window's nomination is stale — the text that RANKED it
+            // may be exactly the member that dropped, and serving the
+            // surviving siblings answered a "camping" query with "neutral
+            // reply" (Codex round 11 finding 12). The repaired corpus
+            // re-nominates whatever still qualifies on the next search.
+            let membershipIntact = hit.memberRowIDs.allSatisfy { rowID in
+                !(resultMap[rowID] ?? []).isEmpty
+            }
+            guard membershipIntact else { continue }
             // One membership per nominated message. Chat scope is
             // RE-VALIDATED against the materialized SOURCE row's chat GUID
             // — never a numeric ROWID, which a restored database can hand
