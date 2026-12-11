@@ -117,27 +117,36 @@ struct TopList: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, Space.md)
         } else {
-            VStack(spacing: Space.sm) {
+            // Lazy: every interactive row carries AppKit baggage that is
+            // priced per MOUNTED row, not per visible row — an NSTrackingArea
+            // for hover, tooltip registration via .help, and (for popover
+            // lists) a bridged presentation anchor. With a plain VStack all
+            // 50 rows pay that tax on every scroll frame; lazy keeps only
+            // the viewport's worth alive.
+            LazyVStack(spacing: Space.sm) {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
                     if onSelect != nil || shareMessage != nil {
-                        if popoverSelection != nil, let popoverContent {
+                        if let popoverContent, popoverSelection?.wrappedValue == entry.id {
+                            // The presentation bridge is attached ONLY to
+                            // the selected row — attaching .popover to all
+                            // 50 rows kept 50 AppKit anchors tracking their
+                            // frames during scroll. The branch flips when
+                            // the selection lands, so the modifier exists
+                            // by presentation time; dismissal clears the
+                            // selection and the branch flips back.
                             interactiveRow(idx: idx, entry: entry)
                                 .background {
                                     // Deterministic scroll dismissal:
                                     // AppKit's transient behavior usually
                                     // closes the popover on outside scroll,
                                     // but the exact closing interactions
-                                    // are undocumented — so the ONE
-                                    // presented row also watches its own
-                                    // frame and clears the selection the
-                                    // moment it moves (inner leaderboard
-                                    // scroll AND outer page scroll alike).
-                                    // Not mounted on the other rows: zero
-                                    // cost while nothing is presented.
-                                    if popoverSelection?.wrappedValue == entry.id {
-                                        DismissPopoverOnRowMovement {
-                                            popoverSelection?.wrappedValue = nil
-                                        }
+                                    // are undocumented — so the presented
+                                    // row also watches its own frame and
+                                    // clears the selection the moment it
+                                    // moves (inner leaderboard scroll AND
+                                    // outer page scroll alike).
+                                    DismissPopoverOnRowMovement {
+                                        popoverSelection?.wrappedValue = nil
                                     }
                                 }
                                 // Anchor on the row's trailing edge — the
