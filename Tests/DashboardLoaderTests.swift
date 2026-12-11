@@ -1110,6 +1110,24 @@ final class DashboardLoaderTests: XCTestCase {
         XCTAssertEqual(moore[0].disambiguator, "…0001",
                        "Names straddling any width cutoff must still collide.")
         XCTAssertEqual(moore[1].disambiguator, "…0002")
+
+        // Codex round 12 (non-blocking): visibly DISTINCT names that all
+        // render whole at every supported width can share measured ends —
+        // 'James Brown' vs 'James I Brown' — and must NOT get hint noise:
+        // distinct whole text is distinct pixels.
+        let james = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:+15551110001", displayName: "James Brown",
+                sent: 2, received: 2, total: 4, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+15552220002", displayName: "James I Brown",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        XCTAssertNil(james[0].disambiguator,
+                     "Short distinct names never truncate, so no hint noise.")
+        XCTAssertNil(james[1].disambiguator)
     }
 
     /// Codex round 11: hint uniqueness was per name-group, so two rows in
@@ -1148,6 +1166,44 @@ final class DashboardLoaderTests: XCTestCase {
                       "The cross-group email clash surfaces the domains "
                       + "(got '\(hints[0])' / '\(hints[2])').")
         XCTAssertTrue(hints[1].hasSuffix("0001") && hints[3].hasSuffix("0002"))
+
+        // Codex round 12 (non-blocking note): under measured-ends keying
+        // the Amy/Ami pair lands in ONE name group, so the fixture above
+        // no longer exercises the CROSS-group pass. This one does — the
+        // two groups have different measured ends, and the identical
+        // email hint must still escalate globally to the domains.
+        let crossGroup = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:westwood-mail",
+                displayName: "Alexandria Catherine Westwood",
+                sent: 4, received: 4, total: 8,
+                handles: ["alex.westwood@example.org"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:westwood-phone",
+                displayName: "Alexandria Catherine Westwood",
+                sent: 3, received: 3, total: 6, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:stone-mail",
+                displayName: "Morgan Kay Stone Castellanos",
+                sent: 2, received: 2, total: 4,
+                handles: ["alex.westwood@example.net"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:stone-phone",
+                displayName: "Morgan Kay Stone Castellanos",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        let crossHints = try crossGroup.map { try XCTUnwrap($0.disambiguator) }
+        XCTAssertEqual(Set(crossHints).count, 4,
+                       "Hints are unique across DIFFERENT name groups too.")
+        XCTAssertTrue(
+            crossHints[0].hasSuffix(".org") && crossHints[2].hasSuffix(".net"),
+            "The cross-group email clash escalates through the full "
+            + "addresses (got '\(crossHints[0])' / '\(crossHints[2])')."
+        )
 
         // Short names that differ are NEVER a collision — their ends
         // overlap enough to determine the whole string, and no hint

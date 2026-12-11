@@ -448,6 +448,19 @@ public enum DashboardLoader {
         var chosenAll: [Int: String] = [:]
         var escalation: [Int: String] = [:]
         for (_, indexes) in indexesByName where indexes.count > 1 {
+            // No hint noise where no ambiguity is possible: a group whose
+            // members are ALL visibly distinct and ALL narrow enough to
+            // render whole at every supported width can never conflate —
+            // distinct whole text is distinct pixels (codex round 12,
+            // non-blocking: 'James Brown' vs 'James I Brown' share
+            // measured ends but both render untruncated). The predicate
+            // is per-name and single-sided, so there is no straddle
+            // class: one wide member re-hints the whole group.
+            let visibleNames = indexes.map { visibleFold(stats[$0].displayName) }
+            if Set(visibleNames).count == indexes.count,
+               visibleNames.allSatisfy({ nameRenderWidth($0) <= nameAlwaysWholeWidth }) {
+                continue
+            }
             var shortHints: [Int: String] = [:]
             for i in indexes {
                 shortHints[i] = shortHandleHint(
@@ -622,6 +635,15 @@ public enum DashboardLoader {
 
     private static let nameEndWidth: CGFloat =
         nameRenderWidth(String(repeating: "n", count: 6))
+
+    /// A name at most this wide renders WHOLE in every supported row:
+    /// 14 narrow characters' measured width (~108 pt) sits well under the
+    /// 143.8 pt name codex's 320 pt production renders proved truncates,
+    /// while comfortably covering ordinary short names. Used only to skip
+    /// hint NOISE for groups of visibly distinct short names — never to
+    /// decide that two names are ambiguous.
+    private static let nameAlwaysWholeWidth: CGFloat =
+        nameRenderWidth(String(repeating: "n", count: 14))
 
     /// Longest prefix/suffix whose per-character measured widths sum
     /// within `budget`. Summing characters overestimates shaped width
