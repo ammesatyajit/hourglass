@@ -83,6 +83,26 @@ extension MessageSearchTools {
 
         let allRowIDs = Array(Set(distinctHits.flatMap(\.memberRowIDs)))
         let resultMap = try await materializeHybridResults(rowIDs: allRowIDs)
+
+        // Chat scope keys on the chats' GUIDs, captured when the user's
+        // words were resolved — numeric chat ROWIDs are allocation-order
+        // artifacts, and a database restored between resolution and
+        // materialization can hand the same ROWID to a DIFFERENT chat.
+        // A scoped Ask must never leak that chat's messages.
+        var allowedChatGUIDs: Set<String>?
+        if let chatIDs = scopeResolution.chatIDs, !chatIDs.isEmpty {
+            let chatDB = self.chatDB
+            allowedChatGUIDs = try? await Task.detached(priority: .userInitiated) {
+                let placeholders = Array(repeating: "?", count: chatIDs.count)
+                    .joined(separator: ",")
+                return try chatDB.dbQueue.read { db in
+                    Set(try String.fetchAll(db, sql: """
+                        SELECT guid FROM chat
+                        WHERE ROWID IN (\(placeholders)) AND guid IS NOT NULL
+                        """, arguments: StatementArguments(chatIDs)))
+                }
+            }.value
+        }
         let queryVector = encoder.vector(for: request.semanticQuery)
         let queryTerms = Set(AppleWordSemanticEncoder.contentTokens(in: request.semanticQuery))
         let expandedTerms = Set(report.expandedTerms).subtracting(queryTerms)
@@ -96,16 +116,35 @@ extension MessageSearchTools {
         var rankedWindows: [RankedWindow] = []
         rankedWindows.reserveCapacity(distinctHits.count)
 
+        let allowedChatIDs = scopeResolution.chatIDs.map(Set.init)
         for hit in distinctHits {
-            var window = hit.memberRowIDs.compactMap { resultMap[$0] }
-            // Chat scope is RE-VALIDATED against the materialized SOURCE
-            // row, not trusted from the window's mirror-side chat: the
-            // mirror only nominates, and a row re-homed (or resolved under
-            // a mirror rebuilt between nomination and materialization) must
-            // not leak another chat's message into a scoped Ask.
-            if let chatIDs = scopeResolution.chatIDs, !chatIDs.isEmpty {
-                let allowed = Set(chatIDs)
-                window.removeAll { !allowed.contains($0.message.chatRowID) }
+            // One membership per nominated message. Chat scope is
+            // RE-VALIDATED against the materialized SOURCE row — ROWID and
+            // GUID both — not trusted from the window's mirror-side chat:
+            // the mirror only nominates, and a row re-homed (or resolved
+            // under a mirror/database replaced between nomination and
+            // materialization) must not leak another chat's message into a
+            // scoped Ask.
+            var window = hit.memberRowIDs.compactMap { rowID -> MessageSearch.Result? in
+                guard let memberships = resultMap[rowID], !memberships.isEmpty else {
+                    return nil
+                }
+                guard let allowedChatIDs else {
+                    // Unscoped ask: any membership represents the message.
+                    return memberships.first
+                }
+                return memberships.first { candidate in
+                    guard allowedChatIDs.contains(candidate.message.chatRowID) else {
+                        return false
+                    }
+                    guard let allowedGUIDs = allowedChatGUIDs else {
+                        // GUID capture failed (shouldn't happen) — the
+                        // ROWID check above is the degraded fallback.
+                        return true
+                    }
+                    guard let guid = candidate.chatGUID else { return false }
+                    return allowedGUIDs.contains(guid)
+                }
             }
             if let range = request.dateRange {
                 // Half-open membership on the STORED timestamp — the
@@ -332,9 +371,14 @@ extension MessageSearchTools {
         }
     }
 
+    /// ROWID → ALL chat memberships of that message. A message re-homed
+    /// across chats keeps several `chat_message_join` rows; collapsing
+    /// them here (the old `Dictionary(uniqueKeysWithValues:)`) trapped on
+    /// the duplicate key before any scope logic ran. The caller selects
+    /// the membership that satisfies the request's scope.
     private func materializeHybridResults(
         rowIDs: [Int64]
-    ) async throws -> [Int64: MessageSearch.Result] {
+    ) async throws -> [Int64: [MessageSearch.Result]] {
         guard !rowIDs.isEmpty else { return [:] }
         let chatDB = self.chatDB
         let contacts = instr.contacts
@@ -494,7 +538,7 @@ extension MessageSearchTools {
                     )
                 }
             }
-            return Dictionary(uniqueKeysWithValues: results.map { ($0.message.id, $0) })
+            return Dictionary(grouping: results, by: { $0.message.id })
         }.value
     }
 

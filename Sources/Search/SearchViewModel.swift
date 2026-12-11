@@ -233,6 +233,43 @@ public final class SearchViewModel {
         return state ?? .diverged
     }
 
+    /// EVERY displayed row must still be present in the live source as the
+    /// same message before a page may extend the list. The anchor stamp
+    /// and the boundary row are point samples; a rollback restored from a
+    /// backup can preserve both while deleting displayed appends and
+    /// resurrecting pruned rows — more rows on screen than the source
+    /// holds, with pages from two histories. Chunked `(ROWID, guid)`
+    /// VALUES join against the message PK: ~500 point lookups per loaded
+    /// page, well under a millisecond, paid once per append.
+    private func displayedRowsStillCurrent() -> Bool {
+        guard let db = database else { return false }
+        let pairs = results.map { ($0.message.id, $0.message.guid) }
+        guard !pairs.isEmpty else { return true }
+        let chunkSize = 400   // 2 binds per row; stay far below variable limits
+        var index = 0
+        while index < pairs.count {
+            let chunk = Array(pairs[index ..< min(index + chunkSize, pairs.count)])
+            index += chunkSize
+            let values = Array(repeating: "(?, ?)", count: chunk.count)
+                .joined(separator: ",")
+            var arguments: [DatabaseValueConvertible?] = []
+            arguments.reserveCapacity(chunk.count * 2)
+            for (rowid, guid) in chunk {
+                arguments.append(rowid)
+                arguments.append(guid)
+            }
+            let matched: Int? = (try? db.dbQueue.read { d in
+                try Int.fetchOne(d, sql: """
+                    WITH expected(rowid, guid) AS (VALUES \(values))
+                    SELECT COUNT(*) FROM expected e
+                    JOIN message m ON m.ROWID = e.rowid AND m.guid IS e.guid
+                    """, arguments: StatementArguments(arguments))
+            }) ?? nil
+            guard matched == chunk.count else { return false }
+        }
+        return true
+    }
+
     /// Fetch the next (older) page of the CURRENT query and append it.
     ///
     /// Strict keyset pagination: the engine resumes STRICTLY after
@@ -355,6 +392,15 @@ public final class SearchViewModel {
                 canLoadOlder = false
                 return
             }
+            // Point samples passed — now the WHOLE displayed list: a backup
+            // restore can preserve anchor and boundary while deleting
+            // displayed rows (and resurrecting pruned ones), splicing two
+            // histories. If anything on screen is no longer in the source,
+            // restart rather than extend.
+            guard displayedRowsStillCurrent() else {
+                await search()
+                return
+            }
             // The strict cursor can't re-serve earlier pages' rows, but a
             // message joined to TWO chat rows (re-homed groups) can still
             // appear twice — dedupe by ROWID across and within pages.
@@ -475,6 +521,15 @@ public final class SearchViewModel {
             // Any cached identity verdict was computed against the old
             // handle; drop it so the next gate verifies the real file.
             store.invalidateSourceVerification()
+            // A whole-file replacement can restore a backup whose content
+            // fingerprint PASSES (same endpoints, same max) while an
+            // interior same-GUID body differs — invisible to sampling, and
+            // rows below the checkpoint never re-ingest. The file identity
+            // change is hard evidence of provenance change: request a full
+            // rebuild (the 5 s sync tick honors it; meanwhile the per-row
+            // GUID join refuses every divergence EXCEPT a same-GUID body,
+            // which is precisely what the rebuild re-snapshots).
+            try? store.setState(.rebuildRequested, value: "1")
         }
         if let chats = try? ChatListing.allChats(database: fresh, contacts: resolvedContacts) {
             self.allChats = chats

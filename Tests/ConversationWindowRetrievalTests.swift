@@ -2371,6 +2371,58 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         )
     }
 
+    /// Codex round-5 #5: a whole-file restore can pass every content probe
+    /// (same endpoints, same max) while an interior SAME-GUID body differs
+    /// — invisible to sampling, and rows below the checkpoint never
+    /// re-ingest. The displaced-handle reopen therefore sets
+    /// `.rebuildRequested`; the next catch-up honors it with a full
+    /// re-snapshot and clears it inside the wipe.
+    func testRebuildRequestedFlagForcesAFullResnapshot() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        func mirrorBody(rowid: Int64) throws -> String? {
+            try store.dbQueue.read { db in
+                try String.fetchOne(
+                    db, sql: "SELECT body FROM messages_fts WHERE rowid = ?",
+                    arguments: [rowid]
+                )
+            }
+        }
+
+        // Same-GUID interior body change (what a restored pre-edit backup
+        // looks like): every identity probe passes, catch-up sees nothing.
+        try source.write { db in
+            try db.execute(sql: "UPDATE message SET text = 'restored older body' WHERE ROWID = 2")
+        }
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+        XCTAssertEqual(try mirrorBody(rowid: 2), "alpha turn 1", "invisible to sampling, by design")
+
+        // The provenance-suspect flag is the recovery path.
+        try store.setState(.rebuildRequested, value: "1")
+        XCTAssertEqual(
+            try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6,
+            "the flag must force a full re-snapshot"
+        )
+        XCTAssertEqual(try mirrorBody(rowid: 2), "restored older body")
+        XCTAssertEqual(
+            try store.state(.rebuildRequested), "0",
+            "the wipe clears the flag atomically with the rebuild it satisfies"
+        )
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+    }
+
     /// Codex round-5 (round 4 #1): two NULL GUIDs prove nothing — a
     /// GUID-less mirror row may only join a source row whose immutable
     /// composite (date, sender, direction, type) still matches. An in-place

@@ -55,6 +55,14 @@ public final class IndexStore: @unchecked Sendable {
         /// message FTS may be ready a few seconds before window construction
         /// finishes, and hybrid search must not read a half-built corpus.
         case lastWindowedROWID = "last_windowed_rowid"
+        /// "1" when something observed evidence that the mirror's
+        /// provenance is suspect even though the content fingerprint
+        /// PASSES — a whole-file replacement of chat.db (displaced handle
+        /// reopened) can restore a pre-edit backup whose endpoints and max
+        /// all match while an interior same-GUID body differs, which no
+        /// sampling verifier can see. The next sync tick honors the flag
+        /// with a full rebuild; the wipe clears it atomically.
+        case rebuildRequested = "rebuild_requested"
         /// Version of the window-construction algorithm that produced the
         /// persisted conversation windows. Missing or older than
         /// `ConversationWindowIndexer.algorithmVersion` means the windows may

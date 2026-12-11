@@ -376,10 +376,15 @@ public struct FTSSearcher: Sendable {
             // too contended to read. Serve from the source directly — same
             // results contract, no mirror rows.
             let fallback = MessageSearch(database: chatDB, contacts: contacts)
+            // Forward the page cursor: this fallback serves CONTINUATIONS
+            // too, and resuming from page one would re-fetch rows the VM
+            // dedupes away — a mid-pagination gate refusal (ordinary append
+            // between preflight and ATTACH) would otherwise end the scroll
+            // early with rows missing.
             return try fallback.search(
                 phrase: phrase, person: person, dateRange: dateRange,
                 limit: limit, now: now, caseSensitive: caseSensitive,
-                order: order
+                order: order, after: cursor
             )
         }
 

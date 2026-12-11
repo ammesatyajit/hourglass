@@ -98,6 +98,10 @@ public enum IndexBuilder {
             try db.execute(sql: "DELETE FROM conversation_window")
             try IndexStore.setState(db: db, key: .lastIndexedROWID, value: "0")
             try IndexStore.setState(db: db, key: .lastWindowedROWID, value: "0")
+            // The rebuild this wipe begins satisfies any pending
+            // provenance-suspect request — clear it with the wipe so a
+            // crash between can only err toward ANOTHER rebuild.
+            try IndexStore.setState(db: db, key: .rebuildRequested, value: "0")
         }
         // The wipe changed what the mirror describes; any cached identity
         // verdict is about rows that no longer exist. Without this, a
@@ -233,6 +237,17 @@ public enum IndexBuilder {
         // any row the CURRENT source lacks, splicing databases if the
         // source changed across the crash. Rebuild from scratch.
         if last == 0, try store.hasMirrorRows() {
+            return try buildFullIndex(
+                chatDBURL: chatDBURL, store: store, progress: progress
+            )
+        }
+
+        // Provenance-suspect flag (set when the chat.db FILE was replaced
+        // under a live handle): a restored backup can pass every content
+        // probe — same endpoints, same max — while an interior same-GUID
+        // body differs, and rows below the checkpoint never re-ingest.
+        // Only a rebuild restores the guarantee.
+        if try store.state(.rebuildRequested) == "1" {
             return try buildFullIndex(
                 chatDBURL: chatDBURL, store: store, progress: progress
             )
