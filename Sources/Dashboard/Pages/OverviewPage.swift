@@ -108,8 +108,11 @@ struct OverviewPage: View {
     }
 
     /// The person's full per-day 1:1 series, keyed the same way the
-    /// leaderboard is (resolved display name, raw handle for unknowns).
-    /// Empty while the all-time aggregate is still preloading.
+    /// leaderboard is (`person:<Contact.personKey>` for resolved
+    /// contacts, `handle:<normalized>` for unknowns — both sides come
+    /// from `DashboardLoader.contactIdentity`, so this lookup stays in
+    /// lockstep with `ContactStat.key` by construction). Empty while
+    /// the all-time aggregate is still preloading.
     private func contactDays(forKey key: String) -> [DailyCount] {
         viewModel.allTimeAggregate?
             .contactSeries.first(where: { $0.key == key })?
