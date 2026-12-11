@@ -200,17 +200,36 @@ public enum ContactResolver {
                 // where `displayFlags & 256 == 0` — a HIDDEN linked card
                 // must not join the union (it could otherwise donate the
                 // visible person's name or become the share recipient).
-                // Fallback chain: flags-filtered query → flag-less query
-                // (store lacking ZDISPLAYFLAGS) → no links (store lacking
-                // ZLINKID).
+                // NB: that predicate also excludes NULL flags (SQL
+                // `NULL & 256 = 0` is NULL, not true) — codex ran Contacts'
+                // actual predicate against a store with NULL/0/64/256 and
+                // it selected only 0 and 64. Core Data stamps the default 0
+                // on real stores, so NULL only appears in foreign ones; we
+                // match Apple's predicate exactly rather than COALESCE-ing
+                // NULL into visible.
+                //
+                // Column variance is resolved by PROBING the schema, never
+                // by catch-and-retry: an incidental error on the filtered
+                // query must NOT fall back to the unfiltered one (that
+                // would admit hidden cards). Columns absent → degrade; a
+                // query error with columns present → NO link edges for
+                // this source (handles stay intact).
+                func columnExists(_ name: String) -> Bool {
+                    (try? Bool.fetchOne(db, sql: """
+                        SELECT COUNT(*) > 0 FROM pragma_table_info('ZABCDRECORD')
+                        WHERE name = ?
+                    """, arguments: [name])) ?? false
+                }
                 let linkRows: [Row]
-                if let filtered = try? Row.fetchAll(db, sql: """
-                    SELECT Z_PK AS pk, ZLINKID AS linkid
-                    FROM ZABCDRECORD
-                    WHERE ZLINKID IS NOT NULL
-                      AND (COALESCE(ZDISPLAYFLAGS, 0) & 256) = 0
-                """) {
-                    linkRows = filtered
+                if !columnExists("ZLINKID") {
+                    linkRows = []
+                } else if columnExists("ZDISPLAYFLAGS") {
+                    linkRows = (try? Row.fetchAll(db, sql: """
+                        SELECT Z_PK AS pk, ZLINKID AS linkid
+                        FROM ZABCDRECORD
+                        WHERE ZLINKID IS NOT NULL
+                          AND (ZDISPLAYFLAGS & 256) = 0
+                    """)) ?? []
                 } else {
                     linkRows = (try? Row.fetchAll(db, sql: """
                         SELECT Z_PK AS pk, ZLINKID AS linkid
@@ -219,13 +238,16 @@ public enum ContactResolver {
                     """)) ?? []
                 }
 
+                // Avatar failure must not take names/handles/links down
+                // with it — a store with exotic image columns still
+                // resolves people, just without photos.
                 let imageRows: [Row] = loadAvatars
-                    ? try Row.fetchAll(db, sql: """
+                    ? (try? Row.fetchAll(db, sql: """
                         SELECT Z_PK AS pk, ZTHUMBNAILIMAGEDATA AS thumb, ZIMAGEDATA AS full
                         FROM ZABCDRECORD
                         WHERE ZTHUMBNAILIMAGEDATA IS NOT NULL
                            OR ZIMAGEDATA IS NOT NULL
-                    """)
+                    """)) ?? []
                     : []
                 return (handleRows, linkRows, imageRows)
             }

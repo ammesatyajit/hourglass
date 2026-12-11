@@ -41,8 +41,11 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
         var isMe: Bool = false
         var thumbnail: Data? = nil
         /// `ZABCDRECORD.ZDISPLAYFLAGS`. Bit 256 marks a HIDDEN record —
-        /// Contacts' own unified fetch excludes those from link grouping.
-        var displayFlags: Int64? = nil
+        /// Contacts' own unified fetch excludes those from link grouping,
+        /// and so does the resolver. Defaults to 0 (Core Data stamps the
+        /// attribute default on every real row); tests pass nil explicitly
+        /// to model a foreign store with NULL flags.
+        var displayFlags: Int64? = 0
     }
 
     private var tempDirs: [URL] = []
@@ -55,13 +58,14 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
 
     /// Stand up a synthetic Source DB with the exact tables/columns the
     /// resolver touches. Returns the file URL to pass to `resolve`.
-    /// `includeLinkColumn` / `includeDisplayFlagsColumn` let tests shape
-    /// stores that predate those columns (the resolver must degrade, not
-    /// break).
+    /// `includeLinkColumn` / `includeDisplayFlagsColumn` /
+    /// `includeImageColumns` let tests shape stores that predate those
+    /// columns (the resolver must degrade, not break).
     private func makeSourceDB(
         _ records: [FixtureRecord],
         includeLinkColumn: Bool = true,
-        includeDisplayFlagsColumn: Bool = true
+        includeDisplayFlagsColumn: Bool = true,
+        includeImageColumns: Bool = true
     ) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appending(path: "LinkedCardsTests-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -75,10 +79,9 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
                     Z_PK INTEGER PRIMARY KEY,
                     ZFIRSTNAME VARCHAR,
                     ZLASTNAME VARCHAR,
-                    ZCONTAINERWHERECONTACTISME INTEGER,
-                    ZTHUMBNAILIMAGEDATA BLOB,
-                    ZIMAGEDATA BLOB
+                    ZCONTAINERWHERECONTACTISME INTEGER
                 """
+            if includeImageColumns { recordColumns += ", ZTHUMBNAILIMAGEDATA BLOB, ZIMAGEDATA BLOB" }
             if includeLinkColumn { recordColumns += ", ZLINKID VARCHAR" }
             if includeDisplayFlagsColumn { recordColumns += ", ZDISPLAYFLAGS INTEGER" }
             try db.execute(sql: "CREATE TABLE ZABCDRECORD (\(recordColumns))")
@@ -91,9 +94,12 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
             }
 
             for r in records {
-                var cols = "Z_PK, ZFIRSTNAME, ZLASTNAME, ZCONTAINERWHERECONTACTISME, ZTHUMBNAILIMAGEDATA"
-                var placeholders = "?, ?, ?, ?, ?"
-                var args: [DatabaseValueConvertible?] = [r.pk, r.first, r.last, r.isMe ? 1 : nil, r.thumbnail]
+                var cols = "Z_PK, ZFIRSTNAME, ZLASTNAME, ZCONTAINERWHERECONTACTISME"
+                var placeholders = "?, ?, ?, ?"
+                var args: [DatabaseValueConvertible?] = [r.pk, r.first, r.last, r.isMe ? 1 : nil]
+                if includeImageColumns {
+                    cols += ", ZTHUMBNAILIMAGEDATA"; placeholders += ", ?"; args.append(r.thumbnail)
+                }
                 if includeLinkColumn {
                     cols += ", ZLINKID"; placeholders += ", ?"; args.append(r.linkID)
                 }
@@ -350,9 +356,14 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
         XCTAssertEqual(resolved.contact(for: Handle(raw: "+15550000111"))?.displayName, "Quinn Alder")
     }
 
-    func testOtherDisplayFlagBitsStillLink() throws {
-        // Only bit 256 hides. Real stores carry 64/128/192 on normal,
-        // visible records — those must link normally.
+    func testOtherDisplayFlagBitsStillLinkButNullFlagsDoNot() throws {
+        // Contacts' own predicate is `displayFlags & 256 == 0`: bits like
+        // 64/128/192 pass (real stores carry them on ordinary visible
+        // records), and NULL does NOT (SQL `NULL & 256` is NULL, not 0 —
+        // codex ran Apple's predicate against NULL/0/64/256 and it
+        // selected only 0 and 64). Core Data stamps the default 0 on real
+        // stores, so NULL only appears in foreign ones; we match Apple's
+        // predicate exactly.
         let db = try makeSourceDB([
             FixtureRecord(pk: 1, first: "Dana", last: "Wren",
                           phones: ["+15550000121"], linkID: "L-F", displayFlags: 64),
@@ -362,8 +373,12 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
                           phones: ["+15550000123"], linkID: "L-F", displayFlags: nil),
         ])
         let resolved = resolve([db])
-        XCTAssertEqual(resolved.allContacts.count, 1)
-        XCTAssertEqual(resolved.allContacts.first?.handles.count, 3)
+        XCTAssertEqual(resolved.allContacts.count, 2,
+                       "64/192 link; the NULL-flags row is excluded like Contacts excludes it")
+        let linked = resolved.contact(for: Handle(raw: "+15550000121"))
+        XCTAssertEqual(linked?.handles,
+                       [Handle(raw: "+15550000121"), Handle(raw: "+15550000122")])
+        XCTAssertEqual(resolved.contact(for: Handle(raw: "+15550000123"))?.handles.count, 1)
     }
 
     // MARK: - 5. Schema-variance fallbacks
@@ -378,6 +393,21 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
         let resolved = resolve([db])
         XCTAssertEqual(resolved.allContacts.count, 1)
         XCTAssertEqual(resolved.allContacts.first?.handles.count, 2)
+    }
+
+    func testStoreWithoutImageColumnsStillResolvesContacts() throws {
+        // Codex round-2 finding 1: the avatar statement failing (store
+        // without image columns) must not take the source's names, handles
+        // and links down with it — people resolve, just photo-less.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Noor", last: "Vale", phones: ["+15550000191"], linkID: "L-NI", displayFlags: 0),
+            FixtureRecord(pk: 2, first: "Noor", last: "Vale", phones: ["+15550000192"], linkID: "L-NI", displayFlags: 0),
+        ], includeImageColumns: false)
+        let resolved = resolve([db], loadAvatars: true)
+        XCTAssertEqual(resolved.allContacts.count, 1,
+                       "Names/handles/links survive an avatar query failure")
+        XCTAssertEqual(resolved.allContacts.first?.handles.count, 2)
+        XCTAssertNil(resolved.allContacts.first?.avatarData)
     }
 
     func testStoreWithoutLinkColumnDegradesToHandleUnions() throws {
@@ -470,5 +500,42 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
 
         // Empty hidden set stays empty (no allocation of spellings).
         XCTAssertTrue(NostalgiaViewModel.expandHidden([], contacts: contacts).isEmpty)
+    }
+
+    func testExpandHiddenDoesNotChainThroughSharedAliases() throws {
+        // Codex round-2 finding 3: two UNRELATED people share an alias
+        // name. Hiding person A by their unique key must not hide person B
+        // through A's generated alias — expansion matches each contact
+        // against the ORIGINAL persisted set only, in any iteration order.
+        let a = Contact(
+            displayName: "Ada North",
+            handles: [Handle(raw: "+15550000201")],
+            nameAliases: ["Ada North", "Alex Common"]
+        )
+        let b = Contact(
+            displayName: "Brooke South",
+            handles: [Handle(raw: "+15550000202")],
+            nameAliases: ["Brooke South", "Alex Common"]
+        )
+        for ordering in [[a, b], [b, a]] {
+            let contacts = ResolvedContacts(byHandle: [:], allContacts: ordering)
+            let expanded = NostalgiaViewModel.expandHidden(
+                ["person:\(a.personKey)"], contacts: contacts
+            )
+            XCTAssertTrue(expanded.contains("Ada North"))
+            XCTAssertTrue(expanded.contains("Alex Common"),
+                          "A's own alias spelling is hidden with A")
+            XCTAssertFalse(expanded.contains("Brooke South"),
+                           "B's distinct name must stay visible in either order")
+            XCTAssertFalse(expanded.contains("person:\(b.personKey)"))
+            XCTAssertFalse(expanded.contains("handle:+15550000202"))
+        }
+
+        // An EXPLICIT hide of the shared alias name still hides both —
+        // both match the original persisted set directly.
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [a, b])
+        let byShared = NostalgiaViewModel.expandHidden(["Alex Common"], contacts: contacts)
+        XCTAssertTrue(byShared.contains("Ada North"))
+        XCTAssertTrue(byShared.contains("Brooke South"))
     }
 }

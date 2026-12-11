@@ -284,6 +284,14 @@ public final class NostalgiaViewModel {
     /// contact's spellings are. Over-hiding on a name collision remains
     /// the documented safe direction for these surfaces.
     ///
+    /// Each contact is matched against the ORIGINAL persisted set only —
+    /// never against spellings another contact generated. Chaining through
+    /// generated aliases would make the result iteration-order-dependent
+    /// and let hiding person A (by their unique key) hide an unrelated
+    /// person B who merely shares an alias name with A (codex round-2
+    /// finding 3). An explicit hide of the shared name itself still hides
+    /// both people, because both match the original set directly.
+    ///
     /// Pure function (nonisolated static) so tests can pin it directly.
     nonisolated static func expandHidden(
         _ hidden: Set<String>,
@@ -304,7 +312,7 @@ public final class NostalgiaViewModel {
                 // subset of the merged handles — i.e. always one of these.
                 spellings.insert("person:\(h.normalized)")
             }
-            if !spellings.isDisjoint(with: expanded) {
+            if !spellings.isDisjoint(with: hidden) {
                 expanded.formUnion(spellings)
             }
         }
