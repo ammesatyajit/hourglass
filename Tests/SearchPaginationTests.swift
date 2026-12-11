@@ -732,4 +732,199 @@ final class TraversedIntervalContinuityTests: XCTestCase {
                        "no restart happened — a restarted page one would lead with the arrivals")
         XCTAssertFalse(vm.canLoadOlder)
     }
+
+    /// Codex round-8: a RE-edit inside the same second moved no checksum
+    /// term (the stamp sum was second-scaled; the edit count was already
+    /// 1). The modular stamp sum moves on ANY stamp change.
+    func testSameSecondReEditStillRestarts() async throws {
+        let url = try makeFixtureURL()
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        let firstStamp = Self.baseRaw + 123
+        let editedID: Int64 = 100 + 10   // a row page one will display
+        // The FIRST edit exists before the search: body still matches.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'cactus row 10 (v2)', date_edited = ?
+                WHERE ROWID = ?
+                """, arguments: [firstStamp, editedID])
+        }
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+
+        // The RE-edit, one nanosecond later — same second, same edit
+        // count. The body now LEAVES the query.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'succulent now', date_edited = ?
+                WHERE ROWID = ?
+                """, arguments: [firstStamp + 1, editedID])
+        }
+
+        await drain(vm)
+        let got = vm.results.map(\.message.id)
+        XCTAssertFalse(got.contains(editedID),
+                       "the re-edited row left the query; keeping it on screen is stale history")
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 9)
+    }
+
+    /// Codex round-8: a displayed LEGACY row (raw `date` in SECONDS) sat
+    /// outside the nanosecond-only checksum predicate — its edit was
+    /// invisible and the stale body stayed on screen. The seconds branch
+    /// of the interval WHERE must cover it.
+    func testLegacySecondsRowEditInsideTheSpanRestarts() async throws {
+        var rows: [(rowid: Int64, rawDate: Int64, text: String)] = []
+        // One legacy row, seconds epoch (~2016), oldest of all.
+        rows.append((90, 500_000_000, "cactus legacy"))
+        let total = SearchViewModel.liveResultCap + 10
+        for i in 0..<total {
+            rows.append((Int64(100 + i),
+                         Self.baseRaw + Int64(i) * Self.hourNS,
+                         "cactus row \(i)"))
+        }
+        let url = try makePaginationFixtureDB(rows: rows)
+        let vm = try makeViewModel(url: url, sortDescending: false)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        XCTAssertEqual(vm.results.first?.message.id, 90,
+                       "ascending page one leads with the legacy row")
+
+        // The edit: body leaves the query, stamp set — on a row whose RAW
+        // date no nanosecond range contains.
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'legacy (edited away)', date_edited = ?
+                WHERE ROWID = 90
+                """, arguments: [Self.baseRaw])
+        }
+
+        await drain(vm)
+        let got = vm.results.map(\.message.id)
+        XCTAssertFalse(got.contains(90),
+                       "the legacy row's edit must restart the list, not leave its stale body on screen")
+        XCTAssertEqual(got.count, total)
+    }
+
+    /// Codex round-8: 'Old Name' → 'Old Game' — same length, same first
+    /// character — slid through the additive label hash. Labels are now
+    /// point-checked exactly, so ANY rename of a displayed chat restarts.
+    func testSameLengthSameFirstCharRenameStillRefreshes() async throws {
+        let url = try makeFixtureURL()
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE chat SET style = 43, display_name = 'Old Name' WHERE ROWID = 1"
+            )
+        }
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertTrue(vm.results.allSatisfy { $0.partnerName == "Old Name" })
+
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE chat SET display_name = 'Old Game' WHERE ROWID = 1"
+            )
+        }
+
+        await drain(vm)
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap + 10)
+        XCTAssertTrue(
+            vm.results.allSatisfy { $0.partnerName == "Old Game" },
+            "an adversarially hash-shaped rename must still refresh every label"
+        )
+    }
+
+    /// Codex round-8: the budget-exhaustion path froze the known-stale
+    /// list on screen (an edited-away hit stayed visible indefinitely).
+    /// The FINAL restart must still land — current truth on screen — and
+    /// only then does pagination stop advertising.
+    func testBudgetExhaustionShowsCurrentTruthBeforeDisarming() async throws {
+        let url = try makeFixtureURL()
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        let victimID = vm.results[5].message.id
+
+        // Churn AND a real edit: every loadOlder sees a changed interval;
+        // by the budget's end the victim row has left the query entirely.
+        let inSpanDate = Self.baseRaw + 300 * Self.hourNS + 1
+        for i in 0..<6 as Range<Int64> {
+            try mutatePaginationFixtureDB(at: url) { db in
+                try db.execute(sql: """
+                    INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                    VALUES (?, ?, 'unrelated churn', 1, 0, ?)
+                    """, arguments: [3000 + i, "CHURN-\(i)", inSpanDate + i])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, ?)",
+                    arguments: [3000 + i]
+                )
+                if i == 2 {
+                    try db.execute(sql: """
+                        UPDATE message SET text = 'succulent (edited away)', date_edited = ?
+                        WHERE ROWID = ?
+                        """, arguments: [Self.baseRaw + i, victimID])
+                }
+            }
+            await vm.loadOlderResults()
+        }
+
+        XCTAssertFalse(vm.canLoadOlder,
+                       "after the restart budget, stop advertising more")
+        XCTAssertFalse(
+            vm.results.map(\.message.id).contains(victimID),
+            "the final restart shows current truth — the edited-away hit must not freeze on screen"
+        )
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+    }
+
+    /// Codex round-8: the source-truth flag was ONE-SHOT — page two of a
+    /// restarted list re-picked the stale `.ready` mirror and appended the
+    /// edited-away row right back. The flag is now sticky for the whole
+    /// list, and the mirror's per-row stamp parity drops lagging rows
+    /// independently. After the mirror heals (catch-up re-ingest), a USER
+    /// search serves from it again.
+    func testEditRestartStaysOnSourceForEveryPageUntilTheUserSearches() async throws {
+        let url = try makeFixtureURL()
+        let db = try ChatDatabase(url: url)
+        let storeURL = url.deletingLastPathComponent()
+            .appendingPathComponent("index.sqlite")
+        let store = try IndexStore(url: storeURL)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(db, store: store)
+        vm.sortDescending = true
+        vm.query = "cactus"
+        await vm.search()
+        XCTAssertTrue(vm.usingIndex, "page one serves from the healthy mirror")
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        let editedID = vm.results[10].message.id
+
+        // The edit keeps the row IN the query but changes its words. The
+        // mirror still holds the old body and still reads `.ready` (no
+        // ROWID moved).
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'cactus but reworded', date_edited = ?
+                WHERE ROWID = ?
+                """, arguments: [Self.baseRaw, editedID])
+        }
+
+        await drain(vm)
+        XCTAssertFalse(vm.usingIndex,
+                       "every page after the detected change stays on source truth")
+        let bodies = Dictionary(
+            uniqueKeysWithValues: vm.results.map { ($0.message.id, $0.message.body) }
+        )
+        XCTAssertEqual(bodies[editedID], "cactus but reworded",
+                       "the restarted list serves the live body, not the mirror's")
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap + 10)
+
+        // The mirror heals (stamp-keyed re-ingest), and a USER search is
+        // allowed back onto it — serving the edited body.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: url, store: store), 0)
+        await vm.search()
+        XCTAssertTrue(vm.usingIndex, "a user search re-evaluates the healed mirror")
+        XCTAssertEqual(
+            vm.results.first { $0.message.id == editedID }?.message.body,
+            "cactus but reworded"
+        )
+    }
 }

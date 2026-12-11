@@ -37,8 +37,9 @@ public final class IndexStore: @unchecked Sendable {
 
     /// Bump this when the schema changes. On mismatch we blow the file away
     /// and reindex from scratch — cheap (~10s) and avoids ad-hoc migration
-    /// bugs.
-    public static let schemaVersion: Int = 2
+    /// bugs. v3: `message_meta.edit_stamp` (per-row edit/retract stamp at
+    /// ingest time; the FTS serve path requires live parity with it).
+    public static let schemaVersion: Int = 3
 
     /// State bookkeeping keys stored in the `index_state` table.
     public enum StateKey: String {
@@ -79,6 +80,27 @@ public final class IndexStore: @unchecked Sendable {
         /// probe passes. Like the identity, evidence for scheduling —
         /// but also consulted by freshness/gates as a cheap refusal.
         case sourceChangeCounter = "source_change_counter"
+        /// `sqlite_sequence.seq` for the source's AUTOINCREMENT `message`
+        /// table, captured in the SAME snapshot the mirror last ingested
+        /// from. AUTOINCREMENT sequence values never decrease on a given
+        /// database — a live value BELOW this proves a restore even in WAL
+        /// mode, where the header change counter provably does NOT advance
+        /// per checkpoint (Codex round 8 measured it frozen through ten).
+        case sourceRowSequence = "source_row_sequence"
+        /// `COUNT(*)` of source message rows in that same snapshot. Used
+        /// for the impossible-transition check: the row count growing
+        /// while the AUTOINCREMENT sequence stands still cannot happen on
+        /// a live database (inserts bump the sequence) — it means old rows
+        /// came BACK, i.e. a restore after deletions.
+        case sourceRowCount = "source_row_count"
+        /// The highest `date_edited`/`date_retracted` stamp whose row
+        /// content the mirror has (re-)ingested, captured in the ingest
+        /// snapshot. Two jobs: the FTS serve path EXCLUDES rows whose live
+        /// stamp exceeds this (an edited body the mirror hasn't re-read
+        /// yet must drop out of mirror results, never serve stale), and a
+        /// live maximum BELOW it is another impossible transition (stamps
+        /// only grow) proving a restore.
+        case lastEditIngestStamp = "last_edit_ingest_stamp"
         /// Version of the window-construction algorithm that produced the
         /// persisted conversation windows. Missing or older than
         /// `ConversationWindowIndexer.algorithmVersion` means the windows may
@@ -159,12 +181,36 @@ public final class IndexStore: @unchecked Sendable {
     /// Whether the source's SQLite change counter has REWOUND below the
     /// mirror's stamped watermark — hard evidence of a restore that kept
     /// the inode (cp over the file), which the identity check cannot see.
-    /// Vacuously false when either side is unknown.
+    /// Vacuously false when either side is unknown. NOTE: in WAL mode the
+    /// header counter does not advance per checkpoint, so this only covers
+    /// rollback-journal sources; WAL restores are covered by the
+    /// AUTOINCREMENT sequence watermark below.
     public func sourceChangeCounterRewound(for url: URL) -> Bool {
         guard let stampedString = (try? state(.sourceChangeCounter)) ?? nil,
               let stamped = UInt32(stampedString),
               let current = IndexBuilder.sourceChangeCounter(of: url)
         else { return false }
+        return current < stamped
+    }
+
+    /// A stamped Int64 state value, or nil when absent/unparseable.
+    func stampedInt64(_ key: StateKey) -> Int64? {
+        ((try? state(key)) ?? nil).flatMap(Int64.init)
+    }
+
+    /// Whether the source's AUTOINCREMENT `message` sequence has REWOUND
+    /// below the mirror's stamped watermark. The sequence is read through
+    /// the LIVE connection (it sees WAL state), and never decreases on a
+    /// given database — a rewind proves a restore regardless of journal
+    /// mode, inode, or header counter. Vacuously false when either side is
+    /// unknown (fixtures without AUTOINCREMENT, legacy stores).
+    public func sourceRowSequenceRewound(for chatDB: ChatDatabase) -> Bool {
+        guard let stamped = stampedInt64(.sourceRowSequence) else { return false }
+        guard let current = (try? chatDB.dbQueue.read { db in
+            try Int64.fetchOne(
+                db, sql: "SELECT seq FROM sqlite_sequence WHERE name = 'message'"
+            )
+        }) ?? nil else { return false }
         return current < stamped
     }
 
@@ -315,7 +361,15 @@ public final class IndexStore: @unchecked Sendable {
                     handle_id INTEGER,
                     associated_message_type INTEGER NOT NULL DEFAULT 0,
                     has_attachment INTEGER NOT NULL DEFAULT 0,
-                    balloon_bundle_id TEXT
+                    balloon_bundle_id TEXT,
+                    -- max(date_edited, date_retracted) of the SOURCE ROW
+                    -- VERSION this mirror row was ingested from. Serving
+                    -- requires live parity: a live stamp AHEAD means the
+                    -- body on file predates an edit; a live stamp BEHIND
+                    -- means the source was restored to before it. Either
+                    -- way the row must drop out of mirror results until
+                    -- re-ingest/rebuild.
+                    edit_stamp INTEGER NOT NULL DEFAULT 0
                 )
             """)
             // Indexes for the common filter pushdowns. date is the hot one
@@ -524,11 +578,24 @@ extension IndexStore {
         // backup can agree on every content probe. Legacy stores (no
         // stamp yet) adopt at the next catch-up instead.
         if !sourceFileIdentityMatches(chatDB.openedFileIdentity) { return .stale }
+        // A mirror with rows but NO provenance stamp has never been bound
+        // to any file — serving it against whatever is at the path now is
+        // exactly the legacy cold-swap hole (Codex round 8: a stampless
+        // store served a body absent from the source). Refuse until the
+        // first catch-up adopts (content-compared) or rebuilds.
+        if ((try? state(.sourceFileIdentity)) ?? nil)?.isEmpty != false {
+            return .stale
+        }
         // And the change-counter watermark: a restore can PRESERVE the
         // inode (cp over the file) — but it rewinds SQLite's monotonic
         // change counter below the stamp. Refuse until catch-up re-judges
         // (adopt-if-identical or rebuild).
         if sourceChangeCounterRewound(for: chatDB.url) { return .stale }
+        // WAL half of the same guarantee: the header counter does not
+        // advance per WAL checkpoint, but the AUTOINCREMENT sequence read
+        // through the live connection does grow with every insert — and a
+        // restored backup rewinds it.
+        if sourceRowSequenceRewound(for: chatDB) { return .stale }
         // MAX(ROWID) and the identity probes share ONE read transaction:
         // read separately, a rollback landing between them yields a verdict
         // about a max that no longer exists (Codex round 2 #4 — transient
@@ -992,12 +1059,35 @@ extension IndexStore {
         // File-identity binding: the mirror was built FROM a specific file;
         // a caller serving through a handle opened on a DIFFERENT file (a
         // swap while the app was closed) must not join this mirror's bodies
-        // to that source, even when every content probe agrees.
+        // to that source, even when every content probe agrees. A mirror
+        // with NO stamp was never bound to any file at all — refuse until
+        // catch-up adopts or rebuilds (the legacy cold-swap hole).
+        let stampedIdentity = try String.fetchOne(db, sql: """
+            SELECT value FROM \(schema).index_state WHERE key = ?
+            """, arguments: [StateKey.sourceFileIdentity.rawValue])
+        guard let stampedIdentity, !stampedIdentity.isEmpty else { return false }
         if let handleIdentity, !handleIdentity.isEmpty,
-           let stamped = try String.fetchOne(db, sql: """
+           stampedIdentity != handleIdentity {
+            return false
+        }
+        // AUTOINCREMENT sequence watermark, read in THIS transaction's
+        // snapshot: it grows with every insert on a live database and
+        // rewinds on a restore — including WAL restores the header counter
+        // can't see. (sqlite_sequence only exists when some table is
+        // AUTOINCREMENT — real chat.db's message table is; fixtures that
+        // aren't simply skip the check.)
+        if let stampedSeq = try String.fetchOne(db, sql: """
                SELECT value FROM \(schema).index_state WHERE key = ?
-               """, arguments: [StateKey.sourceFileIdentity.rawValue]),
-           !stamped.isEmpty, stamped != handleIdentity {
+               """, arguments: [StateKey.sourceRowSequence.rawValue])
+               .flatMap(Int64.init),
+           try Int.fetchOne(db, sql: """
+               SELECT COUNT(*) FROM main.sqlite_master
+               WHERE type = 'table' AND name = 'sqlite_sequence'
+               """) ?? 0 > 0,
+           let liveSeq = try Int64.fetchOne(db, sql: """
+               SELECT seq FROM main.sqlite_sequence WHERE name = 'message'
+               """),
+           liveSeq < stampedSeq {
             return false
         }
         // Change-counter watermark: a rewound counter proves a restore

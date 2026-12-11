@@ -1073,14 +1073,19 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         try queue.write { db in
             try db.execute(sql: """
                 CREATE TABLE message (
-                    ROWID INTEGER PRIMARY KEY,
+                    -- AUTOINCREMENT like the real chat.db: catch-up's
+                    -- provenance invariants read sqlite_sequence, and the
+                    -- fixture must exercise them rather than skip them.
+                    ROWID INTEGER PRIMARY KEY AUTOINCREMENT,
                     guid TEXT,
                     text TEXT,
                     attributedBody BLOB,
                     date INTEGER,
                     is_from_me INTEGER NOT NULL DEFAULT 0,
                     handle_id INTEGER,
-                    associated_message_type INTEGER NOT NULL DEFAULT 0
+                    associated_message_type INTEGER NOT NULL DEFAULT 0,
+                    date_edited INTEGER NOT NULL DEFAULT 0,
+                    date_retracted INTEGER NOT NULL DEFAULT 0
                 )
             """)
             try db.execute(sql: """
@@ -2826,7 +2831,7 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             try IndexBuilder.sourceMatchesMirror(
                 chatDBURL: sourceURL, store: store,
                 upTo: try store.lastIndexedROWID()
-            ),
+            ).matches,
             "byte-divergent bodies must not adopt"
         )
         XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6)
@@ -3117,5 +3122,453 @@ final class ConversationWindowRetrievalTests: XCTestCase {
 
         let reopened = try ChatDatabase(url: sourceURL)
         XCTAssertFalse(reopened.isDisplaced())
+    }
+
+    // MARK: - Round 9: WAL restores, edit-stamp parity, legacy refusal
+
+    /// Fold the WAL into the main file so byte-level backup/restore of the
+    /// main file alone is a complete database snapshot.
+    private func checkpointTruncate(_ queue: DatabaseQueue) throws {
+        try queue.writeWithoutTransaction { db in
+            _ = try Row.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+        }
+    }
+
+    private func enableWAL(_ queue: DatabaseQueue) throws {
+        try queue.writeWithoutTransaction { db in
+            _ = try Row.fetchOne(db, sql: "PRAGMA journal_mode=WAL")
+        }
+    }
+
+    private func removeWALSidecars(at url: URL) {
+        try? FileManager.default.removeItem(
+            at: URL(fileURLWithPath: url.path + "-wal"))
+        try? FileManager.default.removeItem(
+            at: URL(fileURLWithPath: url.path + "-shm"))
+    }
+
+    /// Restore `backup`'s bytes over the file (same inode) and return a
+    /// LIVE writable connection to the restored database. The connection
+    /// recovers the WAL state and keeps the -shm/-wal sidecars present for
+    /// the read-only opens under test — exactly production's shape, where
+    /// Messages.app always holds chat.db open. (A read-only open of a
+    /// WAL-mode file with no sidecars can fail with SQLITE_CANTOPEN.)
+    private func restoreBytes(_ backup: Data, at url: URL) throws -> DatabaseQueue {
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: backup)
+        try handle.close()
+        removeWALSidecars(at: url)
+        return try DatabaseQueue(path: url.path)
+    }
+
+    /// Codex round-8 killshot: in WAL mode the header change counter does
+    /// NOT advance — not even across TRUNCATE checkpoints — so an
+    /// inode-preserving restore left every file-level check green and the
+    /// mirror served the backup's world as `.ready` forever. The
+    /// AUTOINCREMENT sequence is the watermark that survives WAL: it is
+    /// read through the connection (sees WAL state), grows with every
+    /// insert, and a restored backup rewinds it.
+    func testAWALInodePreservingRestoreIsCaughtByTheSequenceWatermark() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try enableWAL(source)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // The "backup": main-file bytes with the WAL folded in.
+        try checkpointTruncate(source)
+        let backup = try Data(contentsOf: sourceURL)
+        let counterAtBackup = IndexBuilder.sourceChangeCounter(of: sourceURL)
+        let identityBefore = IndexBuilder.sourceFileIdentity(of: sourceURL)
+
+        // Life goes on: a new message lands, gets checkpointed into the
+        // main file, and the mirror catches up (stamping sequence = 7).
+        try appendSourceRow(
+            source, rowID: 7, chatID: 1, body: "alpha turn 6",
+            minuteOffset: 6, isFromMe: false, handleID: 101
+        )
+        try checkpointTruncate(source)
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
+        let counterAfterWrites = IndexBuilder.sourceChangeCounter(of: sourceURL)
+        try source.close()
+
+        // The restore, preserving the inode.
+        let anchor = try restoreBytes(backup, at: sourceURL)
+        defer { try? anchor.close() }
+        XCTAssertEqual(
+            IndexBuilder.sourceFileIdentity(of: sourceURL), identityBefore,
+            "the restore must have kept the inode for this repro to mean anything"
+        )
+        if counterAfterWrites == counterAtBackup {
+            // The WAL premise held on this SQLite build: the header counter
+            // never moved, so the counter watermark has NO rewind to see —
+            // exactly the blindness Codex measured.
+            XCTAssertFalse(store.sourceChangeCounterRewound(for: sourceURL))
+        }
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        XCTAssertTrue(
+            store.sourceRowSequenceRewound(for: chatDB),
+            "sqlite_sequence rewound 7 → 6; that is the restore's fingerprint"
+        )
+        XCTAssertEqual(
+            try store.freshness(against: chatDB), .stale,
+            "a rewound row sequence must refuse the mirror at serving time"
+        )
+
+        // Catch-up heals: the mirror's row 7 is missing from the restored
+        // source, so the comparison rebuilds to the restored truth.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta")
+            }, 6
+        )
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready)
+    }
+
+    /// An Apple edit changes a body IN PLACE below the checkpoint — no
+    /// ROWID moves, endpoints agree, freshness stays `.ready`. The mirror
+    /// row's ingested `edit_stamp` disagrees with the live row's, so the
+    /// FTS serve path must DROP the row (never the stale body) until
+    /// catch-up re-ingests it; and a WAL restore that REWINDS the stamp
+    /// afterwards must drop it again and rebuild at the next catch-up.
+    func testEditStampParityDropsStaleRowsAndCatchesAWALStampRewind() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try enableWAL(source)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // Pre-edit backup (the restore target for the second act).
+        try checkpointTruncate(source)
+        let backup = try Data(contentsOf: sourceURL)
+
+        // The edit: body rewritten in place, stamp set.
+        let editStamp = MessageDate.nanosecondsSinceMacEpoch(
+            from: Date(timeIntervalSince1970: 1_700_000_600)
+        )
+        try source.write { db in
+            try db.execute(sql: """
+                UPDATE message
+                SET text = 'alpha turn 3 but better', date_edited = ?
+                WHERE ROWID = 4
+                """, arguments: [editStamp])
+        }
+        try checkpointTruncate(source)
+
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        // Scoped so the read-only handle CLOSES before the byte surgery:
+        // truncating the main file under a live mapped -shm gives later
+        // opens SQLITE_IOERR.
+        do {
+            let chatDB = try ChatDatabase(url: sourceURL)
+            XCTAssertEqual(
+                try store.freshness(against: chatDB), .ready,
+                "an in-place edit is invisible to every ROWID/endpoint gate — the point"
+            )
+            let searcher = FTSSearcher(store: store, chatDB: chatDB, contacts: contacts)
+            let beforeReingest = try searcher.search(phrase: "alpha")
+            XCTAssertFalse(
+                beforeReingest.contains { $0.message.body.contains("alpha turn 3") },
+                "neither the stale mirror body nor any version of the edited row may serve before re-ingest"
+            )
+            XCTAssertEqual(
+                beforeReingest.count, 5,
+                "the other five rows keep serving from the mirror"
+            )
+
+            // Catch-up re-ingests by STAMP (no new ROWIDs anywhere) — the
+            // row returns with its edited body.
+            XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+            let afterReingest = try searcher.search(phrase: "alpha")
+            XCTAssertTrue(
+                afterReingest.contains { $0.message.body == "alpha turn 3 but better" }
+            )
+            XCTAssertEqual(afterReingest.count, 6)
+        }
+
+        // Act two: restore the PRE-EDIT backup over the same inode. WAL
+        // keeps the header counter still; the sequence is unchanged (no
+        // inserts since) — only the stamp rewound. Serving must drop the
+        // row (its mirror body says "but better"; the live row does not),
+        // and catch-up must notice the impossible stamp rewind and rebuild.
+        try source.close()
+        let anchor = try restoreBytes(backup, at: sourceURL)
+        defer { try? anchor.close() }
+        let freshDB = try ChatDatabase(url: sourceURL)
+        let postRestore = FTSSearcher(store: store, chatDB: freshDB, contacts: contacts)
+        let served = try postRestore.search(phrase: "alpha")
+        XCTAssertFalse(
+            served.contains { $0.message.body.contains("but better") },
+            "the restored source never had the edited body — serving it would invent history"
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6)
+        let healed = try postRestore.search(phrase: "alpha")
+        XCTAssertTrue(healed.contains { $0.message.body == "alpha turn 3" })
+        XCTAssertEqual(healed.count, 6)
+        XCTAssertEqual(try store.freshness(against: freshDB), .ready)
+    }
+
+    /// Restores can also RESURRECT deleted rows without adding any — the
+    /// row count grows while the AUTOINCREMENT sequence stands still, a
+    /// transition no live database can produce. File-level evidence is
+    /// blind in WAL; the catch-up invariant must catch it, or the mirror
+    /// (rebuilt after the deletion) would stay missing the resurrected
+    /// row forever.
+    func testARestoreThatResurrectsDeletedRowsIsCaughtAtCatchUp() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try enableWAL(source)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        // Backup BEFORE the deletion.
+        try checkpointTruncate(source)
+        let backup = try Data(contentsOf: sourceURL)
+
+        try source.write { db in
+            try db.execute(sql: "DELETE FROM message WHERE ROWID = 3")
+            try db.execute(sql: "DELETE FROM chat_message_join WHERE message_id = 3")
+        }
+        try checkpointTruncate(source)
+        // Mirror built AFTER the deletion: 5 rows, sequence 6, count 5.
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta")
+            }, 5
+        )
+
+        try source.close()
+        let anchor = try restoreBytes(backup, at: sourceURL)
+        defer { try? anchor.close() }
+
+        // Count 5 → 6 with the sequence still at 6: impossible live, so
+        // catch-up re-judges — the mirror lacks row 3 and rebuilds.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta")
+            }, 6
+        )
+        let chatDB = try ChatDatabase(url: sourceURL)
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready)
+    }
+
+    /// A mirror with rows but NO provenance stamp has never been bound to
+    /// any file. Round 8 proved the hole: rename a divergent database over
+    /// the path while the app is closed and the stampless store serves its
+    /// old bodies as `.ready` until the first catch-up. Serving must
+    /// refuse BEFORE adoption, not after.
+    func testALegacyStoreRefusesToServeBeforeItsFirstAdoption() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // Devolve to a legacy store: erase every provenance stamp.
+        try store.setState(.sourceFileIdentity, value: "")
+        try store.setState(.sourceChangeCounter, value: "")
+        try store.setState(.sourceRowSequence, value: "")
+        try store.setState(.sourceRowCount, value: "")
+
+        let chatDB = try ChatDatabase(url: sourceURL)
+        XCTAssertEqual(
+            try store.freshness(against: chatDB), .stale,
+            "no stamp = no binding = no service"
+        )
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let searcher = FTSSearcher(store: store, chatDB: chatDB, contacts: contacts)
+        // The attached gate refuses too; the searcher's internal fallback
+        // still serves correct SOURCE results.
+        let served = try searcher.search(phrase: "alpha")
+        XCTAssertEqual(served.count, 6)
+
+        // First catch-up adopts (content identical) and service resumes.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 0)
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready)
+    }
+
+    /// Synchronous on purpose: from an async test, `DatabaseQueue.write`
+    /// resolves to GRDB's async overload.
+    private func rehomeMessage(
+        _ queue: DatabaseQueue, messageID: Int64, toChat chatID: Int64
+    ) throws {
+        try queue.write { db in
+            try db.execute(
+                sql: "UPDATE chat_message_join SET chat_id = ? WHERE message_id = ?",
+                arguments: [chatID, messageID]
+            )
+        }
+    }
+
+    /// Codex round-8: a query scoped to TWO chats stitched a hero that had
+    /// been re-homed to the OTHER scoped chat onto the nominating chat's
+    /// replies — GUID-in-scope alone admitted it. One exchange is one
+    /// conversation: a member must belong to the NOMINATING chat AND be in
+    /// scope, or drop out.
+    func testScopedTwoChatExchangeDoesNotStitchAReHomedHero() async throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 2, displayName: "Trip Crew A")
+        try insertSourceChat(source, chatID: 3, displayName: "Trip Crew B")
+        let chat2Bodies = [
+            "who has the camping checklist",
+            "I can bring the stove",
+            "camping tent recommendation anyone",
+            "the big orange tent worked great",
+        ]
+        for (index, body) in chat2Bodies.enumerated() {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 2, body: body,
+                minuteOffset: index, isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        for index in 0..<4 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 5), chatID: 3,
+                body: "budget spreadsheet update \(index)",
+                minuteOffset: index, isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // The re-home: the hero now joins ONLY the other scoped chat.
+        try rehomeMessage(source, messageID: 3, toChat: 3)
+
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let chatDB = try ChatDatabase(url: sourceURL)
+        let tools = MessageSearchTools(
+            instr: MessageSearch(database: chatDB, contacts: contacts),
+            fts: FTSSearcher(store: store, chatDB: chatDB, contacts: contacts),
+            indexStore: store,
+            chatDB: chatDB
+        )
+        // "Trip Crew" scopes BOTH chats — the round-8 shape.
+        let outcome = try await tools.hybridSearch(HybridMessageRetrievalRequest(
+            semanticQuery: "camping tent",
+            chat: "Trip Crew",
+            dateRange: nil,
+            limit: 4
+        ))
+        let candidates = try XCTUnwrap(outcome).candidates
+        XCTAssertFalse(
+            candidates.contains { $0.message.id == 3 },
+            "the re-homed hero belongs to no exchange of the nominating chat anymore"
+        )
+        XCTAssertTrue(
+            candidates.contains { $0.message.body == "who has the camping checklist" },
+            "the rest of the nominating chat's exchange still serves"
+        )
+        XCTAssertTrue(
+            candidates.allSatisfy { $0.message.chatRowID == 2 },
+            "one exchange = one chat; nothing from the other scoped chat may stitch in"
+        )
+        for exchange in try XCTUnwrap(outcome).exchanges {
+            XCTAssertTrue(exchange.messages.allSatisfy { $0.message.chatRowID == 2 })
+        }
+    }
+
+    /// Member capture must refuse a window whose SPAN or SIZE moved
+    /// between ranking and capture, even when id + chat + anchor all
+    /// coincide — a rebuild from a replacement source can reuse all three
+    /// numerics (Codex round 8 served a replacement group's exchange that
+    /// way).
+    func testWindowMemberCaptureRefusesASpanShiftedWindow() throws {
+        let (store, directory) = try tempStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        for index in 0..<4 {
+            try insertSourceMessage(
+                store: store, rowID: Int64(index + 1), chatID: 7,
+                body: "camping trip plan \(index)", minuteOffset: index,
+                isFromMe: index.isMultiple(of: 2),
+                handleID: index.isMultiple(of: 2) ? nil : 101
+            )
+        }
+        let windowID = try insertWindow(
+            store: store, chatID: 7, body: "camping trip plan",
+            memberIDs: [1, 2, 3, 4], fromMe: [true, false, true, false],
+            handleIDs: [nil, 101, nil, 101]
+        )
+        let truth = try store.dbQueue.read { db in
+            try Row.fetchOne(db, sql: """
+                SELECT chat_id, anchor_rowid, start_date, end_date, message_count
+                FROM conversation_window WHERE id = ?
+                """, arguments: [windowID])
+        }
+        let key = ConversationWindowIndex.RankedWindowKey(
+            id: windowID,
+            chatID: try XCTUnwrap(truth?["chat_id"] as Int64?),
+            anchorRowID: try XCTUnwrap(truth?["anchor_rowid"] as Int64?),
+            startDate: try XCTUnwrap(truth?["start_date"] as Int64?),
+            endDate: try XCTUnwrap(truth?["end_date"] as Int64?),
+            messageCount: try XCTUnwrap(truth?["message_count"] as Int64?)
+        )
+        let captured = try ConversationWindowIndex.members(for: [key], store: store)
+        XCTAssertEqual(captured[windowID]?.map(\.rowid), [1, 2, 3, 4])
+
+        // The "rebuild": same id, same chat, same anchor — different span
+        // (what a replacement source's coincidental reuse looks like).
+        let shifted = ConversationWindowIndex.RankedWindowKey(
+            id: key.id, chatID: key.chatID, anchorRowID: key.anchorRowID,
+            startDate: key.startDate + 1, endDate: key.endDate,
+            messageCount: key.messageCount
+        )
+        let refused = try ConversationWindowIndex.members(for: [shifted], store: store)
+        XCTAssertNil(
+            refused[windowID],
+            "a moved span is a different conversation wearing the same numbers"
+        )
+        let shrunk = ConversationWindowIndex.RankedWindowKey(
+            id: key.id, chatID: key.chatID, anchorRowID: key.anchorRowID,
+            startDate: key.startDate, endDate: key.endDate,
+            messageCount: key.messageCount - 1
+        )
+        XCTAssertNil(try ConversationWindowIndex.members(for: [shrunk], store: store)[windowID])
     }
 }

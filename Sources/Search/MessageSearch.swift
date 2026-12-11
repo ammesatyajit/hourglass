@@ -229,7 +229,8 @@ public struct MessageSearch: Sendable {
         now: Date = Date(),
         caseSensitive: Bool = false,
         order: SortOrder = .descending,
-        after cursor: PageCursor? = nil
+        after cursor: PageCursor? = nil,
+        inSnapshot: ((Database, [Int64]) throws -> Void)? = nil
     ) throws -> [Result] {
 
         let parsed = Self.parseQuery(phrase, contacts: contacts, now: now)
@@ -346,6 +347,15 @@ public struct MessageSearch: Sendable {
                     """, arguments: [chatID])
                 snapshotHandles[chatID] = raws.map { Handle(raw: $0) }
             }
+            // Continuity probe, INSIDE the serving snapshot: the caller's
+            // interval baseline/verification must describe exactly the
+            // data these rows came from. Computing it in any later read
+            // leaves a gap a concurrent edit can hide in — Codex round 8
+            // landed one 107 ms after the page read and 19 ms before an
+            // out-of-snapshot baseline, and the stale page then survived
+            // to exhaustion. Raw candidate dates (superset of the refined
+            // results) bound the span.
+            try inSnapshot?(db, fetched.compactMap { $0["date"] as Int64? })
             return fetched
         }
 

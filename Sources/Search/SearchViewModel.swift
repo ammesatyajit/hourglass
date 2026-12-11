@@ -152,7 +152,14 @@ public final class SearchViewModel {
     /// cancel the old scan mid-hydration (the engines check
     /// `Task.checkCancellation` every 256 rows) instead of letting
     /// discarded work finish and hog CPU behind the live search.
-    private var activeSearchTask: Task<Result<[MessageSearch.Result], Error>, Never>?
+    /// One live search's engine output: the rows plus the interval
+    /// baseline recorded inside the engine's serving snapshot.
+    private struct SearchOutcome: Sendable {
+        let results: [MessageSearch.Result]
+        let baseline: TraversedInterval?
+        let detectedColumns: (edited: Bool, retracted: Bool)?
+    }
+    private var activeSearchTask: Task<Result<SearchOutcome, Error>, Never>?
 
     // MARK: - Pagination (reach EVERYTHING, one capped page at a time)
 
@@ -270,6 +277,48 @@ public final class SearchViewModel {
         return true
     }
 
+    /// Exact point check of every DISPLAYED chat's group label against the
+    /// live `chat.display_name`. This replaced a checksum hash term: any
+    /// cheap additive hash has collisions an ordinary rename can hit
+    /// (Codex round 8 renamed 'Old Name' → 'Old Game' — same length, same
+    /// first character), while the displayed-chat set is tiny, so the
+    /// exact comparison costs a handful of point lookups. NULL and ''
+    /// both mean "no group name" (1:1 labels come from contacts, not from
+    /// `display_name`, and are out of scope here).
+    private func displayedChatLabelsCurrent() -> Bool {
+        guard let db = database else { return false }
+        var expected: [Int64: String] = [:]
+        for r in results {
+            let chatID = r.message.chatRowID
+            if expected[chatID] == nil {
+                expected[chatID] = r.message.chatDisplayName ?? ""
+            }
+        }
+        guard !expected.isEmpty else { return true }
+        let ids = Array(expected.keys)
+        let placeholders = Array(repeating: "?", count: ids.count)
+            .joined(separator: ",")
+        let live: [Int64: String]? = (try? db.dbQueue.read { d in
+            let rows = try Row.fetchAll(d, sql: """
+                SELECT ROWID AS rowid, display_name AS name
+                FROM chat WHERE ROWID IN (\(placeholders))
+                """, arguments: StatementArguments(ids))
+            var out: [Int64: String] = [:]
+            for row in rows {
+                guard let rowid: Int64 = row["rowid"] else { continue }
+                out[rowid] = (row["name"] as String?) ?? ""
+            }
+            return out
+        }) ?? nil
+        guard let live else { return false }
+        for (chatID, name) in expected {
+            // A displayed chat that vanished outright is a bigger change
+            // than a rename — same verdict.
+            guard live[chatID] == name else { return false }
+        }
+        return true
+    }
+
     /// Fingerprint of the SOURCE's activity inside the date interval the
     /// loaded pages span. The per-row `(ROWID, guid)` check proves every
     /// displayed row still exists; it cannot see changes to QUERY
@@ -285,11 +334,10 @@ public final class SearchViewModel {
         var count: Int64 = 0
         var rowSum: Int64 = 0
         var editCount: Int64 = 0
-        var editSecSum: Int64 = 0
+        var editModSum: Int64 = 0
         var retractCount: Int64 = 0
-        var retractSecSum: Int64 = 0
+        var retractModSum: Int64 = 0
         var homeSum: Int64 = 0
-        var labelSum: Int64 = 0
 
         /// Every term is a COUNT/SUM, so checksums over DISJOINT date
         /// ranges add — appends extend the recorded interval by verifying
@@ -300,11 +348,10 @@ public final class SearchViewModel {
                 count: a.count &+ b.count,
                 rowSum: a.rowSum &+ b.rowSum,
                 editCount: a.editCount &+ b.editCount,
-                editSecSum: a.editSecSum &+ b.editSecSum,
+                editModSum: a.editModSum &+ b.editModSum,
                 retractCount: a.retractCount &+ b.retractCount,
-                retractSecSum: a.retractSecSum &+ b.retractSecSum,
-                homeSum: a.homeSum &+ b.homeSum,
-                labelSum: a.labelSum &+ b.labelSum
+                retractModSum: a.retractModSum &+ b.retractModSum,
+                homeSum: a.homeSum &+ b.homeSum
             )
         }
     }
@@ -323,12 +370,20 @@ public final class SearchViewModel {
     /// Marks the next `search()` as an internal continuity restart (keeps
     /// the streak) rather than a user action (resets it).
     private var intervalRestartIsInternal = false
-    /// One-shot: the next `search()` must serve from the SOURCE engine.
-    /// Set when the checksum caught a change — the mirror may not have
+    /// STICKY until the next user-initiated search: every page of the
+    /// current list must serve from the SOURCE engine. Set when a
+    /// continuity check caught a change — the mirror may not have
     /// re-ingested it yet (its gates key on ROWID parity, and an edit
-    /// changes no ROWID), and a restart that re-serves the pre-edit mirror
-    /// reproduces exactly the wrong page it was meant to fix.
-    private var preferSourceEngineOnce = false
+    /// changes no ROWID). A one-shot version protected only page one;
+    /// page two re-picked the stale mirror and appended the edited-away
+    /// row right back (Codex round 8).
+    private var requireSourceEngineForList = false
+    /// One-shot: after the in-flight `search()` publishes, disarm
+    /// pagination regardless of page size. Set by the restart-budget
+    /// exhaustion path — the FINAL restart shows current truth, then the
+    /// churning span stops advertising more pages instead of freezing
+    /// known-stale rows on screen (Codex round 8).
+    private var suspendPaginationAfterSearch = false
 
     /// Whether this source schema carries the edit/retract stamps (older
     /// macOS lacks them). nil = discovery failed (BUSY) — NOT cached, and
@@ -337,27 +392,48 @@ public final class SearchViewModel {
     private nonisolated static func detectEditColumns(
         _ db: ChatDatabase
     ) -> (edited: Bool, retracted: Bool)? {
-        try? db.dbQueue.read { d -> (Bool, Bool) in
-            let cols = try String.fetchAll(
-                d, sql: "SELECT name FROM pragma_table_info('message')"
-            )
-            return (cols.contains("date_edited"), cols.contains("date_retracted"))
-        }
+        try? db.dbQueue.read { d in detectEditColumns(in: d) }
     }
 
-    /// One aggregate scan over [loRaw, hiRaw] (inclusive). All terms are
-    /// additive COUNT/SUMs:
+    private nonisolated static func detectEditColumns(
+        in d: Database
+    ) -> (edited: Bool, retracted: Bool)? {
+        guard let cols = try? String.fetchAll(
+            d, sql: "SELECT name FROM pragma_table_info('message')"
+        ) else { return nil }
+        return (cols.contains("date_edited"), cols.contains("date_retracted"))
+    }
+
+    /// One aggregate scan over [loRaw, hiRaw] (inclusive, Mac-epoch
+    /// NANOSECOND wall interval — a seconds-form branch covers legacy rows
+    /// whose RAW date is in seconds; a displayed legacy row used to sit
+    /// outside the nano-only predicate entirely, Codex round 8). All terms
+    /// are additive COUNT/SUMs:
     ///   - count + rowSum: any insert/delete (restores add rows with fresh
     ///     AUTOINCREMENT ROWIDs even at old dates);
-    ///   - edit/retract COUNT + second-scaled SUM: any newly stamped row,
+    ///   - edit/retract COUNT + modular stamp SUM: any newly stamped row,
     ///     INCLUDING a delayed iCloud edit whose stamp sorts below another
-    ///     row's (a MAX-based term missed exactly that — Codex round 7);
-    ///     seconds-scale keeps the sum far from Int64 overflow;
-    ///   - homeSum (ROWID × chat): re-homes;
-    ///   - labelSum (ROWID × display-name length/first-char mix): group
-    ///     renames, which otherwise leave old labels on displayed rows.
+    ///     row's, and a RE-edit within the same second (a seconds-scaled
+    ///     sum collided on exactly that — Codex round 8; the mod keeps the
+    ///     sum far from Int64 overflow while every nanosecond change
+    ///     moves it);
+    ///   - homeSum (ROWID × chat): re-homes.
+    /// Group-rename detection is NOT a checksum term: displayed chat
+    /// labels are point-checked exactly at append time (same-length
+    /// same-first-char renames beat any cheap hash — Codex round 8).
     private nonisolated static func intervalChecksum(
         db: ChatDatabase,
+        loRaw: Int64,
+        hiRaw: Int64,
+        editColumns: (edited: Bool, retracted: Bool)
+    ) -> IntervalChecksum? {
+        (try? db.dbQueue.read { d in
+            intervalChecksum(in: d, loRaw: loRaw, hiRaw: hiRaw, editColumns: editColumns)
+        }) ?? nil
+    }
+
+    private nonisolated static func intervalChecksum(
+        in d: Database,
         loRaw: Int64,
         hiRaw: Int64,
         editColumns: (edited: Bool, retracted: Bool)
@@ -366,41 +442,42 @@ public final class SearchViewModel {
         let editN = editColumns.edited
             ? "COUNT(CASE WHEN m.date_edited <> 0 THEN 1 END)" : "0"
         let editS = editColumns.edited
-            ? "COALESCE(SUM(m.date_edited / 1000000000), 0)" : "0"
+            ? "COALESCE(SUM(m.date_edited % 1000000007), 0)" : "0"
         let retractN = editColumns.retracted
             ? "COUNT(CASE WHEN m.date_retracted <> 0 THEN 1 END)" : "0"
         let retractS = editColumns.retracted
-            ? "COALESCE(SUM(m.date_retracted / 1000000000), 0)" : "0"
-        return (try? db.dbQueue.read { d -> IntervalChecksum? in
-            guard let row = try Row.fetchOne(d, sql: """
-                SELECT COUNT(*)                        AS n,
-                       COALESCE(SUM(m.ROWID), 0)       AS rowsum,
-                       \(editN)                        AS editn,
-                       \(editS)                        AS editsum,
-                       \(retractN)                     AS retractn,
-                       \(retractS)                     AS retractsum,
-                       COALESCE(SUM(m.ROWID * COALESCE(cmj.chat_id, 0)), 0)
-                                                       AS homesum,
-                       COALESCE(SUM(m.ROWID * (
-                           LENGTH(COALESCE(ch.display_name, '')) * 31
-                           + COALESCE(UNICODE(SUBSTR(ch.display_name, 1, 1)), 0)
-                           + 1)), 0)                   AS labelsum
-                FROM message m
-                LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-                LEFT JOIN chat ch ON ch.ROWID = cmj.chat_id
-                WHERE m.date >= ? AND m.date <= ?
-                """, arguments: [loRaw, hiRaw]) else { return nil }
-            return IntervalChecksum(
-                count: (row["n"] as Int64?) ?? 0,
-                rowSum: (row["rowsum"] as Int64?) ?? 0,
-                editCount: (row["editn"] as Int64?) ?? 0,
-                editSecSum: (row["editsum"] as Int64?) ?? 0,
-                retractCount: (row["retractn"] as Int64?) ?? 0,
-                retractSecSum: (row["retractsum"] as Int64?) ?? 0,
-                homeSum: (row["homesum"] as Int64?) ?? 0,
-                labelSum: (row["labelsum"] as Int64?) ?? 0
-            )
-        }) ?? nil
+            ? "COALESCE(SUM(m.date_retracted % 1000000007), 0)" : "0"
+        // Legacy (pre-10.13) rows store `date` in SECONDS since 2001. A
+        // seconds row s belongs to the nano interval iff s*1e9 does, i.e.
+        // s ∈ [⌈loRaw/1e9⌉, ⌊hiRaw/1e9⌋] — ceil/floor EXACTLY, so adjacent
+        // nano slices map to disjoint seconds ranges and extension stays
+        // additive (a padded overlap would double-count a boundary legacy
+        // row and fake a restart).
+        let loSec = (loRaw + 999_999_999) / 1_000_000_000
+        let hiSec = hiRaw / 1_000_000_000
+        guard let row = try? Row.fetchOne(d, sql: """
+            SELECT COUNT(*)                        AS n,
+                   COALESCE(SUM(m.ROWID), 0)       AS rowsum,
+                   \(editN)                        AS editn,
+                   \(editS)                        AS editsum,
+                   \(retractN)                     AS retractn,
+                   \(retractS)                     AS retractsum,
+                   COALESCE(SUM(m.ROWID * COALESCE(cmj.chat_id, 0)), 0)
+                                                   AS homesum
+            FROM message m
+            LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+            WHERE (m.date > 1000000000000 AND m.date >= ? AND m.date <= ?)
+               OR (m.date <= 1000000000000 AND m.date >= ? AND m.date <= ?)
+            """, arguments: [loRaw, hiRaw, loSec, hiSec]) else { return nil }
+        return IntervalChecksum(
+            count: (row["n"] as Int64?) ?? 0,
+            rowSum: (row["rowsum"] as Int64?) ?? 0,
+            editCount: (row["editn"] as Int64?) ?? 0,
+            editModSum: (row["editsum"] as Int64?) ?? 0,
+            retractCount: (row["retractn"] as Int64?) ?? 0,
+            retractModSum: (row["retractsum"] as Int64?) ?? 0,
+            homeSum: (row["homesum"] as Int64?) ?? 0
+        )
     }
 
     /// 2 ms of slack absorbs Date↔raw Double rounding (≤ ~128 ns at the
@@ -423,6 +500,24 @@ public final class SearchViewModel {
             MessageDate.nanosecondsSinceMacEpoch(from: lo) - intervalPadNanoseconds,
             MessageDate.nanosecondsSinceMacEpoch(from: hi) + intervalPadNanoseconds
         )
+    }
+
+    /// Bounds from RAW engine dates (the in-snapshot probe hands us the
+    /// candidate rows' `m.date` values directly). Legacy seconds-form
+    /// values are normalized to the nanosecond wall scale the interval
+    /// lives on; the checksum's own seconds branch maps them back.
+    private nonisolated static func intervalBounds(
+        ofRawDates dates: [Int64]
+    ) -> (loRaw: Int64, hiRaw: Int64)? {
+        var lo = Int64.max
+        var hi = Int64.min
+        for raw in dates {
+            let ns = raw <= 1_000_000_000_000 ? raw &* 1_000_000_000 : raw
+            if ns < lo { lo = ns }
+            if ns > hi { hi = ns }
+        }
+        guard lo <= hi else { return nil }
+        return (lo - intervalPadNanoseconds, hi + intervalPadNanoseconds)
     }
 
     /// Stamp the interval the current `results` span. Runs its scan OFF
@@ -461,9 +556,9 @@ public final class SearchViewModel {
         case unverifiable
     }
     private nonisolated static func verifyAndExtendInterval(
-        db: ChatDatabase,
+        in d: Database,
         recorded: TraversedInterval?,
-        page: [MessageSearch.Result],
+        candidateRawDates: [Int64],
         editColumns: (edited: Bool, retracted: Bool)?
     ) -> IntervalVerdict {
         guard let editColumns else { return .unverifiable }
@@ -474,13 +569,15 @@ public final class SearchViewModel {
             return .changed
         }
         guard let now = intervalChecksum(
-            db: db, loRaw: recorded.loRaw, hiRaw: recorded.hiRaw,
+            in: d, loRaw: recorded.loRaw, hiRaw: recorded.hiRaw,
             editColumns: editColumns
         ) else { return .unverifiable }
         guard now == recorded.checksum else { return .changed }
         // Verified. Extend by the page's protrusion beyond the recorded
-        // span (disjoint slices; checksums add).
-        guard let pageBounds = intervalBounds(of: page) else {
+        // span (disjoint slices; checksums add). Candidate dates bound a
+        // SUPERSET of the refined page — a wider verified span is strictly
+        // stricter, never admits more.
+        guard let pageBounds = intervalBounds(ofRawDates: candidateRawDates) else {
             return .current(extended: recorded)
         }
         var total = now
@@ -488,14 +585,14 @@ public final class SearchViewModel {
         let newHi = max(recorded.hiRaw, pageBounds.hiRaw)
         if newLo < recorded.loRaw {
             guard let slice = intervalChecksum(
-                db: db, loRaw: newLo, hiRaw: recorded.loRaw - 1,
+                in: d, loRaw: newLo, hiRaw: recorded.loRaw - 1,
                 editColumns: editColumns
             ) else { return .current(extended: nil) }
             total = total + slice
         }
         if newHi > recorded.hiRaw {
             guard let slice = intervalChecksum(
-                db: db, loRaw: recorded.hiRaw + 1, hiRaw: newHi,
+                in: d, loRaw: recorded.hiRaw + 1, hiRaw: newHi,
                 editColumns: editColumns
             ) else { return .current(extended: nil) }
             total = total + slice
@@ -503,6 +600,26 @@ public final class SearchViewModel {
         return .current(extended: TraversedInterval(
             loRaw: newLo, hiRaw: newHi, checksum: total
         ))
+    }
+
+    /// Shared continuity-restart path for a DETECTED CHANGE mid-pagination
+    /// (interval checksum, label point check). Restarts from page one on
+    /// SOURCE truth — sticky for every page of the restarted list, because
+    /// the change the check caught (an edit, say) moves no ROWID and the
+    /// mirror's parity gates can still read `.ready` while its bodies
+    /// predate it. Bounded: sustained writes inside the displayed span
+    /// must not loop forever, so past the budget the restart is FINAL —
+    /// it still refreshes to current truth (freezing the known-stale list
+    /// on screen kept an edited-away hit visible indefinitely, Codex
+    /// round 8) but pagination stays down until the user searches again.
+    private func continuityRestart() async {
+        intervalRestartStreak += 1
+        intervalRestartIsInternal = true
+        requireSourceEngineForList = true
+        if intervalRestartStreak > 3 {
+            suspendPaginationAfterSearch = true
+        }
+        await search()
     }
 
     /// Fetch the next (older) page of the CURRENT query and append it.
@@ -548,7 +665,13 @@ public final class SearchViewModel {
         // the loaded pages describe a database that no longer exists, so
         // restart from page one rather than extend them.
         let useFTS: Bool
-        if let store = indexStore, let chatDB = database {
+        if requireSourceEngineForList {
+            // A continuity check already caught the mirror lagging a
+            // change for THIS list — every further page stays on source
+            // truth (a one-shot flag protected only page one; page two
+            // re-picked the mirror and appended the stale row back).
+            useFTS = false
+        } else if let store = indexStore, let chatDB = database {
             switch (try? store.freshness(against: chatDB)) ?? .missing {
             case .ready:
                 useFTS = true
@@ -576,7 +699,6 @@ public final class SearchViewModel {
         // take hundreds of milliseconds and must not block the main actor.
         let recordedInterval = traversedInterval
         let knownEditColumns = sourceEditColumns
-        let intervalDB = database
         struct PageOutcome: Sendable {
             let page: [MessageSearch.Result]
             let verdict: IntervalVerdict
@@ -584,30 +706,38 @@ public final class SearchViewModel {
         }
         let pageTask = Task.detached(priority: .userInitiated) {
             do {
+                // Verify + extend INSIDE the engine's serving snapshot:
+                // the verdict is then about exactly the data the page rows
+                // came from. Out-of-snapshot verification left a gap a
+                // concurrent edit could hide in — Codex round 8 landed one
+                // between the page read and the checksum read, and the
+                // stale page survived to exhaustion. (If the engine
+                // returns without serving — empty parse, zero candidates —
+                // the probe never runs and the verdict stays unverifiable,
+                // which disarms instead of extending.)
+                var verdict: IntervalVerdict = .unverifiable
+                var cols = knownEditColumns
+                let probe: (Database, [Int64]) throws -> Void = { d, dates in
+                    let detected = cols ?? Self.detectEditColumns(in: d)
+                    cols = detected
+                    verdict = Self.verifyAndExtendInterval(
+                        in: d, recorded: recordedInterval,
+                        candidateRawDates: dates, editColumns: detected
+                    )
+                }
                 let res: [MessageSearch.Result]
                 if useFTS, let fts {
                     res = try fts.search(
                         phrase: phrase, person: person, dateRange: range,
                         limit: Self.liveResultCap, caseSensitive: caseSensitive,
-                        order: order, after: cursor
+                        order: order, after: cursor, inSnapshot: probe
                     )
                 } else {
                     res = try instrEngine.search(
                         phrase: phrase, person: person, dateRange: range,
                         limit: Self.liveResultCap, caseSensitive: caseSensitive,
-                        order: order, after: cursor
+                        order: order, after: cursor, inSnapshot: probe
                     )
-                }
-                let cols = knownEditColumns
-                    ?? intervalDB.flatMap { Self.detectEditColumns($0) }
-                let verdict: IntervalVerdict
-                if let intervalDB {
-                    verdict = Self.verifyAndExtendInterval(
-                        db: intervalDB, recorded: recordedInterval,
-                        page: res, editColumns: cols
-                    )
-                } else {
-                    verdict = .unverifiable
                 }
                 return Result<PageOutcome, Error>.success(PageOutcome(
                     page: res, verdict: verdict, detectedColumns: cols
@@ -663,6 +793,14 @@ public final class SearchViewModel {
                 await search()
                 return
             }
+            // Labels too: a group rename changes no row identity, but
+            // every displayed row of that chat now carries a stale name.
+            // Exact point check — restart through the budgeted continuity
+            // path (it is a detected CHANGE, not a restore).
+            guard displayedChatLabelsCurrent() else {
+                await continuityRestart()
+                return
+            }
             // Existence of every displayed row is necessary, not
             // sufficient: query MEMBERSHIP in the traversed interval can
             // change while every (ROWID, guid) survives — a restore adds
@@ -685,21 +823,7 @@ public final class SearchViewModel {
                         return
                     }
                 }
-                // Bounded restarts: sustained writes INSIDE the displayed
-                // span must not loop forever — after the budget, keep the
-                // list as-is and stop advertising more.
-                intervalRestartStreak += 1
-                if intervalRestartStreak > 3 {
-                    canLoadOlder = false
-                    return
-                }
-                // The restart must serve SOURCE truth: the change the
-                // checksum caught (an edit, say) moves no ROWID, so the
-                // mirror's parity gates can still read `.ready` while its
-                // bodies predate the change.
-                intervalRestartIsInternal = true
-                preferSourceEngineOnce = true
-                await search()
+                await continuityRestart()
                 return
             case .unverifiable:
                 // Can't prove the interval either way (checksum read kept
@@ -829,7 +953,8 @@ public final class SearchViewModel {
         sourceEditColumns = nil
         intervalRestartStreak = 0
         intervalRestartIsInternal = false
-        preferSourceEngineOnce = false
+        requireSourceEngineForList = false
+        suspendPaginationAfterSearch = false
         self.instrEngine = MessageSearch(database: fresh, contacts: resolvedContacts)
         if let store = indexStore {
             self.ftsEngine = FTSSearcher(store: store, chatDB: fresh, contacts: resolvedContacts)
@@ -892,6 +1017,17 @@ public final class SearchViewModel {
         self.instrEngine = MessageSearch(database: db, contacts: resolvedContacts)
         self.ftsEngine = nil
         self.indexStore = nil
+        self.setupError = nil
+        self.database = db
+    }
+
+    /// Same seam with an FTS mirror attached, for continuity tests that
+    /// need BOTH engines live (sticky source-engine behavior, mirror-lag
+    /// serving).
+    func attachDatabaseForTesting(_ db: ChatDatabase, store: IndexStore) {
+        self.instrEngine = MessageSearch(database: db, contacts: resolvedContacts)
+        self.indexStore = store
+        self.ftsEngine = FTSSearcher(store: store, chatDB: db, contacts: resolvedContacts)
         self.setupError = nil
         self.database = db
     }
@@ -1207,6 +1343,11 @@ public final class SearchViewModel {
             intervalRestartIsInternal = false
         } else {
             intervalRestartStreak = 0
+            // A user search also ends the sticky source-engine sentence
+            // and any pending pagination suspension — both belong to the
+            // list the user just abandoned.
+            requireSourceEngineForList = false
+            suspendPaginationAfterSearch = false
         }
         // Reopen BEFORE binding any engine: a restored/renamed chat.db
         // leaves the open handle reading the old unlinked file, and the
@@ -1249,12 +1390,13 @@ public final class SearchViewModel {
         let invalidDateTokens = MessageSearch.parseQuery(phrase).invalidDateTokens
         // Decide which engine to use. Cheap (microsecond) freshness check.
         // A continuity restart that was TRIGGERED by a detected change must
-        // serve from the SOURCE once: the mirror's gates key on ROWID
-        // parity and an edit changes no ROWID — re-serving the pre-edit
-        // mirror would reproduce exactly the wrong page the restart was
-        // meant to fix (Codex round 7). The mirror heals on its own tick.
-        let mustUseSource = preferSourceEngineOnce
-        preferSourceEngineOnce = false
+        // serve from the SOURCE — stickily, for every page of the restarted
+        // list: the mirror's gates key on ROWID parity and an edit changes
+        // no ROWID, so re-serving the pre-edit mirror (on page one OR page
+        // two) would reproduce exactly the wrong rows the restart was meant
+        // to fix (Codex rounds 7–8). The mirror heals on its own tick; the
+        // next USER search re-evaluates it.
+        let mustUseSource = requireSourceEngineForList
         let useFTS: Bool
         if mustUseSource {
             useFTS = false
@@ -1278,8 +1420,33 @@ public final class SearchViewModel {
         // label old rows with the replacement database's anchor.
         let anchorBefore = currentSourceAnchor()
 
+        let knownEditColumns = sourceEditColumns
         let searchTask = Task.detached(priority: .userInitiated) {
             do {
+                // Record the interval baseline INSIDE the engine's serving
+                // snapshot: it must describe exactly the data these rows
+                // came from. A baseline computed in a later read leaves a
+                // gap a concurrent edit can hide in — Codex round 8 landed
+                // one 107 ms after the page read and 19 ms before the
+                // out-of-snapshot baseline, and the stale page then
+                // survived verification to exhaustion.
+                var baseline: TraversedInterval?
+                var cols = knownEditColumns
+                let probe: (Database, [Int64]) throws -> Void = { d, dates in
+                    let detected = cols ?? Self.detectEditColumns(in: d)
+                    cols = detected
+                    guard let detected,
+                          let bounds = Self.intervalBounds(ofRawDates: dates)
+                    else { return }
+                    baseline = Self.intervalChecksum(
+                        in: d, loRaw: bounds.loRaw, hiRaw: bounds.hiRaw,
+                        editColumns: detected
+                    ).map {
+                        TraversedInterval(
+                            loRaw: bounds.loRaw, hiRaw: bounds.hiRaw, checksum: $0
+                        )
+                    }
+                }
                 let res: [MessageSearch.Result]
                 if useFTS, let fts {
                     res = try fts.search(
@@ -1288,7 +1455,8 @@ public final class SearchViewModel {
                         dateRange: range,
                         limit: Self.liveResultCap,
                         caseSensitive: caseSensitive,
-                        order: order
+                        order: order,
+                        inSnapshot: probe
                     )
                 } else {
                     res = try instrEngine.search(
@@ -1297,21 +1465,28 @@ public final class SearchViewModel {
                         dateRange: range,
                         limit: Self.liveResultCap,
                         caseSensitive: caseSensitive,
-                        order: order
+                        order: order,
+                        inSnapshot: probe
                     )
                 }
-                return .success(res)
+                return .success(SearchOutcome(
+                    results: res, baseline: baseline, detectedColumns: cols
+                ))
             } catch {
                 return .failure(error)
             }
-        } as Task<Result<[MessageSearch.Result], Error>, Never>
+        } as Task<Result<SearchOutcome, Error>, Never>
         activeSearchTask = searchTask
         let outcome = await searchTask.value
 
         guard searchGeneration == myGen else { return }
 
         switch outcome {
-        case .success(let res):
+        case .success(let searchOutcome):
+            let res = searchOutcome.results
+            if sourceEditColumns == nil {
+                sourceEditColumns = searchOutcome.detectedColumns
+            }
             // Both engines join through chat_message_join, so a message
             // re-homed across chats can surface twice in one raw page.
             // Publish distinct messages only — the panel's ForEach keys on
@@ -1328,8 +1503,13 @@ public final class SearchViewModel {
             let stampValid = anchorAfter != nil && anchorAfter == anchorBefore
             self.resultsSourceAnchor = stampValid ? anchorAfter : nil
             // Baseline for the traversed-interval continuity check — the
-            // appended pages must extend THIS interval's history.
-            await recordTraversedInterval()
+            // appended pages must extend THIS interval's history. Computed
+            // in the serving snapshot; adopting it is a plain assignment,
+            // so no await sits between publishing the results and arming
+            // pagination (a suspension point there let a superseded search
+            // resume AFTER the user's clear and re-arm an empty query —
+            // Codex round 8).
+            self.traversedInterval = searchOutcome.baseline
             // Arm the panel's infinite scroll from the strict cursor: a
             // full first page means older matches may exist, and the last
             // row's `(raw date, ROWID)` is where the next page resumes.
@@ -1347,6 +1527,13 @@ public final class SearchViewModel {
                 self.errorMessage = "Unrecognized date in "
                     + "\(bad.prefix.rawValue)\(bad.value) — showing no results. "
                     + "Dates look like 2024-05-22, \"May 8\", yesterday, or last:7d."
+            }
+            if suspendPaginationAfterSearch {
+                // Restart-budget exhaustion: this FINAL page-one refresh
+                // shows current truth; the churning span must not offer
+                // further pages until the user searches again.
+                suspendPaginationAfterSearch = false
+                self.canLoadOlder = false
             }
         case .failure(let err):
             // A cancelled scan is the SUCCESSOR search's doing, never an

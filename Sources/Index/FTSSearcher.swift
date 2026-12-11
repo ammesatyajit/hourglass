@@ -47,6 +47,21 @@ public struct FTSSearcher: Sendable {
         self.contacts = contacts
     }
 
+    /// Per-row edit-stamp PARITY between the live source row and the
+    /// version the mirror ingested (`message_meta.edit_stamp`). Messages
+    /// edits/unsends rewrite bodies in place on rows below the index
+    /// checkpoint, which no ROWID-parity gate can see; and a restore can
+    /// REWIND a stamp below what the mirror ingested. Either direction of
+    /// disagreement means the mirror body on file is not the live row's
+    /// body — the row must drop out of mirror-served results entirely
+    /// rather than serve stale text (Codex round 8: an FTS page held an
+    /// edited-away body to exhaustion). The live-side expression must stay
+    /// in lockstep with `IndexBuilder.editStampExpr`; when the source
+    /// schema has no stamp columns both sides are the constant 0.
+    private func editStampParityClause() -> String {
+        "AND \(IndexBuilder.editStampExpr(chatDB.editStampColumns)) = meta.edit_stamp"
+    }
+
     /// Run a search using the FTS5 mirror. Same signature as
     /// `MessageSearch.search` so SearchViewModel can swap between them.
     /// - Parameter cursor: strict keyset-pagination resume point — same
@@ -64,7 +79,8 @@ public struct FTSSearcher: Sendable {
         now: Date = Date(),
         caseSensitive: Bool = false,
         order: MessageSearch.SortOrder = .descending,
-        after cursor: MessageSearch.PageCursor? = nil
+        after cursor: MessageSearch.PageCursor? = nil,
+        inSnapshot: ((Database, [Int64]) throws -> Void)? = nil
     ) throws -> [MessageSearch.Result] {
 
         let parsed = MessageSearch.parseQuery(phrase, contacts: contacts, now: now)
@@ -91,7 +107,8 @@ public struct FTSSearcher: Sendable {
                 now: now,
                 caseSensitive: caseSensitive,
                 order: order,
-                after: cursor
+                after: cursor,
+                inSnapshot: inSnapshot
             )
         }
 
@@ -272,6 +289,7 @@ public struct FTSSearcher: Sendable {
               \(withSQL)
               \(reactionsSQL)
               \(typeSQL)
+              \(editStampParityClause())
             ORDER BY meta.date \(order == .ascending ? "ASC" : "DESC"),
                      meta.rowid \(order == .ascending ? "ASC" : "DESC")
             \(limitSQL)
@@ -364,6 +382,14 @@ public struct FTSSearcher: Sendable {
                             """, arguments: [chatID])
                         snapshotHandles[chatID] = raws.map { Handle(raw: $0) }
                     }
+                    // Continuity probe, INSIDE the serving transaction —
+                    // `db` is the SOURCE connection (main schema) with the
+                    // mirror attached, and SQLite gives one snapshot across
+                    // both, so the caller's interval baseline/verification
+                    // describes exactly the state these rows were joined
+                    // against. See MessageSearch.search for why a later
+                    // read is too late.
+                    try inSnapshot?(db, rows.compactMap { $0["date"] as Int64? })
                     return .commit
                 }
             }
@@ -389,7 +415,7 @@ public struct FTSSearcher: Sendable {
             return try fallback.search(
                 phrase: phrase, person: person, dateRange: dateRange,
                 limit: limit, now: now, caseSensitive: caseSensitive,
-                order: order, after: cursor
+                order: order, after: cursor, inSnapshot: inSnapshot
             )
         }
 
@@ -655,6 +681,7 @@ public struct FTSSearcher: Sendable {
               \(withSQL)
               \(reactionsSQL)
               \(typeSQL)
+              \(editStampParityClause())
             """
 
         var args: [DatabaseValueConvertible] = metaDateArgs

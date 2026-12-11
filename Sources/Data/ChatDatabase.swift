@@ -69,6 +69,14 @@ public final class ChatDatabase: @unchecked Sendable {
         openedIdentity.map { "\($0.device):\($0.inode)" }
     }
 
+    /// Which edit-stamp columns `message` carries, detected once at open.
+    /// Modern chat.db has both `date_edited` and `date_retracted`; older
+    /// macOS and minimal fixtures may have neither. The FTS serve path
+    /// uses this to exclude rows whose live stamp outruns what the mirror
+    /// has re-ingested — schema-adaptive so the predicate never names a
+    /// column the source lacks.
+    public let editStampColumns: (edited: Bool, retracted: Bool)
+
     /// Default location of the user's chat.db.
     public static var defaultURL: URL {
         // TEST/BENCH SEAM (read-only): allow pointing the app at a copy of
@@ -105,8 +113,9 @@ public final class ChatDatabase: @unchecked Sendable {
         // don't have permission to.
         config.busyMode = .timeout(2.0)
 
+        let dbQueue: DatabaseQueue
         do {
-            self.dbQueue = try DatabaseQueue(path: url.path, configuration: config)
+            dbQueue = try DatabaseQueue(path: url.path, configuration: config)
         } catch let error as DatabaseError where error.resultCode == .SQLITE_AUTH
             || error.resultCode == .SQLITE_PERM
             || error.resultCode == .SQLITE_CANTOPEN {
@@ -119,6 +128,18 @@ public final class ChatDatabase: @unchecked Sendable {
             }
             throw OpenError.underlying(error)
         }
+        self.dbQueue = dbQueue
+        self.editStampColumns = (try? dbQueue.read { db -> (Bool, Bool) in
+            let rows = try Row.fetchAll(db, sql: "PRAGMA table_info(message)")
+            var edited = false
+            var retracted = false
+            for r in rows {
+                let name: String? = r["name"]
+                if name == "date_edited" { edited = true }
+                if name == "date_retracted" { retracted = true }
+            }
+            return (edited, retracted)
+        }) ?? (false, false)
     }
 
     /// Lightweight smoke test — returns the highest `message.ROWID` in the DB,

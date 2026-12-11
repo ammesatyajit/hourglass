@@ -30,6 +30,10 @@ extension MessageSearchTools {
               !store.isRebuildRequested(),
               store.sourceFileIdentityMatches(chatDB.openedFileIdentity),
               !store.sourceChangeCounterRewound(for: chatDB.url),
+              // WAL half: the header counter can sit still through
+              // checkpoints; the AUTOINCREMENT sequence rewinds on any
+              // restored backup (Codex round 8).
+              !store.sourceRowSequenceRewound(for: chatDB),
               (try? store.verifySourceIdentity(source: chatDB.dbQueue)) == true,
               !request.semanticQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
@@ -156,8 +160,17 @@ extension MessageSearchTools {
                         $0.message.chatRowID == hit.chatID
                     }
                 }
+                // Scoped ask: BOTH conditions. The membership must belong
+                // to the NOMINATING chat (exchange coherence — one window
+                // is one conversation; a hero re-homed to another scoped
+                // chat must not be stitched onto this chat's replies,
+                // Codex round 8's two-chat exchange splice) AND that
+                // chat's GUID must be one the user actually asked for
+                // (scope soundness — never trust a numeric ROWID a
+                // restored database can hand to a different chat).
                 return memberships.first { candidate in
-                    guard let guid = candidate.chatGUID else { return false }
+                    guard candidate.message.chatRowID == hit.chatID,
+                          let guid = candidate.chatGUID else { return false }
                     return allowedGUIDs.contains(guid)
                 }
             }

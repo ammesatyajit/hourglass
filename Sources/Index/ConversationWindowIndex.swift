@@ -1016,7 +1016,24 @@ enum ConversationWindowIndex {
         let id: Int64
         let chatID: Int64
         let anchorRowID: Int64
+        /// Window span + size as ranking saw them. Together with chat and
+        /// anchor these pin the window's CONTENT identity: a rebuild that
+        /// reuses the numeric id/chat/anchor triple (window IDs are
+        /// reusable after a wipe, and a replacement source can reuse both
+        /// ROWIDs) almost never reproduces the same nanosecond span and
+        /// member count — and member capture refuses anything that moved.
+        let startDate: Int64
+        let endDate: Int64
+        let messageCount: Int64
         let similarity: Double
+
+        var key: RankedWindowKey {
+            RankedWindowKey(
+                id: id, chatID: chatID, anchorRowID: anchorRowID,
+                startDate: startDate, endDate: endDate,
+                messageCount: messageCount
+            )
+        }
     }
 
     static func search(
@@ -1104,10 +1121,10 @@ enum ConversationWindowIndex {
         // Reciprocal-rank fusion is robust across incomparable BM25 and cosine
         // scales. Exact lexical evidence remains strongest; dense meaning can
         // still retrieve a window with none of the literal query words.
-        var fused: [Int64: (score: Double, chatID: Int64, anchor: Int64)] = [:]
+        var fused: [Int64: (score: Double, key: RankedWindowKey)] = [:]
         func add(_ candidates: [RankedID], weight: Double, similarityWeight: Double = 0) {
             for (rank, candidate) in candidates.enumerated() {
-                var value = fused[candidate.id] ?? (0, candidate.chatID, candidate.anchorRowID)
+                var value = fused[candidate.id] ?? (0, candidate.key)
                 value.score += weight / Double(40 + rank)
                 value.score += max(0, candidate.similarity) * similarityWeight
                 fused[candidate.id] = value
@@ -1129,21 +1146,22 @@ enum ConversationWindowIndex {
             return $0.key > $1.key
         }.prefix(max(1, limit))
         let memberMap = try members(
-            for: selected.map { id, value in
-                RankedWindowKey(id: id, chatID: value.chatID, anchorRowID: value.anchor)
-            },
+            for: selected.map { _, value in value.key },
             store: store
         )
         // A window whose members could not be verified against the SAME
-        // chat + anchor ranking saw (rebuilt/reused ID) nominates nothing:
-        // the identity-less anchor fallback is dropped by every consumer.
+        // chat + anchor + span + size ranking saw (rebuilt/reused ID)
+        // nominates nothing: the identity-less anchor fallback is dropped
+        // by every consumer.
         let hits = selected.map { id, value in
             let members = memberMap[id]
-                ?? [ConversationWindowMember(rowid: value.anchor, guid: nil, date: nil)]
+                ?? [ConversationWindowMember(
+                    rowid: value.key.anchorRowID, guid: nil, date: nil
+                )]
             return ConversationWindowHit(
                 windowID: id,
-                chatID: value.chatID,
-                anchorRowID: value.anchor,
+                chatID: value.key.chatID,
+                anchorRowID: value.key.anchorRowID,
                 memberRowIDs: members.map(\.rowid),
                 members: members,
                 score: value.score
@@ -1195,7 +1213,10 @@ enum ConversationWindowIndex {
         return try store.dbQueue.read { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT w.id AS id, w.chat_id AS chat_id,
-                       w.anchor_rowid AS anchor_rowid, bm25(window_fts) AS rank
+                       w.anchor_rowid AS anchor_rowid,
+                       w.start_date AS start_date, w.end_date AS end_date,
+                       w.message_count AS message_count,
+                       bm25(window_fts) AS rank
                 FROM window_fts
                 JOIN conversation_window w ON w.id = window_fts.rowid
                 WHERE window_fts MATCH ?
@@ -1207,8 +1228,16 @@ enum ConversationWindowIndex {
             return rows.compactMap { row in
                 guard let id: Int64 = row["id"],
                       let chatID: Int64 = row["chat_id"],
-                      let anchor: Int64 = row["anchor_rowid"] else { return nil }
-                return RankedID(id: id, chatID: chatID, anchorRowID: anchor, similarity: 0)
+                      let anchor: Int64 = row["anchor_rowid"],
+                      let startDate: Int64 = row["start_date"],
+                      let endDate: Int64 = row["end_date"],
+                      let messageCount: Int64 = row["message_count"]
+                else { return nil }
+                return RankedID(
+                    id: id, chatID: chatID, anchorRowID: anchor,
+                    startDate: startDate, endDate: endDate,
+                    messageCount: messageCount, similarity: 0
+                )
             }
         }
     }
@@ -1263,6 +1292,8 @@ enum ConversationWindowIndex {
         try store.dbQueue.read { db in
             let cursor = try Row.fetchCursor(db, sql: """
                 SELECT w.id AS id, w.chat_id AS chat_id, w.anchor_rowid AS anchor_rowid,
+                       w.start_date AS start_date, w.end_date AS end_date,
+                       w.message_count AS message_count,
                        w.embedding_hash AS embedding_hash
                 FROM conversation_window w
                 \(senderJoin)
@@ -1273,6 +1304,9 @@ enum ConversationWindowIndex {
                 guard let id: Int64 = row["id"],
                       let chatID: Int64 = row["chat_id"],
                       let anchor: Int64 = row["anchor_rowid"],
+                      let startDate: Int64 = row["start_date"],
+                      let endDate: Int64 = row["end_date"],
+                      let messageCount: Int64 = row["message_count"],
                       let signature: Data = row["embedding_hash"],
                       let distance = SemanticVectorCodec.hammingDistance(
                           querySignature, signature
@@ -1281,6 +1315,9 @@ enum ConversationWindowIndex {
                     id: id,
                     chatID: chatID,
                     anchorRowID: anchor,
+                    startDate: startDate,
+                    endDate: endDate,
+                    messageCount: messageCount,
                     similarity: -Double(distance)
                 ))
                 if approximate.count > shortlistLimit * 2 {
@@ -1313,6 +1350,9 @@ enum ConversationWindowIndex {
                     id: id,
                     chatID: candidate.chatID,
                     anchorRowID: candidate.anchorRowID,
+                    startDate: candidate.startDate,
+                    endDate: candidate.endDate,
+                    messageCount: candidate.messageCount,
                     similarity: AppleWordSemanticEncoder.similarity(queryVector, vector)
                 )
             }
@@ -1367,15 +1407,27 @@ enum ConversationWindowIndex {
         return vectors
     }
 
-    /// A ranked window as the FUSION step saw it: its ID plus the chat and
-    /// anchor it claimed at ranking time.
+    /// A ranked window as the FUSION step saw it: its ID plus the chat,
+    /// anchor, span and size it claimed at ranking time. Member capture
+    /// re-reads all of these in its own statement and refuses any window
+    /// where ANY of them moved — a rebuild between ranking and capture can
+    /// reuse the numeric id (IDs are reusable after a wipe) and even, from
+    /// a replacement source, the chat and anchor ROWIDs, but reproducing
+    /// the same nanosecond span and member count too is no longer "the
+    /// same id", it IS the same conversation (Codex round 8).
     struct RankedWindowKey: Hashable {
         let id: Int64
         let chatID: Int64
         let anchorRowID: Int64
+        let startDate: Int64
+        let endDate: Int64
+        let messageCount: Int64
     }
 
-    private static func members(
+    // Internal (not private) so tests can prove the capture-time identity
+    // match refuses a window whose span/size moved between ranking and
+    // member capture.
+    static func members(
         for selected: [RankedWindowKey],
         store: IndexStore
     ) throws -> [Int64: [ConversationWindowMember]] {
@@ -1396,6 +1448,9 @@ enum ConversationWindowIndex {
                        wm.message_rowid  AS message_rowid,
                        w.chat_id         AS chat_id,
                        w.anchor_rowid    AS anchor_rowid,
+                       w.start_date      AS start_date,
+                       w.end_date        AS end_date,
+                       w.message_count   AS message_count,
                        meta.guid         AS guid,
                        meta.date         AS date
                 FROM window_member wm
@@ -1410,7 +1465,10 @@ enum ConversationWindowIndex {
                       let messageID: Int64 = row["message_rowid"],
                       let expected = byID[windowID],
                       (row["chat_id"] as Int64?) == expected.chatID,
-                      (row["anchor_rowid"] as Int64?) == expected.anchorRowID
+                      (row["anchor_rowid"] as Int64?) == expected.anchorRowID,
+                      (row["start_date"] as Int64?) == expected.startDate,
+                      (row["end_date"] as Int64?) == expected.endDate,
+                      (row["message_count"] as Int64?) == expected.messageCount
                 else { continue }
                 output[windowID, default: []].append(ConversationWindowMember(
                     rowid: messageID,

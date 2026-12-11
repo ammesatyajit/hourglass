@@ -77,6 +77,104 @@ public enum IndexBuilder {
         }) ?? false
     }
 
+    /// Which edit-stamp columns the source schema carries (older macOS
+    /// lacks them; fixtures vary).
+    static func sourceEditColumns(_ srcQueue: DatabaseQueue) -> (edited: Bool, retracted: Bool) {
+        (try? srcQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: "PRAGMA table_info(message)")
+            var edited = false
+            var retracted = false
+            for r in rows {
+                let name: String? = r["name"]
+                if name == "date_edited" { edited = true }
+                if name == "date_retracted" { retracted = true }
+            }
+            return (edited, retracted)
+        }) ?? (false, false)
+    }
+
+    /// SQL expression for a source row's edit stamp — max of the edit and
+    /// retract stamps the schema actually carries, 0 when it carries
+    /// neither. MUST stay in lockstep with `FTSSearcher`'s live-side
+    /// parity expression: serving compares the live value against the
+    /// ingested `message_meta.edit_stamp` byte-for-byte.
+    static func editStampExpr(_ editColumns: (edited: Bool, retracted: Bool)) -> String {
+        switch (editColumns.edited, editColumns.retracted) {
+        case (true, true):
+            return "MAX(COALESCE(m.date_edited, 0), COALESCE(m.date_retracted, 0))"
+        case (true, false):
+            return "COALESCE(m.date_edited, 0)"
+        case (false, true):
+            return "COALESCE(m.date_retracted, 0)"
+        case (false, false):
+            return "0"
+        }
+    }
+
+    /// Content watermarks of ONE source snapshot. All three only ever grow
+    /// on a live database:
+    ///  - `rowSequence` (AUTOINCREMENT seq) grows with every insert and is
+    ///    visible through the connection even in WAL mode — the header
+    ///    change counter is NOT (it can sit still through checkpoints);
+    ///  - `rowCount` may shrink (deletes), but it cannot GROW while the
+    ///    sequence stands still — that impossible transition means old
+    ///    rows came back, i.e. a restore after deletions;
+    ///  - `maxEditStamp` (max over date_edited/date_retracted) grows with
+    ///    every Messages edit/unsend; a rewind means a restore taken
+    ///    before those edits.
+    struct SourceWatermarks {
+        let rowSequence: Int64?
+        let rowCount: Int64
+        let maxEditStamp: Int64
+    }
+
+    static func sourceWatermarks(
+        _ db: Database,
+        editColumns: (edited: Bool, retracted: Bool)
+    ) throws -> SourceWatermarks {
+        let hasSeqTable = try Int.fetchOne(db, sql: """
+            SELECT COUNT(*) FROM sqlite_master
+            WHERE type = 'table' AND name = 'sqlite_sequence'
+            """) ?? 0 > 0
+        let seq: Int64? = hasSeqTable
+            ? try Int64.fetchOne(
+                db, sql: "SELECT seq FROM sqlite_sequence WHERE name = 'message'"
+              )
+            : nil
+        let editedExpr = editColumns.edited
+            ? "COALESCE(MAX(COALESCE(date_edited, 0)), 0)" : "0"
+        let retractExpr = editColumns.retracted
+            ? "COALESCE(MAX(COALESCE(date_retracted, 0)), 0)" : "0"
+        let row = try Row.fetchOne(db, sql: """
+            SELECT COUNT(*) AS n, \(editedExpr) AS e, \(retractExpr) AS r
+            FROM message
+            """)
+        let count = (row?["n"] as Int64?) ?? 0
+        let maxStamp = max((row?["e"] as Int64?) ?? 0, (row?["r"] as Int64?) ?? 0)
+        return SourceWatermarks(
+            rowSequence: seq, rowCount: count, maxEditStamp: maxStamp
+        )
+    }
+
+    /// Persist the snapshot's watermarks. `advanceEditIngest` is true only
+    /// when every row stamped beyond the previous watermark was actually
+    /// re-ingested from this snapshot — the FTS serve path EXCLUDES rows
+    /// stamped past this value, so advancing it without re-reading those
+    /// bodies would re-admit stale mirror content.
+    static func stampSourceWatermarks(
+        _ watermarks: SourceWatermarks,
+        store: IndexStore,
+        advanceEditIngest: Bool
+    ) throws {
+        if let seq = watermarks.rowSequence {
+            try store.setState(.sourceRowSequence, value: "\(seq)")
+        }
+        try store.setState(.sourceRowCount, value: "\(watermarks.rowCount)")
+        if advanceEditIngest {
+            try store.setState(.lastEditIngestStamp, value: "\(watermarks.maxEditStamp)")
+        }
+    }
+
     /// Full reindex. Wipes any existing rows and starts from scratch.
     ///
     /// Returns the total number of rows indexed. Throws on any DB error;
@@ -128,6 +226,8 @@ public enum IndexBuilder {
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
+        let editCols = sourceEditColumns(src)
+        var snapshotWatermarks: SourceWatermarks?
 
         // Total — quick scan to size the progress bar. The query takes ~2s
         // on the full DB; we tolerate that for the user-visible "indexing
@@ -154,11 +254,16 @@ public enum IndexBuilder {
               """
             : "0"
         let balloonExpr = hasBalloonBundle ? "m.balloon_bundle_id" : "NULL"
+        let stampExpr = editStampExpr(editCols)
 
         // Stream the source rows in ROWID order so we can checkpoint
         // `last_indexed_rowid` incrementally. Use a cursor with batch fetch
         // to keep memory bounded.
         try src.read { srcDB in
+            // Watermarks come from the SAME snapshot the rows do — a stamp
+            // computed in a later read could describe edits whose bodies
+            // this build never saw, and the serve-side exclusion keys on it.
+            snapshotWatermarks = try sourceWatermarks(srcDB, editColumns: editCols)
             let cursor = try Row.fetchCursor(
                 srcDB,
                 sql: """
@@ -173,7 +278,8 @@ public enum IndexBuilder {
                     m.associated_message_type  AS associated_message_type,
                     \(balloonExpr)             AS balloon_bundle_id,
                     cmj.chat_id                AS chat_id,
-                    \(hasAttachExpr)           AS has_attachment
+                    \(hasAttachExpr)           AS has_attachment,
+                    \(stampExpr)              AS edit_stamp
                 FROM message m
                 LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
                 ORDER BY m.ROWID ASC
@@ -220,6 +326,14 @@ public enum IndexBuilder {
         _ = try ConversationWindowIndexer.rebuildAll(store: store)
         let iso = ISO8601DateFormatter().string(from: Date())
         try store.setState(.lastFullReindexAt, value: iso)
+        // Content watermarks describe what the mirror now HOLDS (the
+        // ingest snapshot) — stamped regardless of file stability; the
+        // snapshot ingested fully, so edit ingest advances.
+        if let snapshotWatermarks {
+            try stampSourceWatermarks(
+                snapshotWatermarks, store: store, advanceEditIngest: true
+            )
+        }
         // Bind the mirror to the FILE it was just built from — identity
         // (dev:ino) AND the SQLite change counter, which only ever grows
         // on a given database, so a future rewind proves a restore even
@@ -260,12 +374,19 @@ public enum IndexBuilder {
         return indexed
     }
 
-    /// Incremental catch-up. Ingests rows whose `ROWID > lastIndexedROWID`.
-    /// Cheap when nothing has changed (just a `SELECT MAX(ROWID)`).
+    /// Incremental catch-up. Ingests rows whose `ROWID > lastIndexedROWID`,
+    /// re-ingests rows whose edit stamps advanced, and polices content
+    /// provenance. Cheap when nothing has changed (one `MAX(ROWID)` plus a
+    /// metadata watermark scan).
+    ///
+    /// `allowProvenanceRetry` is internal: after a successful adoption the
+    /// pass reruns ONCE over the adopted provenance; a second violation in
+    /// that rerun rebuilds instead of recursing.
     public static func catchUp(
         chatDBURL: URL,
         store: IndexStore,
-        progress: (@Sendable (IndexProgress) -> Void)? = nil
+        progress: (@Sendable (IndexProgress) -> Void)? = nil,
+        allowProvenanceRetry: Bool = true
     ) throws -> Int64 {
         let last = try store.lastIndexedROWID()
 
@@ -325,13 +446,22 @@ public enum IndexBuilder {
             }
             let unstamped = stamped == nil || stamped?.isEmpty == true
             if identityChanged || counterRewound || unstamped {
-                if try sourceMatchesMirror(
+                let comparison = try sourceMatchesMirror(
                     chatDBURL: chatDBURL, store: store, upTo: last
-                ) {
+                )
+                if comparison.matches {
                     try store.setState(.sourceFileIdentity, value: current)
                     if let counterAtStart {
                         try store.setState(
                             .sourceChangeCounter, value: "\(counterAtStart)"
+                        )
+                    }
+                    // Identical content means every stamped row's body is
+                    // already what the mirror holds — the watermarks from
+                    // the comparison's own snapshot may advance.
+                    if let watermarks = comparison.watermarks {
+                        try stampSourceWatermarks(
+                            watermarks, store: store, advanceEditIngest: true
                         )
                     }
                 } else {
@@ -348,6 +478,7 @@ public enum IndexBuilder {
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
+        let editCols = sourceEditColumns(src)
 
         let hasAttachExpr = hasAttachJoin
             ? """
@@ -359,11 +490,15 @@ public enum IndexBuilder {
               """
             : "0"
         let balloonExpr = hasBalloonBundle ? "m.balloon_bundle_id" : "NULL"
+        let stampExpr = editStampExpr(editCols)
 
         var indexed: Int64 = 0
         var maxROWIDSeen: Int64 = last
         var sameSource = true
         var liveMax: Int64 = 0
+        var provenanceViolation = false
+        var snapshotWatermarks: SourceWatermarks?
+        var editIngestAdvanced = false
 
         // ONE source read transaction covers the identity gate AND the
         // ingest cursor. The gate (Codex audit P1 #3) must run BEFORE the
@@ -383,6 +518,35 @@ public enum IndexBuilder {
             liveMax = try Int64.fetchOne(
                 srcDB, sql: "SELECT MAX(ROWID) FROM message"
             ) ?? 0
+            // Snapshot watermarks + impossible-transition checks, in the
+            // SAME snapshot everything below reads. These catch restores
+            // the file-level evidence can't: WAL keeps the header counter
+            // still, and an inode-preserving restore has the right file —
+            // but the AUTOINCREMENT sequence can only grow, the row count
+            // cannot grow while the sequence stands still, and edit stamps
+            // never rewind (Codex round 8).
+            let watermarks = try sourceWatermarks(srcDB, editColumns: editCols)
+            snapshotWatermarks = watermarks
+            let stampedEdit = store.stampedInt64(.lastEditIngestStamp) ?? 0
+            if last > 0 {
+                if let stampedSeq = store.stampedInt64(.sourceRowSequence),
+                   let seqNow = watermarks.rowSequence {
+                    if seqNow < stampedSeq {
+                        provenanceViolation = true
+                        return
+                    }
+                    if seqNow == stampedSeq,
+                       let stampedCount = store.stampedInt64(.sourceRowCount),
+                       watermarks.rowCount > stampedCount {
+                        provenanceViolation = true
+                        return
+                    }
+                }
+                if watermarks.maxEditStamp < stampedEdit {
+                    provenanceViolation = true
+                    return
+                }
+            }
             if last > 0 {
                 sameSource = try store.verifySourceIdentity(
                     sourceConnection: srcDB,
@@ -392,6 +556,70 @@ public enum IndexBuilder {
                 )
                 if !sameSource { return }
             }
+
+            // Re-ingest rows whose edit stamps advanced past the ingested
+            // watermark: Messages edits/unsends change bodies IN PLACE on
+            // rows below the checkpoint, which the tail cursor never
+            // revisits — and unlike the 30-day refresh, this keys on the
+            // STAMP, so an edit applied late (delayed iCloud sync) to an
+            // old message is still re-read. The serve path excludes
+            // stamped-newer rows until this runs, so skipping (mid window
+            // recovery) is sound, just briefly less complete.
+            if watermarks.maxEditStamp > stampedEdit,
+               editCols.edited || editCols.retracted {
+                let windowsSteady = (try store.lastWindowedROWID()) >= last
+                if windowsSteady {
+                    var conds: [String] = []
+                    if editCols.edited {
+                        conds.append("COALESCE(m.date_edited, 0) > \(stampedEdit)")
+                    }
+                    if editCols.retracted {
+                        conds.append("COALESCE(m.date_retracted, 0) > \(stampedEdit)")
+                    }
+                    let editCursor = try Row.fetchCursor(
+                        srcDB,
+                        sql: """
+                        SELECT
+                            m.ROWID                    AS message_id,
+                            m.guid                     AS guid,
+                            m.text                     AS text,
+                            m.attributedBody           AS attributedBody,
+                            m.date                     AS date,
+                            m.is_from_me               AS is_from_me,
+                            m.handle_id                AS handle_id,
+                            m.associated_message_type  AS associated_message_type,
+                            \(balloonExpr)             AS balloon_bundle_id,
+                            cmj.chat_id                AS chat_id,
+                            \(hasAttachExpr)           AS has_attachment,
+                            \(stampExpr)              AS edit_stamp
+                        FROM message m
+                        LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                        WHERE m.ROWID <= ? AND (\(conds.joined(separator: " OR ")))
+                        ORDER BY m.ROWID ASC
+                        """,
+                        arguments: [last]
+                    )
+                    var editBatch: [PendingRow] = []
+                    while let row = try editCursor.next() {
+                        guard let pr = PendingRow(from: row) else { continue }
+                        if editBatch.count >= batchSize,
+                           editBatch.last?.rowid != pr.rowid {
+                            _ = try writeBatch(editBatch, store: store)
+                            editBatch.removeAll(keepingCapacity: true)
+                        }
+                        editBatch.append(pr)
+                    }
+                    if !editBatch.isEmpty {
+                        _ = try writeBatch(editBatch, store: store)
+                    }
+                    editIngestAdvanced = true
+                }
+            } else {
+                // Nothing stamped beyond the watermark — re-stamping the
+                // (equal) snapshot value is safe and keeps it fresh.
+                editIngestAdvanced = true
+            }
+
             if liveMax <= last { return }
 
             let toCatchUp = liveMax - last
@@ -411,7 +639,8 @@ public enum IndexBuilder {
                     m.associated_message_type  AS associated_message_type,
                     \(balloonExpr)             AS balloon_bundle_id,
                     cmj.chat_id                AS chat_id,
-                    \(hasAttachExpr)           AS has_attachment
+                    \(hasAttachExpr)           AS has_attachment,
+                    \(stampExpr)              AS edit_stamp
                 FROM message m
                 LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
                 WHERE m.ROWID > ?
@@ -444,6 +673,38 @@ public enum IndexBuilder {
             }
         }
 
+        if provenanceViolation {
+            // An impossible content transition (sequence rewind, count up
+            // with sequence still, edit-stamp rewind) — a restore no file
+            // evidence caught. Same response as the file triggers: adopt
+            // if the content proves identical, rebuild otherwise, then run
+            // ONE clean pass over the adopted provenance.
+            let comparison = try sourceMatchesMirror(
+                chatDBURL: chatDBURL, store: store, upTo: last
+            )
+            if allowProvenanceRetry, comparison.matches {
+                if let identity = sourceFileIdentity(of: chatDBURL) {
+                    try store.setState(.sourceFileIdentity, value: identity)
+                }
+                if let counter = sourceChangeCounter(of: chatDBURL) {
+                    try store.setState(.sourceChangeCounter, value: "\(counter)")
+                }
+                if let watermarks = comparison.watermarks {
+                    try stampSourceWatermarks(
+                        watermarks, store: store, advanceEditIngest: true
+                    )
+                }
+                store.invalidateSourceVerification()
+                return try catchUp(
+                    chatDBURL: chatDBURL, store: store, progress: progress,
+                    allowProvenanceRetry: false
+                )
+            }
+            return try buildFullIndex(
+                chatDBURL: chatDBURL, store: store, progress: progress
+            )
+        }
+
         if !sameSource {
             // Full wipe + rebuild through the one existing path, which
             // also resets the window checkpoint inside the wipe and
@@ -465,6 +726,16 @@ public enum IndexBuilder {
             if let counterAtEnd, counterAtEnd >= (counterAtStart ?? 0) {
                 try store.setState(.sourceChangeCounter, value: "\(counterAtEnd)")
             }
+        }
+
+        // Content watermarks from this pass's snapshot. Edit ingest only
+        // advances when the stamped-newer bodies were actually re-read —
+        // the serve path keys its exclusion on that value.
+        if let snapshotWatermarks {
+            try stampSourceWatermarks(
+                snapshotWatermarks, store: store,
+                advanceEditIngest: editIngestAdvanced
+            )
         }
 
         if liveMax <= last {
@@ -630,6 +901,7 @@ public enum IndexBuilder {
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
+        let editCols = sourceEditColumns(src)
 
         // Mac-epoch nanoseconds threshold = (now - days) in ns since
         // 2001-01-01 UTC. We use the broad nanosecond form; the dual-
@@ -648,6 +920,7 @@ public enum IndexBuilder {
               """
             : "0"
         let balloonExpr = hasBalloonBundle ? "m.balloon_bundle_id" : "NULL"
+        let stampExpr = editStampExpr(editCols)
 
         var refreshed: Int64 = 0
         try src.read { srcDB in
@@ -677,7 +950,8 @@ public enum IndexBuilder {
                     m.associated_message_type  AS associated_message_type,
                     \(balloonExpr)             AS balloon_bundle_id,
                     cmj.chat_id                AS chat_id,
-                    \(hasAttachExpr)           AS has_attachment
+                    \(hasAttachExpr)           AS has_attachment,
+                    \(stampExpr)              AS edit_stamp
                 FROM message m
                 LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
                 WHERE (m.date > 1000000000000 AND m.date >= ?)
@@ -728,6 +1002,10 @@ public enum IndexBuilder {
         let amt: Int
         let balloonID: String?
         let hasAttachment: Int
+        /// max(date_edited, date_retracted) of the snapshot this row was
+        /// read from (0 when the schema lacks the columns). Persisted so
+        /// serving can require LIVE parity per row.
+        let editStamp: Int64
 
         init?(from row: Row) {
             // Eagerly copy every field. Use optional subscripts so a NULL
@@ -748,6 +1026,7 @@ public enum IndexBuilder {
             self.amt = (row["associated_message_type"] as Int?) ?? 0
             self.balloonID = row["balloon_bundle_id"]
             self.hasAttachment = (row["has_attachment"] as Int?) ?? 0
+            self.editStamp = (row["edit_stamp"] as Int64?) ?? 0
         }
     }
 
@@ -763,12 +1042,14 @@ public enum IndexBuilder {
     }
 
     /// SQLite's file-change counter (header bytes 24–27, big-endian). It
-    /// only ever INCREASES on a given database (each committed write in
-    /// rollback mode, each checkpoint in WAL mode) — so a value BELOW the
-    /// one the mirror stamped is hard provenance evidence of a restore,
-    /// even when the restore preserved the inode (cp over the file) and
-    /// every content probe agrees. A lagging-but-not-rewound counter is
-    /// normal WAL behavior and proves nothing either way.
+    /// only ever INCREASES on a given database — so a value BELOW the one
+    /// the mirror stamped is hard provenance evidence of a restore, even
+    /// when the restore preserved the inode (cp over the file) and every
+    /// content probe agrees. CAUTION (Codex round 8, measured): in WAL
+    /// mode the counter routinely does NOT advance — not even across
+    /// TRUNCATE checkpoints — so a non-rewound counter proves nothing,
+    /// and WAL restores are caught by the AUTOINCREMENT sequence watermark
+    /// and the per-row edit-stamp parity instead.
     static func sourceChangeCounter(of url: URL) -> UInt32? {
         guard let handle = FileHandle(forReadingAtPath: url.path) else { return nil }
         defer { try? handle.close() }
@@ -794,14 +1075,17 @@ public enum IndexBuilder {
         chatDBURL: URL,
         store: IndexStore,
         upTo lastIndexed: Int64
-    ) throws -> Bool {
-        guard lastIndexed > 0 else { return !(try store.hasMirrorRows()) }
+    ) throws -> (matches: Bool, watermarks: SourceWatermarks?) {
+        guard lastIndexed > 0 else {
+            return (!(try store.hasMirrorRows()), nil)
+        }
         var srcConfig = Configuration()
         srcConfig.readonly = true
         srcConfig.busyMode = .timeout(2.0)
         let src = try DatabaseQueue(path: chatDBURL.path, configuration: srcConfig)
         let hasAttachJoin = sourceHasAttachmentJoin(src)
         let hasBalloonBundle = sourceHasBalloonBundle(src)
+        let editCols = sourceEditColumns(src)
         let hasAttachExpr = hasAttachJoin
             ? """
               COALESCE((
@@ -812,6 +1096,7 @@ public enum IndexBuilder {
               """
             : "0"
         let balloonExpr = hasBalloonBundle ? "m.balloon_bundle_id" : "NULL"
+        let stampExpr = editStampExpr(editCols)
 
         let mirrorCount: Int64 = try store.dbQueue.read { db in
             try Int64.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta") ?? 0
@@ -829,6 +1114,7 @@ public enum IndexBuilder {
             let amt: Int
             let balloonID: String?
             let hasAttachment: Int
+            let editStamp: Int64
         }
         func mirrorChunk(_ ids: [Int64]) throws -> [Int64: MirrorRow] {
             let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
@@ -841,6 +1127,7 @@ public enum IndexBuilder {
                            meta.associated_message_type AS amt,
                            meta.has_attachment AS has_attachment,
                            meta.balloon_bundle_id AS balloon_bundle_id,
+                           meta.edit_stamp AS edit_stamp,
                            (SELECT body FROM messages_fts f WHERE f.rowid = meta.rowid) AS body
                     FROM message_meta meta
                     WHERE meta.rowid IN (\(placeholders))
@@ -857,7 +1144,8 @@ public enum IndexBuilder {
                         handleID: row["handle_id"] as Int64?,
                         amt: (row["amt"] as Int?) ?? 0,
                         balloonID: row["balloon_bundle_id"] as String?,
-                        hasAttachment: (row["has_attachment"] as Int?) ?? 0
+                        hasAttachment: (row["has_attachment"] as Int?) ?? 0,
+                        editStamp: (row["edit_stamp"] as Int64?) ?? 0
                     )
                 }
                 return out
@@ -883,7 +1171,8 @@ public enum IndexBuilder {
                       m.handleID == r.handleID,
                       m.amt == r.amt,
                       m.balloonID == r.balloonID,
-                      m.hasAttachment == r.hasAttachment
+                      m.hasAttachment == r.hasAttachment,
+                      m.editStamp == r.editStamp
                 else { return false }
             }
             return true
@@ -891,7 +1180,12 @@ public enum IndexBuilder {
 
         var eligibleSeen: Int64 = 0
         var diverged = false
+        var watermarks: SourceWatermarks?
         try src.read { srcDB in
+            // Watermarks from the SAME snapshot being compared: an adopt
+            // decision stamps them, and a stamp from any later read could
+            // describe edits whose bodies this comparison never saw.
+            watermarks = try sourceWatermarks(srcDB, editColumns: editCols)
             let cursor = try Row.fetchCursor(
                 srcDB,
                 sql: """
@@ -906,7 +1200,8 @@ public enum IndexBuilder {
                     m.associated_message_type  AS associated_message_type,
                     \(balloonExpr)             AS balloon_bundle_id,
                     cmj.chat_id                AS chat_id,
-                    \(hasAttachExpr)           AS has_attachment
+                    \(hasAttachExpr)           AS has_attachment,
+                    \(stampExpr)              AS edit_stamp
                 FROM message m
                 LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
                 WHERE m.ROWID <= ?
@@ -941,10 +1236,10 @@ public enum IndexBuilder {
             }
             if !diverged, try !chunkMatches(chunk) { diverged = true }
         }
-        if diverged { return false }
+        if diverged { return (false, nil) }
         // Any leftover mirror rows describe messages this source does not
         // have (or has made ineligible) — that is divergence too.
-        return eligibleSeen == mirrorCount
+        return (eligibleSeen == mirrorCount, watermarks)
     }
 
     /// Insert one batch worth of snapshotted rows into the mirror. Returns
@@ -972,15 +1267,17 @@ public enum IndexBuilder {
             let metaStmt = try db.makeStatement(sql: """
                 INSERT OR REPLACE INTO message_meta(
                     rowid, guid, date, is_from_me, chat_id, handle_id,
-                    associated_message_type, has_attachment, balloon_bundle_id
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    associated_message_type, has_attachment, balloon_bundle_id,
+                    edit_stamp
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """)
 
             for r in rows {
                 try ftsStmt.execute(arguments: [r.rowid, r.body])
                 try metaStmt.execute(arguments: [
                     r.rowid, r.guid, r.date, r.isFromMe, r.chatID,
-                    r.handleID, r.amt, r.hasAttachment, r.balloonID
+                    r.handleID, r.amt, r.hasAttachment, r.balloonID,
+                    r.editStamp
                 ])
                 count += 1
                 if r.rowid > maxROWID { maxROWID = r.rowid }
