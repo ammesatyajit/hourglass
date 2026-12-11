@@ -22,6 +22,7 @@
 //    - `chat.style = 45` = 1:1, `= 43` = group.
 //
 
+import AppKit // hint capping measures text in the row's actual font
 import Foundation
 import GRDB
 
@@ -423,13 +424,15 @@ public enum DashboardLoader {
     static func applyContactDisambiguators(
         _ stats: [DashboardStats.ContactStat]
     ) -> [DashboardStats.ContactStat] {
-        // Group by the VISIBLE form of the name: two names differing only
-        // by zero-width/formatting scalars are byte-distinct but render
-        // identically, so they must be treated as the same on-screen name
-        // (codex round 7). The displayed name itself is untouched.
+        // Group by the ON-SCREEN collision key, not raw equality: names
+        // differing only by invisible scalars render identically (codex
+        // round 7), and LONG names differing only mid-string can be
+        // truncated into identical labels (codex round 9 — 'Alexandria
+        // Catherine Anna/Jane Elizabeth Montgomery'). The displayed name
+        // itself is untouched.
         var indexesByName: [String: [Int]] = [:]
         for (i, stat) in stats.enumerated() {
-            indexesByName[strippingInvisibles(stat.displayName), default: []].append(i)
+            indexesByName[nameCollisionKey(stat.displayName), default: []].append(i)
         }
         guard indexesByName.values.contains(where: { $0.count > 1 }) else {
             return stats
@@ -439,7 +442,7 @@ public enum DashboardLoader {
             var shortHints: [Int: String] = [:]
             for i in indexes {
                 shortHints[i] = shortHandleHint(
-                    forHandles: out[i].handles.map(strippingInvisibles)
+                    forHandles: out[i].handles.map(visibleFold)
                 )
             }
             let hintsCollide = Dictionary(grouping: indexes) { shortHints[$0] ?? "" }
@@ -447,7 +450,7 @@ public enum DashboardLoader {
             var chosen: [Int: String] = [:]
             for i in indexes {
                 let hint = hintsCollide
-                    ? out[i].handles.first.map(strippingInvisibles)
+                    ? out[i].handles.first.map(visibleFold)
                     : shortHints[i]
                 guard let hint, !hint.isEmpty else { continue }
                 chosen[i] = hint
@@ -549,6 +552,88 @@ public enum DashboardLoader {
         return category == .format || category == .control
     }
 
+    /// The full visible fold for hint derivation and comparison: strip
+    /// invisibles, then canonicalize PUNCTUATION CONFUSABLES — characters
+    /// whose glyphs are indistinguishable from an ASCII neighbor in UI
+    /// fonts. Codex round 9: `alex-lee@…` (U+002D) vs `alex‐lee@…`
+    /// (U+2010) compared unequal, so neither escalated to its domain and
+    /// the rows rendered pixel-identically. Scope is deliberately the
+    /// glyph-identical punctuation class, not UTS #39 confusables at
+    /// large — cross-script homoglyph folding (Cyrillic 'а' vs Latin
+    /// 'a') is a spoofing-detection feature, not a leaderboard hint's
+    /// job, and would corrupt legitimate non-Latin hints.
+    static func visibleFold(_ s: String) -> String {
+        let stripped = strippingInvisibles(s)
+        guard stripped.unicodeScalars.contains(where: { confusableFold[$0] != nil }) else {
+            return stripped
+        }
+        return String(String.UnicodeScalarView(
+            stripped.unicodeScalars.map { confusableFold[$0] ?? $0 }
+        ))
+    }
+
+    private static let confusableFold: [Unicode.Scalar: Unicode.Scalar] = [
+        "\u{2010}": "-", // hyphen
+        "\u{2011}": "-", // non-breaking hyphen
+        "\u{2012}": "-", // figure dash
+        "\u{2212}": "-", // minus sign
+        "\u{FE63}": "-", // small hyphen-minus
+        "\u{00A0}": " ", // no-break space
+        "\u{202F}": " ", // narrow no-break space
+    ]
+
+    /// On-screen collision key for display names: EQUAL visible names
+    /// collide, and so do LONG names that agree in their first and last
+    /// 10 visible characters — truncation (either mode) can render those
+    /// identically even though the full strings differ (codex round 9:
+    /// 'Alexandria Catherine Anna Elizabeth Montgomery' vs the 'Jane'
+    /// variant produced pixel-identical rows). For names of 20 characters
+    /// or fewer the two ends overlap enough to determine the whole
+    /// string, so short names only collide when they are equal — no
+    /// false positives where no truncation can occur. A spurious hint on
+    /// two long near-identical names is accurate information either way.
+    private static func nameCollisionKey(_ name: String) -> String {
+        let visible = visibleFold(name)
+        guard visible.count > 20 else { return visible }
+        return "\(visible.prefix(10))\u{1}\(visible.suffix(10))"
+    }
+
+    /// The hint slot's actual font (TopList renders hints in `.callout`),
+    /// and the measured point budget a hint must fit: the rendered width
+    /// of 19 narrow characters — the widest label codex's 320 pt row
+    /// renders verified fits whole. Character/width-unit caps are kept as
+    /// the fast deterministic first pass, but the FINAL authority is a
+    /// measurement in this font: no code-point class table can bound
+    /// points (CJK, VS16 emoji, keycap sequences, and Thai clusters each
+    /// defeated a previous table — codex rounds 7–9).
+    static let hintPointBudget: CGFloat =
+        hintRenderWidth(String(repeating: "n", count: 19))
+
+    /// Measured single-line width of `s` in the hint font (the lookup is
+    /// per-call because NSFont is not Sendable; collisions are rare and
+    /// hints short, so this is nowhere near a hot path). NSStringDrawing
+    /// is thread-safe, and loaders already run off-main.
+    static func hintRenderWidth(_ s: String) -> CGFloat {
+        let font = NSFont.preferredFont(forTextStyle: .callout)
+        return (s as NSString).size(withAttributes: [.font: font]).width
+    }
+
+    /// Shrink `cap` until `make(cap)`'s measured width fits the point
+    /// budget. The unit-based caps keep results deterministic and fast;
+    /// this loop is the font-true backstop for scripts the unit table
+    /// underestimates.
+    private static func fitToPointBudget(
+        startingCap cap: Int, make: (Int) -> String
+    ) -> String {
+        var cap = cap
+        var out = make(cap)
+        while hintRenderWidth(out) > hintPointBudget, cap > 3 {
+            cap -= 1
+            out = make(cap)
+        }
+        return out
+    }
+
     /// Bound every hint to a display-friendly length by MIDDLE-ellipsis
     /// (both ends survive — `alex@…o.org` vs `alex@…o.net` stay distinct
     /// where tail truncation rendered them identically), while keeping
@@ -581,7 +666,7 @@ public enum DashboardLoader {
     /// so zero-width scalars can neither fake distinctness nor leak into
     /// an emitted hint, whichever path a caller takes.
     static func uniqueCompactHints(_ hints: [Int: String]) -> [Int: String] {
-        let source = hints.mapValues(strippingInvisibles)
+        let source = hints.mapValues(visibleFold)
         var out = source.mapValues { middleEllipsized($0, max: hintDisplayCap) }
 
         // Up to two global window passes. Each pass re-derives every
@@ -626,7 +711,15 @@ public enum DashboardLoader {
                     var label: String
                     repeat {
                         n += 1
-                        label = "\(base) #\(n)"
+                        let ordinal = n
+                        // The whole label (base + ordinal) must fit the
+                        // measured budget — shrink the base, never the
+                        // ordinal: the ordinal is the distinguisher and
+                        // it is tail-anchored, which SwiftUI's middle
+                        // truncation preserves.
+                        label = fitToPointBudget(startingCap: hintDisplayCap) {
+                            "\(unitHeadEllipsized(base, max: $0)) #\(ordinal)"
+                        }
                     } while occupied.contains(label)
                     occupied.insert(label)
                     out[key] = label
@@ -696,8 +789,16 @@ public enum DashboardLoader {
     /// single "…". Strings within the cap pass through untouched. `max`
     /// is a WIDTH budget (see `displayWidth`), so the output renders
     /// within the same point budget for every script; for all-narrow
-    /// strings this is exactly the old character-count behavior.
+    /// strings this is exactly the old character-count behavior. The
+    /// result is then FIT-CHECKED against the measured point budget —
+    /// the unit table is a heuristic, the font is the authority (codex
+    /// round 9: keycap and Thai clusters under-measured and overflowed
+    /// 320 pt).
     static func middleEllipsized(_ s: String, max: Int) -> String {
+        fitToPointBudget(startingCap: max) { unitMiddleEllipsized(s, max: $0) }
+    }
+
+    private static func unitMiddleEllipsized(_ s: String, max: Int) -> String {
         guard displayWidth(s) > max, max >= 3 else { return s }
         let keep = max - 1 // the "…" costs 1
         let headBudget = keep / 2 + keep % 2
@@ -732,8 +833,13 @@ public enum DashboardLoader {
     /// a middle ellipsis elided exactly that character for wide-glyph
     /// windows, rendering two different people identically (codex round
     /// 7). The window's own tail is shared-suffix context, so dropping it
-    /// loses nothing that separates the cluster.
+    /// loses nothing that separates the cluster. Fit-checked against the
+    /// measured point budget like `middleEllipsized`.
     static func headEllipsized(_ s: String, max: Int) -> String {
+        fitToPointBudget(startingCap: max) { unitHeadEllipsized(s, max: $0) }
+    }
+
+    private static func unitHeadEllipsized(_ s: String, max: Int) -> String {
         guard displayWidth(s) > max, max >= 2 else { return s }
         let budget = max - 1 // the trailing "…" costs 1
         var end = s.startIndex

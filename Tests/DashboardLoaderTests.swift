@@ -880,6 +880,46 @@ final class DashboardLoaderTests: XCTestCase {
         for h in [e0, e1] {
             XCTAssertLessThanOrEqual(DashboardLoader.displayWidth(h), bound)
         }
+
+        // Codex round 9: no code-point class table can bound points — a
+        // keycap sequence folds to '#' + U+20E3 (unit width 1, renders
+        // emoji-wide) and Thai clusters shape wider than their scalar
+        // count. The FINAL authority is now a measurement in the hint's
+        // actual font: every emitted hint must fit the measured budget
+        // the 320 pt row is known to render whole, with the
+        // distinguishing character still visible.
+        let keycap = "#\u{FE0F}\u{20E3}"
+        let keycaps8 = String(repeating: keycap, count: 8)
+        let thai4 = String(repeating: "\u{0E01}\u{0E33}", count: 4) // กำ ×4
+        for (localA, localB) in [
+            (keycaps8 + "a" + keycaps8, keycaps8 + "b" + keycaps8),
+            (thai4 + "a" + thai4, thai4 + "b" + thai4),
+        ] {
+            let pair = DashboardLoader.applyContactDisambiguators([
+                DashboardStats.ContactStat(
+                    key: "person:x-a", displayName: "Alex Lee",
+                    sent: 2, received: 2, total: 4,
+                    handles: ["\(localA)@example.com"]
+                ),
+                DashboardStats.ContactStat(
+                    key: "person:x-b", displayName: "Alex Lee",
+                    sent: 1, received: 1, total: 2,
+                    handles: ["\(localB)@example.com"]
+                ),
+            ])
+            let w0 = try XCTUnwrap(pair[0].disambiguator)
+            let w1 = try XCTUnwrap(pair[1].disambiguator)
+            XCTAssertNotEqual(w0, w1)
+            XCTAssertTrue(w0.contains("a") && w1.contains("b"),
+                          "The differing letter survives (got '\(w0)' / '\(w1)').")
+            for h in [w0, w1] {
+                XCTAssertLessThanOrEqual(
+                    DashboardLoader.hintRenderWidth(h),
+                    DashboardLoader.hintPointBudget,
+                    "Measured width is the final bound (got '\(h)')."
+                )
+            }
+        }
     }
 
     /// Codex round 7 (P3 on d22d5d9): a U+200B zero-width space inside
@@ -960,6 +1000,70 @@ final class DashboardLoaderTests: XCTestCase {
             XCTAssertFalse(p1.contains(invisible),
                            "Emitted hints carry no invisible characters.")
         }
+
+        // Codex round 9: VISUALLY IDENTICAL punctuation is the same
+        // problem without the invisibility — 'alex-lee@…org' (U+002D)
+        // vs 'alex‐lee@…net' (U+2010) compared unequal, so neither row
+        // escalated to its domain and both rendered identically. The
+        // comparison folds glyph-identical punctuation confusables.
+        let hyphens = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:hyphen-org", displayName: "Alex Lee",
+                sent: 2, received: 2, total: 4, handles: ["alex-lee@example.org"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:hyphen-net", displayName: "Alex Lee",
+                sent: 1, received: 1, total: 2,
+                handles: ["alex\u{2010}lee@example.net"]
+            ),
+        ])
+        let y0 = try XCTUnwrap(hyphens[0].disambiguator)
+        let y1 = try XCTUnwrap(hyphens[1].disambiguator)
+        XCTAssertNotEqual(y0, y1)
+        XCTAssertTrue(y0.hasSuffix(".org") && y1.hasSuffix(".net"),
+                      "Confusable hyphens must not suppress domain escalation "
+                      + "(got '\(y0)' / '\(y1)').")
+    }
+
+    /// Codex round 9: two DIFFERENT long names that agree at both ends —
+    /// 'Alexandria Catherine Anna Elizabeth Montgomery' vs the 'Jane'
+    /// variant — truncate into pixel-identical labels in EITHER
+    /// truncation mode, and with equal initials even the fallback
+    /// avatars match. Long names that share their first and last 10
+    /// visible characters are therefore an on-screen collision and get
+    /// hints; short names still collide only when equal.
+    func testLongNamesDifferingOnlyMidStringAreAnOnScreenCollision() throws {
+        let twins = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:+15551110001",
+                displayName: "Alexandria Catherine Anna Elizabeth Montgomery",
+                sent: 2, received: 2, total: 4, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+15552220002",
+                displayName: "Alexandria Catherine Jane Elizabeth Montgomery",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        XCTAssertEqual(twins[0].disambiguator, "…0001",
+                       "Truncation-ambiguous names need a visible hint.")
+        XCTAssertEqual(twins[1].disambiguator, "…0002")
+
+        // Short names that differ are NEVER a collision — their ends
+        // overlap enough to determine the whole string, and no hint
+        // noise may appear on ordinary leaderboards.
+        let short = DashboardLoader.applyContactDisambiguators([
+            DashboardStats.ContactStat(
+                key: "person:+15551110001", displayName: "Alex Lee",
+                sent: 2, received: 2, total: 4, handles: ["+15551110001"]
+            ),
+            DashboardStats.ContactStat(
+                key: "person:+15552220002", displayName: "Alex Leo",
+                sent: 1, received: 1, total: 2, handles: ["+15552220002"]
+            ),
+        ])
+        XCTAssertNil(short[0].disambiguator)
+        XCTAssertNil(short[1].disambiguator)
     }
 
     // MARK: - Tapback exclusion
