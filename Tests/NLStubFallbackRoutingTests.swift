@@ -118,14 +118,22 @@ final class NLStubFallbackRoutingTests: XCTestCase {
         XCTAssertTrue(retry.contains("after:"), "retry includes after: — got: \(retry)")
         XCTAssertTrue(retry.contains("before:"), "retry includes before: — got: \(retry)")
         XCTAssertFalse(retry.contains("argument"), "retry strips the concept — got: \(retry)")
-        // 3 weeks before 2026-05-27 = 2026-05-06. The retry uses padDays=2
-        // (deliberately tighter than the helper's ±5 default — ±5
-        // over-fetched on heavy 1:1s, see runFallback comment), so the
-        // window is 2026-05-04 .. 2026-05-08.
-        XCTAssertTrue(
-            retry.contains("after:2026-05-04") && retry.contains("before:2026-05-08"),
-            "centered window (padDays=2) should be after:2026-05-04 before:2026-05-08 — got: \(retry)"
-        )
+        // 3 weeks before 2026-05-27 = 2026-05-06, padDays=2 (deliberately
+        // tighter than the helper's ±5 default — ±5 over-fetched on heavy
+        // 1:1s, see runFallback comment). Round 9 (codex round-8 P3): the
+        // operators widen OUTWARD to whole civil days — day-naming the
+        // noon-ish bounds cut the window INWARD at both ends. Assert
+        // semantically: the parsed retry window CONTAINS the requested one.
+        let requested = NLAgent.extractCenteredWindow(
+            fromQuery: "around 3 weeks ago", now: now, padDays: 2)!
+        let parsed = MessageSearch.parseQuery(retry, contacts: nil, now: now)
+        guard let window = parsed.dateRange else {
+            return XCTFail("retry operators must parse to a window — got: \(retry)")
+        }
+        XCTAssertLessThanOrEqual(window.lowerBound, requested.lower,
+                                 "no inward cut at the start — got: \(retry)")
+        XCTAssertGreaterThanOrEqual(window.upperBound, requested.upper,
+                                    "no inward cut at the end — got: \(retry)")
     }
 
     func test_hitsWithConcept_doesNotRetry() async {

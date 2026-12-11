@@ -481,9 +481,15 @@ public final class NLAgent: Sendable {
             // would be visible. The chronological-dump-from-around-
             // the-target shape mirrors what `readMessages` does on
             // the ReAct path (Tools.swift).
-            if let window = Self.extractCenteredWindow(fromQuery: userQuery, now: now, padDays: 2) {
-                parts.append("after:\(Self.isoDate(window.lower))")
-                parts.append("before:\(Self.isoDate(window.upper))")
+            if let window = Self.extractCenteredWindow(fromQuery: userQuery, now: now, padDays: 2),
+               window.lower < window.upper,
+               let ops = DateParser.keywordDateOperators(reproducing: window.lower...window.upper) {
+                // `keywordDateOperators` widens mid-day bounds OUTWARD to
+                // whole civil days — naming the bounds' own days cut the
+                // window INWARD at both ends (a noon-to-noon window lost
+                // its first and last half-days; codex round-8 P3,
+                // 2026-12-10).
+                parts.append(ops)
             } else if let date = built.dateOperator {
                 parts.append(date)
             }
@@ -798,10 +804,16 @@ public final class NLAgent: Sendable {
             ("yesterday", "on:yesterday"), ("today", "on:today"),
             ("recently", "last:30d"),
         ]
-        for (phrase, op) in calendarPhrases where lower.contains(phrase) {
+        for (phrase, op) in calendarPhrases {
+            // WORD-bounded match and removal: a bare substring strip turned
+            // "photos last weekend" into body text "photos end" (codex
+            // round-8 P3, 2026-12-10) — and "last weekend" must not match
+            // "last week" at all.
+            let pattern = "(?i)\\b\(NSRegularExpression.escapedPattern(for: phrase))\\b"
+            guard lower.range(of: pattern, options: .regularExpression) != nil else { continue }
             dateOperator = op
             cleaned = cleaned.replacingOccurrences(
-                of: phrase, with: " ", options: [.caseInsensitive])
+                of: pattern, with: " ", options: [.regularExpression])
             break
         }
         // Match patterns like "2 weeks ago", "three days ago"

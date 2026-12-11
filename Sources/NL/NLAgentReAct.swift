@@ -1057,9 +1057,12 @@ public extension NLAgent {
                     failed: false
                 )
             }
-            let cutoff = call.args["since"]?.asString
-                .flatMap { Self.localDayStart($0) ?? NLAgent.parseISODate($0) }
-                ?? dateRange?.lowerBound
+            // The RESOLVED window outranks the day-named `since` echo:
+            // rolling windows carry exact instants the day name would
+            // truncate (codex round-8 P2, 2026-12-10).
+            let cutoff = dateRange?.lowerBound
+                ?? call.args["since"]?.asString
+                    .flatMap { Self.localDayStart($0) ?? NLAgent.parseISODate($0) }
                 ?? Calendar.current.date(byAdding: .year, value: -1, to: now)!
             if cutoff > now {
                 // A FUTURE cutoff can only come from the model (the needle
@@ -1076,18 +1079,27 @@ public extension NLAgent {
             }
             let limit = call.args["limit"]?.asInt ?? 12
             do {
+                // The window's EXCLUSIVE upper bounds the after-count — a
+                // contact silent during the requested week whose messages
+                // all arrived afterward qualified as a "new friend" of
+                // that week (codex round-8 P2, 2026-12-10).
+                let until = dateRange?.upperBound
                 let friends = try await tools.friendsMadeSince(
-                    cutoff, minAfter: 100, minAfterShare: 0.85, maxBefore: 250, limit: limit)
+                    cutoff, until: until,
+                    minAfter: 100, minAfterShare: 0.85, maxBefore: 250, limit: limit)
                 lastCandidates = []
                 let since = NLAgent.formatISODate(cutoff)
+                let windowText = until.map {
+                    "between \(since) and \(NLAgent.formatISODate($0))"
+                } ?? "since \(since)"
                 let obs: String
                 if friends.isEmpty {
-                    obs = "No new contacts found since \(since) (nobody crossed the volume threshold). The user may have made no new close friends in that window."
+                    obs = "No new contacts found \(windowText) (nobody crossed the volume threshold). The user may have made no new close friends in that window."
                 } else {
                     let lines = friends.enumerated().map { (i, f) in
-                        "[\(i)] \(f.name): \(f.after) msgs after \(since), \(f.before) before"
+                        "[\(i)] \(f.name): \(f.after) msgs \(windowText), \(f.before) before"
                     }.joined(separator: "\n")
-                    obs = "People you became friends with since \(since) (almost all their messages post-date it; old friends excluded):\n\(lines)\nAnswer with these names."
+                    obs = "People you became friends with \(windowText) (almost all their messages post-date the cutoff; old friends excluded):\n\(lines)\nAnswer with these names."
                 }
                 return ToolObservation(observation: obs, summary: "\(friends.count) new friends", failed: false)
             } catch {
@@ -1569,7 +1581,13 @@ public extension NLAgent {
         scratchpad: String,
         reason: String
     ) -> String {
+        // Gregorian digits — same rule as buildReActUserPrompt (the
+        // forced-final prompt still said 0006-09-18 under a Japanese user
+        // calendar; codex round-8 P3, 2026-12-10).
         let df = DateFormatter()
+        df.calendar = DateParser.gregorian(matching: .current)
+        df.timeZone = Calendar.current.timeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd"
         let today = df.string(from: now)
         return """
@@ -1729,7 +1747,30 @@ public extension NLAgent {
         if isDateOnly {
             return asHigh ? localDayEnd(s) : localDayStart(s)
         }
+        // STRICT: the lenient parsers behind `parseISODate` normalized
+        // "2024-02-31T12:00:00Z" to March 2 and accepted the date PREFIX of
+        // "2024-03-30Tgarbage" — malformed bounds executed as something the
+        // model never said (codex round-8 P2, 2026-12-10).
+        guard isStrictISO8601Timestamp(s) else { return nil }
         return NLAgent.parseISODate(s)
+    }
+
+    /// Whole-string ISO-8601 timestamp with REAL components:
+    /// `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`. The calendar-valid date check
+    /// goes through the same strict Gregorian composer the wire format uses.
+    static func isStrictISO8601Timestamp(_ s: String) -> Bool {
+        let pattern = #"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+              m.numberOfRanges >= 7 else { return false }
+        func intGroup(_ i: Int) -> Int? {
+            Range(m.range(at: i), in: s).flatMap { Int(s[$0]) }
+        }
+        guard let y = intGroup(1), let mo = intGroup(2), let d = intGroup(3),
+              let h = intGroup(4), let mi = intGroup(5), let se = intGroup(6),
+              h < 24, mi < 60, se < 60 else { return false }
+        return DateParser.dateFrom(year: y, month: mo, day: d,
+                                   calendar: Calendar(identifier: .gregorian)) != nil
     }
 
     /// Parse a date arg from the LLM. Accepts BOTH:
@@ -1762,6 +1803,11 @@ public extension NLAgent {
 
     static func formatDate(_ d: Date) -> String {
         let df = DateFormatter()
+        // Gregorian — model-facing dates must never carry era digits
+        // (codex round-8 P3, 2026-12-10).
+        df.calendar = DateParser.gregorian(matching: .current)
+        df.timeZone = Calendar.current.timeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "MMM d"
         return df.string(from: d)
     }
@@ -1773,6 +1819,12 @@ public extension NLAgent {
     /// Example: "Sun May 4 2026 19:42".
     internal static func formatDateTime(_ d: Date) -> String {
         let df = DateFormatter()
+        // Gregorian — the observation formatter emitted year 0006 under a
+        // Japanese user calendar, and the model copies these dates into
+        // tool args the executor reads as Gregorian (codex round-8 P3).
+        df.calendar = DateParser.gregorian(matching: .current)
+        df.timeZone = Calendar.current.timeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "EEE MMM d yyyy HH:mm"
         return df.string(from: d)
     }

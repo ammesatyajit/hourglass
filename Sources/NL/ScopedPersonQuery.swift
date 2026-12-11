@@ -321,7 +321,20 @@ public enum ScopedPersonQuery {
             }
         }
 
-        // 2c. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
+        // 2c. Operator-bounded expressions delegate to the needle's ONE
+        // parser: "after 2024-03-29" used to grab the bare date and search
+        // March 29 ITSELF, and "between A and B" kept only its first date
+        // (codex round-8 P2, 2026-12-10). Resolution goes through
+        // `resolveDateArg` so a contradictory or unresolvable expression
+        // arrives as the EMPTY window, never a dropped filter.
+        let operatorKeywords = #"(?i)\b(between|after|before|since|until|through|thru)\b"#
+        if query.range(of: operatorKeywords, options: .regularExpression) != nil,
+           let serialized = NeedleCallValidator.explicitWindow(in: query, now: now),
+           let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
+            return (r, boundedWindowLabel(for: r, serialized: serialized))
+        }
+
+        // 2d. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
         // MUST run before the named-month branch: "on March 1st" is that DAY,
         // not the whole month (codex round-7 P2); an ISO date used to produce
         // a nil window entirely.
@@ -336,6 +349,19 @@ public enum ScopedPersonQuery {
 
         // No time hint.
         return (nil, "recently")
+    }
+
+    /// Label for a needle-bridged window: honest and compact. An EMPTY
+    /// window says so (the reader will honestly find nothing).
+    private static func boundedWindowLabel(
+        for range: ClosedRange<Date>, serialized: String
+    ) -> String {
+        if range.lowerBound >= range.upperBound { return "in an empty date window" }
+        let parts = serialized.components(separatedBy: "..")
+        if parts.count == 2 {
+            return parts[0] == parts[1] ? "on \(parts[0])" : "\(parts[0]) to \(parts[1])"
+        }
+        return "in that window"
     }
 
     /// A single explicit calendar day in the query: ISO (`2024-04-05`) or
@@ -353,21 +379,30 @@ public enum ScopedPersonQuery {
                 Range(m.range(at: i), in: query).map { String(query[$0]) }
             }
         }
-        if let iso = captures(#"\b(20\d{2}-\d{2}-\d{2})\b"#)?.first,
-           case .range(let r)? = DateParser.parse(iso, now: now, calendar: cal) {
+        // A matched-but-INVALID date is a recognized constraint: it becomes
+        // the EMPTY window, never nil — "on 2024-02-31" produced a nil
+        // window labeled "recently" and "on February 31" fell through to
+        // the WHOLE month of February (codex round-8 P2, 2026-12-10).
+        if let iso = captures(#"\b((?:19|20)\d{2}-\d{2}-\d{2})\b"#)?.first {
+            guard case .range(let r)? = DateParser.parse(iso, now: now, calendar: cal) else {
+                return (now...now, "in an empty date window")
+            }
             return (r, "on \(iso)")
         }
         let month = "(?:january|february|march|april|august|september|october|"
             + "november|december|june|july|jan|feb|mar|apr|may|jun|jul|aug|"
             + "sept|sep|oct|nov|dec)"
-        let pattern = "(?i)\\b(\(month))\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?\\b"
+        let pattern = "(?i)\\b(\(month))\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+((?:19|20)\\d{2}))?\\b"
         guard let values = captures(pattern), values.count >= 3 else { return nil }
         let monthName = values[1]
         let dayNumber = values[2]
         let year = values.count >= 4 ? values[3] : nil
         let phrase = year.map { "\(monthName) \(dayNumber) \($0)" } ?? "\(monthName) \(dayNumber)"
         guard case .range(let r)? = DateParser.parse(phrase, now: now, calendar: cal) else {
-            return nil
+            // Recognized month-day shape, no such date ("February 31") —
+            // EMPTY, never a fall-through to the whole month (codex
+            // round-8 P2, 2026-12-10).
+            return (now...now, "in an empty date window")
         }
         return (r, "on \(phrase)")
     }
@@ -398,7 +433,7 @@ public enum ScopedPersonQuery {
             // pins Gregorian internally; only the zone tracks `cal`.
             var year = DateParser.gregorianYear(of: now, calendar: cal)
             var hasExplicitYear = false
-            if i + 1 < tokens.count, let y = Int(tokens[i + 1]), y >= 2000, y <= 2100 {
+            if i + 1 < tokens.count, let y = Int(tokens[i + 1]), y >= 1900, y <= 2100 {
                 year = y
                 hasExplicitYear = true
             }

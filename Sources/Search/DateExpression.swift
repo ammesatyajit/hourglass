@@ -359,12 +359,19 @@ public enum DateParser {
         // civil day, and the exclusive upper is the resolved current start
         // (construction tiling — rounds 5–6).
         guard let current = currentPeriod(of: unit, now: now, calendar: cal),
-              let prev = cal.dateInterval(
+              let prev = currentPeriod(
                   of: unit,
-                  for: cal.gapProofAnchor(for: current.lowerBound.addingTimeInterval(-1))),
-              prev.start < current.lowerBound
+                  now: current.lowerBound.addingTimeInterval(-1),
+                  calendar: cal),
+              prev.lowerBound < current.lowerBound
         else { return nil }
-        return prev.start...current.lowerBound
+        // The PREVIOUS period comes from `currentPeriod` at the instant just
+        // before this one starts — a raw interval lookup returned the week
+        // BEFORE the orphan week when the previous period itself was the
+        // orphan ("last week" on Jan 6 2012 in Friday-start Apia spanned two
+        // weeks; codex round-8 P3). Upper stays the resolved current start:
+        // construction tiling.
+        return prev.lowerBound...current.lowerBound
     }
 
     static func previousWeek(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {

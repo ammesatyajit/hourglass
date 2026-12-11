@@ -114,14 +114,20 @@ public struct PlanJSON: Codable, Sendable, Equatable {
             // (codex rounds 3–5, 2026-12-08/10).
             case .yesterday:
                 return DateParser.previousPeriod(of: .day, now: now, calendar: cal)
+            // Current periods take their START from `DateParser.currentPeriod`
+            // — a raw interval lookup reported the PRECEDING week inside an
+            // orphan week (Apia Friday-start, codex round-8 P3). Upper stays
+            // `now` (these windows mean "so far").
             case .thisWeek:
-                guard let wk = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now)) else { return nil }
-                return wk.start...now
+                guard let wk = DateParser.currentPeriod(
+                    of: .weekOfYear, now: now, calendar: cal) else { return nil }
+                return wk.lowerBound...now
             case .lastWeek:
                 return DateParser.previousPeriod(of: .weekOfYear, now: now, calendar: cal)
             case .thisMonth:
-                guard let mo = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)) else { return nil }
-                return mo.start...now
+                guard let mo = DateParser.currentPeriod(
+                    of: .month, now: now, calendar: cal) else { return nil }
+                return mo.lowerBound...now
             case .lastMonth:
                 return DateParser.previousPeriod(of: .month, now: now, calendar: cal)
             }

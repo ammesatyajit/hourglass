@@ -435,6 +435,7 @@ public protocol NLAgentTools: Sendable {
     /// not recency) gets exactly backwards.
     func friendsMadeSince(
         _ cutoff: Date,
+        until: Date?,
         minAfter: Int,
         minAfterShare: Double,
         maxBefore: Int,
@@ -529,7 +530,7 @@ public extension NLAgentTools {
     }
     func rawSearchSQL(sql: String, limit: Int) async throws -> [[String: String]] { [] }
     func plansInWindow(in dateRange: ClosedRange<Date>?, limit: Int) async throws -> [MessageSearch.Result] { [] }
-    func friendsMadeSince(_ cutoff: Date, minAfter: Int, minAfterShare: Double, maxBefore: Int, limit: Int) async throws -> [NewFriend] { [] }
+    func friendsMadeSince(_ cutoff: Date, until: Date?, minAfter: Int, minAfterShare: Double, maxBefore: Int, limit: Int) async throws -> [NewFriend] { [] }
 
     /// Default: no resolution. The production `MessageSearchTools` overrides
     /// this with the real AddressBook + chat.db lookup. Mocks that exercise
@@ -1506,6 +1507,7 @@ public struct MessageSearchTools: NLAgentTools {
     /// `after/(before+after) >= minAfterShare`.
     public func friendsMadeSince(
         _ cutoff: Date,
+        until: Date?,
         minAfter: Int,
         minAfterShare: Double,
         maxBefore: Int,
@@ -1513,12 +1515,23 @@ public struct MessageSearchTools: NLAgentTools {
     ) async throws -> [NewFriend] {
         let cutNS = MessageDate.nanosecondsSinceMacEpoch(from: cutoff)
         let cutS = MessageDate.secondsSinceMacEpoch(from: cutoff)
+        // The "after" count is bounded ABOVE by the requested window's
+        // exclusive end — without it, "who did I meet last week" admitted a
+        // contact whose 100 messages all arrived AFTER that week (codex
+        // round-8 P2, 2026-12-10). "before" deliberately keeps ALL
+        // pre-window history: an old friend must stay excluded no matter
+        // how the window is phrased. `nanosecondsSinceMacEpoch` saturates
+        // at Int64.max for distantFuture, so the open-ended case is the
+        // same SQL.
+        let untilDate = until ?? Date.distantFuture
+        let untilNS = MessageDate.nanosecondsSinceMacEpoch(from: untilDate)
+        let untilS = MessageDate.secondsSinceMacEpoch(from: untilDate)
         let sql = """
             SELECT h.id AS handle,
                    SUM(CASE WHEN (m.date > 1000000000000 AND m.date < ?)
                              OR (m.date <= 1000000000000 AND m.date < ?) THEN 1 ELSE 0 END) AS before_c,
-                   SUM(CASE WHEN (m.date > 1000000000000 AND m.date >= ?)
-                             OR (m.date <= 1000000000000 AND m.date >= ?) THEN 1 ELSE 0 END) AS after_c
+                   SUM(CASE WHEN (m.date > 1000000000000 AND m.date >= ? AND m.date < ?)
+                             OR (m.date <= 1000000000000 AND m.date >= ? AND m.date < ?) THEN 1 ELSE 0 END) AS after_c
             FROM message m
             JOIN handle h ON h.ROWID = m.handle_id
             WHERE m.is_from_me = 0 AND m.associated_message_type = 0
@@ -1532,7 +1545,7 @@ public struct MessageSearchTools: NLAgentTools {
         return try await Task.detached(priority: .userInitiated) { () throws -> [NewFriend] in
             try chatDB.dbQueue.read { db -> [NewFriend] in
                 let rows = try Row.fetchAll(db, sql: sql,
-                                            arguments: [cutNS, cutS, cutNS, cutS])
+                                            arguments: [cutNS, cutS, cutNS, untilNS, cutS, untilS])
                 // Merge handles → one entry per resolved contact name.
                 var byName: [String: (before: Int, after: Int)] = [:]
                 for row in rows {

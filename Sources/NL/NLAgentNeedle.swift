@@ -392,6 +392,13 @@ enum NeedleCallValidator {
             // civil day — the inclusive day name the canonical form wants.
             return "\(isoDate(r.lowerBound))..\(isoDate(r.upperBound.addingTimeInterval(-1)))"
         }
+        // "recently" = rolling 30 days, same as the rule-based and
+        // best-effort paths — the needle DROPPED it and counted/searched
+        // all history (codex round-8 P2, 2026-12-10).
+        if containsPhrase(q, "recently"),
+           let lower = Calendar.current.date(byAdding: .day, value: -30, to: now) {
+            return "\(isoInstant(lower))..\(isoInstant(now))"
+        }
 
         // Center "N units ago" around its target rather than treating it as
         // an ever-widening lookback from now.
@@ -404,7 +411,7 @@ enum NeedleCallValidator {
         // to nil (all history).
         if let rolling = rollingDateWindow(in: query, now: now) { return rolling }
 
-        if let year = firstCapture(#"(?i)\b(?:in|during)\s+(20\d{2})\b"#, in: query),
+        if let year = firstCapture(#"(?i)\b(?:in|during)\s+((?:19|20)\d{2})\b"#, in: query),
            let value = Int(year) { return yearRange(value) }
         if let future = nextCalendarWindow(in: q, now: now) { return future }
         return nil
@@ -414,7 +421,7 @@ enum NeedleCallValidator {
         if let window = dateArgument(query, now: now), window.contains("..") {
             return window.components(separatedBy: "..").first
         }
-        if let iso = firstCapture(#"(?i)\bsince\s+(20\d{2}-\d{2}-\d{2})\b"#, in: query) { return iso }
+        if let iso = firstCapture(#"(?i)\bsince\s+((?:19|20)\d{2}-\d{2}-\d{2})\b"#, in: query) { return iso }
         // GREGORIAN month names and year digits (era years under a
         // Japanese/Coptic user calendar — codex rounds 6–7); only the zone
         // tracks the user, via DateParser.dateFrom.
@@ -448,6 +455,15 @@ enum NeedleCallValidator {
     /// open boundaries (`since`, `after`, `before`, `until`), and single
     /// calendar dates. The output is always the executor's canonical
     /// `YYYY-MM-DD..YYYY-MM-DD` form.
+    /// Internal bridge for other query surfaces (ScopedPersonQuery): the
+    /// ONE parser for operator-bounded date expressions ("after X",
+    /// "between A and B", "on March 1st") in free-form questions — the
+    /// scoped parser used to grab the bare date out of "after 2024-03-29"
+    /// and search March 29 ITSELF (codex round-8 P2, 2026-12-10).
+    static func explicitWindow(in query: String, now: Date) -> String? {
+        explicitDateWindow(in: query, now: now)
+    }
+
     private static func explicitDateWindow(in query: String, now: Date) -> String? {
         let endpoint = dateEndpointPattern
 
@@ -466,12 +482,17 @@ enum NeedleCallValidator {
         // (codex round-7 P2). BOTH clause orders are bounded pairs:
         // "before Y and after X" fell through to the standalone `after`
         // matcher, which reparsed HALF the constraint (codex round-7 P2).
-        let bounded = "(?i)\\b(since|after)\\s+(\(endpoint))\\s+(?:and\\s+)?(before|until|through|thru|to)\\s+(\(endpoint))\\b"
+        // `[\s,;]+` between the clauses: a comma reopened the half-reparse
+        // ("before 2024-03-29, and after 2024-04-05" broadened — codex
+        // round-8 P2). The reversed opener set matches the forward CLOSER
+        // set ("through X and after Y" discarded its upper bound when the
+        // reversed pattern knew only before|until).
+        let bounded = "(?i)\\b(since|after)\\s+(\(endpoint))[\\s,;]+(?:and\\s+)?(before|until|through|thru|to)\\s+(\(endpoint))\\b"
         if let values = captures(bounded, in: query), values.count == 4 {
             return boundedWindow(lowerOp: values[0], lowerRaw: values[1],
                                  upperOp: values[2], upperRaw: values[3], now: now)
         }
-        let boundedReversed = "(?i)\\b(before|until)\\s+(\(endpoint))\\s+(?:and\\s+)?(since|after)\\s+(\(endpoint))\\b"
+        let boundedReversed = "(?i)\\b(before|until|through|thru)\\s+(\(endpoint))[\\s,;]+(?:and\\s+)?(since|after)\\s+(\(endpoint))\\b"
         if let values = captures(boundedReversed, in: query), values.count == 4 {
             return boundedWindow(lowerOp: values[2], lowerRaw: values[3],
                                  upperOp: values[0], upperRaw: values[1], now: now)
@@ -566,19 +587,40 @@ enum NeedleCallValidator {
     }
 
     /// The keyword query saved for the "See all in keyword search"
-    /// escalation: the tool call's `query` PLUS operators reproducing its
-    /// date window — saving the bare query searched ALL history for
-    /// "how many photos last week" (codex round-7 P2, 2026-12-10).
+    /// escalation, built from the RESOLVED tool arguments: the call's
+    /// `query` (when present) plus scope operators (`with:`/`chat:`/
+    /// `from:` — a `read_conversation` escalation used the whole user
+    /// question as free text and lost the Sam scope; codex round-8 P2)
+    /// plus operators reproducing the date window (the bare query searched
+    /// ALL history for "how many photos last week"; codex round-7 P2).
+    /// Falls back to the user's own words only when the args carry nothing.
     static func seeAllKeywordQuery(
-        base: String, args: [String: NLToolArg], now: Date
+        args: [String: NLToolArg], userQuery: String, now: Date
     ) -> String {
-        guard let inArg = args["in"]?.asString,
-              inArg.lowercased() != "all_time",
-              let range = NLAgent.resolveDateArg(["in": .string(inArg)], now: now),
-              let ops = DateParser.keywordDateOperators(reproducing: range)
-        else { return base }
-        let trimmed = base.trimmingCharacters(in: .whitespaces)
-        return trimmed.isEmpty ? ops : "\(trimmed) \(ops)"
+        var parts: [String] = []
+        let base = args["query"]?.asString?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        if !base.isEmpty { parts.append(base) }
+        func quoted(_ value: String) -> String {
+            value.contains(where: { $0.isWhitespace }) ? "\"\(value)\"" : value
+        }
+        if let with = args["with"]?.asString, !with.isEmpty, !base.contains("with:") {
+            parts.append("with:\(quoted(with))")
+        }
+        if let chat = args["chat"]?.asString, !chat.isEmpty,
+           !base.contains("chat:"), !base.contains("in:") {
+            parts.append("chat:\(quoted(chat))")
+        }
+        if let from = args["from"]?.asString, !from.isEmpty, !base.contains("from:") {
+            parts.append("from:\(quoted(from))")
+        }
+        if let inArg = args["in"]?.asString,
+           inArg.lowercased() != "all_time",
+           let range = NLAgent.resolveDateArg(["in": .string(inArg)], now: now),
+           let ops = DateParser.keywordDateOperators(reproducing: range) {
+            parts.append(ops)
+        }
+        return parts.isEmpty ? userQuery : parts.joined(separator: " ")
     }
 
     /// A recognized date expression whose endpoints could not be resolved
@@ -594,12 +636,12 @@ enum NeedleCallValidator {
 
     private static var dateEndpointPattern: String {
         let month = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        let iso = "20\\d{2}-\\d{2}-\\d{2}"
-        let us = "\\d{1,2}/\\d{1,2}(?:/(?:\\d{2}|20\\d{2}))?"
-        let namedDay = "\(month)\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+20\\d{2})?"
-        let namedMonth = "\(month)(?:\\s+20\\d{2})?"
+        let iso = "(?:19|20)\\d{2}-\\d{2}-\\d{2}"
+        let us = "\\d{1,2}/\\d{1,2}(?:/(?:(?:19|20)\\d{2}|\\d{2}))?"
+        let namedDay = "\(month)\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+(?:19|20)\\d{2})?"
+        let namedMonth = "\(month)(?:\\s+(?:19|20)\\d{2})?"
         let relative = "(?:today|yesterday|this\\s+week|last\\s+week|this\\s+month|last\\s+month|this\\s+year|last\\s+year)"
-        return "(?:\(iso)|\(us)|\(namedDay)|\(namedMonth)|20\\d{2}|\(relative))"
+        return "(?:\(iso)|\(us)|\(namedDay)|\(namedMonth)|(?:19|20)\\d{2}|\(relative))"
     }
 
     private static func canonicalRange(from lowerRaw: String, through upperRaw: String, now: Date) -> String? {
@@ -657,7 +699,7 @@ enum NeedleCallValidator {
         // Users commonly omit the year in compact ranges (`5/1 to 6/15`).
         // DateParser intentionally requires a year for US dates, so supply
         // the range-resolved year here before delegating to it.
-        if let values = captures(#"^(\d{1,2})/(\d{1,2})(?:/(\d{2}|20\d{2}))?$"#, in: cleaned),
+        if let values = captures(#"^(\d{1,2})/(\d{1,2})(?:/((?:19|20)\d{2}|\d{2}))?$"#, in: cleaned),
            values.count >= 2 {
             let explicit: Int? = values.count == 3 ? Int(values[2]).map { value in
                 values[2].count == 2 ? (value >= 70 ? 1900 + value : 2000 + value) : value
@@ -729,9 +771,18 @@ enum NeedleCallValidator {
 
     /// Full ISO-8601 UTC instant for ROLLING windows — see
     /// `rollingDateWindow`. Calendar-free: an instant is an instant.
+    /// Fractional seconds included WHEN PRESENT: whole-second truncation
+    /// moved both bounds of "past 7 days" issued at 12:00:00.750 by
+    /// 0.750 s, changing membership at both edges (codex round-8 P3,
+    /// 2026-12-10). Whole-second instants keep the compact form.
     private static func isoInstant(_ date: Date) -> String {
         let df = ISO8601DateFormatter()
-        df.formatOptions = [.withInternetDateTime]
+        let hasFraction =
+            date.timeIntervalSinceReferenceDate
+                .truncatingRemainder(dividingBy: 1) != 0
+        df.formatOptions = hasFraction
+            ? [.withInternetDateTime, .withFractionalSeconds]
+            : [.withInternetDateTime]
         df.timeZone = TimeZone(identifier: "UTC")
         return df.string(from: date)
     }
@@ -757,7 +808,7 @@ enum NeedleCallValidator {
     }
 
     private static func explicitYear(in raw: String) -> Int? {
-        if let four = firstCapture(#"\b(20\d{2})\b"#, in: raw).flatMap(Int.init) { return four }
+        if let four = firstCapture(#"\b((?:19|20)\d{2})\b"#, in: raw).flatMap(Int.init) { return four }
         // US dates carry 2-digit years the endpoint parser understands
         // ("12/20/21"); failing to see them here fed the wrong preferred
         // year to the OTHER endpoint ("between 12/20/21 and 1/5" resolved
@@ -959,7 +1010,12 @@ enum NeedleCallValidator {
         needles.contains { containsPhrase(haystack, $0) }
     }
     private static func looksDateLike(_ value: String) -> Bool {
-        value.range(of: #"^\d{1,4}(?:[-/]\d{1,2}){1,2}$"#, options: .regularExpression) != nil
+        // Numeric date shapes AND bare ordinals: "on March 1st" put "1st"
+        // into the body query (the month word is temporal vocabulary but
+        // the ordinal day survived), so counts and the keyword escalation
+        // required "1st" as message text (codex round-8 P2, 2026-12-10).
+        value.range(of: #"^(?:\d{1,4}(?:[-/]\d{1,2}){1,2}|\d{1,2}(?:st|nd|rd|th)|(?:19|20)\d{2})$"#,
+                    options: [.regularExpression, .caseInsensitive]) != nil
     }
     private static func firstCapture(_ pattern: String, in input: String) -> String? {
         guard let regex = try? NSRegularExpression(pattern: pattern),
@@ -1145,8 +1201,8 @@ public extension NLAgent {
                 ))
                 let legacyForFallback = NeedleCallValidator.legacyCall(from: validated.call)
                 let fallback = NeedleCallValidator.seeAllKeywordQuery(
-                    base: legacyForFallback?.args["query"]?.asString ?? userQuery,
                     args: legacyForFallback?.args ?? [:],
+                    userQuery: userQuery,
                     now: now)
                 return NLQueryResult(
                     hero: outcome.candidates.first,
@@ -1203,12 +1259,11 @@ public extension NLAgent {
             ? nil
             : cleanObservation(observation.observation)
         // The escalation CTA ("See all in keyword search") must carry the
-        // DATE constraint too — saving only `query` searched photos across
-        // all history for "how many photos last week" (codex round-7 P2).
+        // scope AND date constraints — saving only `query` searched photos
+        // across all history for "how many photos last week" (codex
+        // round-7/8 P2).
         let query = NeedleCallValidator.seeAllKeywordQuery(
-            base: legacy.args["query"]?.asString ?? userQuery,
-            args: legacy.args,
-            now: now)
+            args: legacy.args, userQuery: userQuery, now: now)
         return NLQueryResult(
             hero: candidates.first,
             candidates: Array(candidates.prefix(maxCandidates)),
