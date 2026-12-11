@@ -505,12 +505,34 @@ public enum DashboardLoader {
         // Bounded last-resort discriminator for whatever still collides
         // (pathological near-identical address families). Never the full
         // strings — handing the view 50+ char hints is exactly the
-        // rendering bug this pipeline exists to prevent. The " #" marker
-        // cannot itself collide with a capped handle: normalized handles
-        // never contain spaces.
-        for cluster in duplicateHintClusters(in: out) {
-            for (n, key) in cluster.sorted().enumerated() {
-                out[key] = "\(out[key] ?? "") #\(n + 1)"
+        // rendering bug this pipeline exists to prevent.
+        //
+        // Ordinals are assigned against a RESERVED set of every label
+        // already in use (codex round 6 on 89c661e): `Handle.normalize`
+        // preserves spaces in email-ish strings, so a malformed stored
+        // address can literally BE "a@offi… #1" — a generated ordinal
+        // must skip labels some other person already occupies. Distinct
+        // clusters have distinct bases by construction, so cross-cluster
+        // generated labels can't collide with each other; the reserved
+        // set guards against pre-existing singletons.
+        let clusters = duplicateHintClusters(in: out)
+        if !clusters.isEmpty {
+            let clusteredKeys = Set(clusters.flatMap { $0 })
+            var occupied = Set(
+                out.filter { !clusteredKeys.contains($0.key) }.values
+            )
+            for cluster in clusters.sorted(by: { ($0.min() ?? 0) < ($1.min() ?? 0) }) {
+                var n = 0
+                for key in cluster.sorted() {
+                    let base = out[key] ?? ""
+                    var label: String
+                    repeat {
+                        n += 1
+                        label = "\(base) #\(n)"
+                    } while occupied.contains(label)
+                    occupied.insert(label)
+                    out[key] = label
+                }
             }
         }
         return out

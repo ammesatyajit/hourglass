@@ -770,6 +770,48 @@ final class DashboardLoaderTests: XCTestCase {
         ]))
     }
 
+    /// Codex round 6 (P3 on 89c661e): `Handle.normalize` preserves
+    /// internal spaces in email-ish strings, so a MALFORMED stored
+    /// address in chat.db can literally equal a generated ordinal label
+    /// like "a.mont… #1". The ordinal backstop must reserve every label
+    /// already in use and skip past occupied ones — otherwise two people
+    /// render byte-for-byte identically.
+    func testGeneratedOrdinalSkipsAnExistingPersonsLabel() throws {
+        let family: [Int: String] = [
+            0: "alexandria.montgomery@office-a.international.example.org",
+            1: "alexandria.montgomery@office-b.international.example.org",
+            2: "a.montgomery@office-a.international.example.org",
+            3: "a.montgomery@office-b.international.example.org",
+        ]
+        // Learn what ordinal label the family actually produces, then
+        // poison the input with a fifth person whose stored (malformed,
+        // space-containing) address IS that exact label. Pick a label
+        // short enough to survive capping unchanged, so the collision is
+        // literal.
+        let ordinal = try XCTUnwrap(
+            DashboardLoader.uniqueCompactHints(family).values
+                .first { $0.hasSuffix(" #1") && $0.count <= DashboardLoader.hintDisplayCap },
+            "Fixture must drive the ordinal backstop with a within-cap label."
+        )
+        var poisoned = family
+        poisoned[4] = ordinal
+
+        let out = DashboardLoader.uniqueCompactHints(poisoned)
+        XCTAssertEqual(Set(out.values).count, 5,
+                       "Five people need five labels (pre-fix: four — the generated "
+                       + "'\(ordinal)' duplicated the real address).")
+        XCTAssertEqual(out[4], ordinal,
+                       "The person whose real address is '\(ordinal)' keeps it; "
+                       + "generated ordinals are the ones that must move.")
+        let bound = DashboardLoader.hintDisplayCap + 8
+        for h in out.values {
+            XCTAssertLessThanOrEqual(h.count, bound,
+                                     "Skipping occupied ordinals must stay bounded (got '\(h)').")
+        }
+        // Determinism survives the skip logic.
+        XCTAssertEqual(out, DashboardLoader.uniqueCompactHints(poisoned))
+    }
+
     // MARK: - Tapback exclusion
 
     /// We deliberately added a tapback row (140) AND the original
