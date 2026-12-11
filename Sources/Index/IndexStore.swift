@@ -72,6 +72,13 @@ public final class IndexStore: @unchecked Sendable {
         /// File identity is still never used for serving verdicts; it is
         /// evidence for scheduling a rebuild.
         case sourceFileIdentity = "source_file_identity"
+        /// SQLite file-change counter of the source at the last stamp
+        /// (build or catch-up completion). The counter only grows on a
+        /// given database; a live value BELOW this proves a restore even
+        /// when the inode survived (cp over the file) and every content
+        /// probe passes. Like the identity, evidence for scheduling —
+        /// but also consulted by freshness/gates as a cheap refusal.
+        case sourceChangeCounter = "source_change_counter"
         /// Version of the window-construction algorithm that produced the
         /// persisted conversation windows. Missing or older than
         /// `ConversationWindowIndexer.algorithmVersion` means the windows may
@@ -147,6 +154,18 @@ public final class IndexStore: @unchecked Sendable {
         guard let stamped = try? state(.sourceFileIdentity),
               !stamped.isEmpty else { return true }
         return stamped == handleIdentity
+    }
+
+    /// Whether the source's SQLite change counter has REWOUND below the
+    /// mirror's stamped watermark — hard evidence of a restore that kept
+    /// the inode (cp over the file), which the identity check cannot see.
+    /// Vacuously false when either side is unknown.
+    public func sourceChangeCounterRewound(for url: URL) -> Bool {
+        guard let stampedString = (try? state(.sourceChangeCounter)) ?? nil,
+              let stamped = UInt32(stampedString),
+              let current = IndexBuilder.sourceChangeCounter(of: url)
+        else { return false }
+        return current < stamped
     }
 
     private struct VerificationSnapshot {
@@ -505,6 +524,11 @@ extension IndexStore {
         // backup can agree on every content probe. Legacy stores (no
         // stamp yet) adopt at the next catch-up instead.
         if !sourceFileIdentityMatches(chatDB.openedFileIdentity) { return .stale }
+        // And the change-counter watermark: a restore can PRESERVE the
+        // inode (cp over the file) — but it rewinds SQLite's monotonic
+        // change counter below the stamp. Refuse until catch-up re-judges
+        // (adopt-if-identical or rebuild).
+        if sourceChangeCounterRewound(for: chatDB.url) { return .stale }
         // MAX(ROWID) and the identity probes share ONE read transaction:
         // read separately, a rollback landing between them yields a verdict
         // about a max that no longer exists (Codex round 2 #4 — transient
@@ -951,7 +975,8 @@ extension IndexStore {
     public static func verifyAttachedSourceIdentity(
         _ db: Database,
         schema: String = "idx",
-        handleIdentity: String? = nil
+        handleIdentity: String? = nil,
+        handleChangeCounter: UInt32? = nil
     ) throws -> Bool {
         let lastIndexed = try Int64.fetchOne(db, sql: """
             SELECT CAST(value AS INTEGER) FROM \(schema).index_state WHERE key = ?
@@ -973,6 +998,17 @@ extension IndexStore {
                SELECT value FROM \(schema).index_state WHERE key = ?
                """, arguments: [StateKey.sourceFileIdentity.rawValue]),
            !stamped.isEmpty, stamped != handleIdentity {
+            return false
+        }
+        // Change-counter watermark: a rewound counter proves a restore
+        // that kept the inode. The caller reads the live counter from the
+        // file header just before serving.
+        if let handleChangeCounter,
+           let stampedCounter = try String.fetchOne(db, sql: """
+               SELECT value FROM \(schema).index_state WHERE key = ?
+               """, arguments: [StateKey.sourceChangeCounter.rawValue])
+               .flatMap(UInt32.init),
+           handleChangeCounter < stampedCounter {
             return false
         }
         let liveMax = try Int64.fetchOne(

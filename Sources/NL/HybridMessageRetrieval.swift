@@ -29,6 +29,7 @@ extension MessageSearchTools {
               // probes say.
               !store.isRebuildRequested(),
               store.sourceFileIdentityMatches(chatDB.openedFileIdentity),
+              !store.sourceChangeCounterRewound(for: chatDB.url),
               (try? store.verifySourceIdentity(source: chatDB.dbQueue)) == true,
               !request.semanticQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
@@ -144,12 +145,16 @@ extension MessageSearchTools {
                     return nil
                 }
                 guard let allowedGUIDs = allowedChatGUIDs else {
-                    // Unscoped ask: prefer the nominating chat's
-                    // membership; fall back to the first only when the row
-                    // no longer joins that chat (re-homed since indexing).
+                    // Unscoped ask: ONLY the nominating chat's membership
+                    // may represent the message. Falling back to another
+                    // membership stitched a re-homed hero from one chat
+                    // onto another chat's replies (Codex round 7); a row
+                    // that no longer joins the nominating chat drops out
+                    // of this exchange and is re-nominated under its new
+                    // chat at the next window rebuild.
                     return memberships.first {
                         $0.message.chatRowID == hit.chatID
-                    } ?? memberships.first
+                    }
                 }
                 return memberships.first { candidate in
                     guard let guid = candidate.chatGUID else { return false }
@@ -313,7 +318,17 @@ extension MessageSearchTools {
             guard let resolved = try await resolveScopedPersonChat(named: person) else {
                 return invalid()
             }
-            scopedChats = try await chatGUIDs(forChatIDs: resolved.chatRowIDs)
+            if resolved.chatGUIDs.count == resolved.chatRowIDs.count {
+                // Identity came from the SAME read that picked the chats —
+                // no window for a restore to repoint the ROWIDs.
+                scopedChats = Dictionary(
+                    uniqueKeysWithValues: zip(resolved.chatRowIDs, resolved.chatGUIDs)
+                        .map { ($0, Optional($1)) }
+                )
+            } else {
+                // Mock/legacy resolver without GUIDs: best-effort lookup.
+                scopedChats = try await chatGUIDs(forChatIDs: resolved.chatRowIDs)
+            }
         }
 
         if let chat = request.chat, !chat.isEmpty {

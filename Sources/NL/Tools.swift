@@ -1358,8 +1358,11 @@ public struct MessageSearchTools: NLAgentTools {
         // ROWID + message count so we prefer the real, active conversation.
         // The style=45 gate is what excludes the "Annika effect" group by
         // construction — no display_name branch anywhere in this query.
+        // ROWID + GUID in ONE query: the GUID is the chat's identity and
+        // must come from the same read that picked the chat — a restore
+        // between two reads can repoint the ROWID (Codex round 7).
         let oneToOneSQL = """
-            SELECT ch.ROWID AS chat_id,
+            SELECT ch.ROWID AS chat_id, ch.guid AS chat_guid,
                    (SELECT COUNT(*) FROM chat_message_join cmj2
                     JOIN message m2 ON m2.ROWID = cmj2.message_id
                     WHERE cmj2.chat_id = ch.ROWID AND m2.associated_message_type = 0) AS msg_count
@@ -1377,25 +1380,30 @@ public struct MessageSearchTools: NLAgentTools {
         var oneToOneArgs: [DatabaseValueConvertible] = resolved
         oneToOneArgs.append("%\(trimmed)%")
 
-        let oneToOneIDs: [Int64] = try await Task.detached(priority: .userInitiated) {
+        let oneToOnes: [(Int64, String?)] = try await Task.detached(priority: .userInitiated) {
             try chatDB.dbQueue.read { db in
                 let rows = try Row.fetchAll(db, sql: oneToOneSQL, arguments: StatementArguments(oneToOneArgs))
-                return rows.map { ($0["chat_id"] as Int64) }
+                return rows.map { ($0["chat_id"] as Int64, $0["chat_guid"] as String?) }
             }
         }.value
 
-        if !oneToOneIDs.isEmpty {
+        if !oneToOnes.isEmpty {
             // Take the highest-volume 1:1 (and at most one more, in case the
             // person has a phone-based AND an email-based 1:1 that never got
             // merged — both are genuinely "the 1:1 with this person").
-            let picked = Array(oneToOneIDs.prefix(2))
-            return ScopedPersonChat(resolvedName: resolvedName, chatRowIDs: picked, isOneToOne: true)
+            let picked = Array(oneToOnes.prefix(2))
+            return ScopedPersonChat(
+                resolvedName: resolvedName,
+                chatRowIDs: picked.map(\.0),
+                isOneToOne: true,
+                chatGUIDs: picked.compactMap(\.1)
+            )
         }
 
         // No 1:1 at all — documented fallback to group chats the person is in.
         // (style != 45 so this never returns a 1:1; ordered by volume.)
         let groupSQL = """
-            SELECT ch.ROWID AS chat_id,
+            SELECT ch.ROWID AS chat_id, ch.guid AS chat_guid,
                    (SELECT COUNT(*) FROM chat_message_join cmj2
                     JOIN message m2 ON m2.ROWID = cmj2.message_id
                     WHERE cmj2.chat_id = ch.ROWID AND m2.associated_message_type = 0) AS msg_count
@@ -1413,15 +1421,20 @@ public struct MessageSearchTools: NLAgentTools {
             """
         var groupArgs: [DatabaseValueConvertible] = resolved
         groupArgs.append("%\(trimmed)%")
-        let groupIDs: [Int64] = try await Task.detached(priority: .userInitiated) {
+        let groups: [(Int64, String?)] = try await Task.detached(priority: .userInitiated) {
             try chatDB.dbQueue.read { db in
                 let rows = try Row.fetchAll(db, sql: groupSQL, arguments: StatementArguments(groupArgs))
-                return rows.map { ($0["chat_id"] as Int64) }
+                return rows.map { ($0["chat_id"] as Int64, $0["chat_guid"] as String?) }
             }
         }.value
 
-        guard !groupIDs.isEmpty else { return nil }
-        return ScopedPersonChat(resolvedName: resolvedName, chatRowIDs: groupIDs, isOneToOne: false)
+        guard !groups.isEmpty else { return nil }
+        return ScopedPersonChat(
+            resolvedName: resolvedName,
+            chatRowIDs: groups.map(\.0),
+            isOneToOne: false,
+            chatGUIDs: groups.compactMap(\.1)
+        )
     }
 
     /// Production reader: pull a chronological window from EXACT chat ROWID(s).

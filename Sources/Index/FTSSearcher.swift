@@ -318,6 +318,7 @@ public struct FTSSearcher: Sendable {
 
         let indexPath = store.url.path
         let handleIdentity = chatDB.openedFileIdentity
+        let handleCounter = IndexBuilder.sourceChangeCounter(of: chatDB.url)
         var mirrorTrusted = true
         var rows: [Row] = []
         var snapshotHandles: [Int64: [Handle]] = [:]
@@ -338,7 +339,8 @@ public struct FTSSearcher: Sendable {
                 // inside one).
                 try db.inTransaction(.deferred) {
                     guard try IndexStore.verifyAttachedSourceIdentity(
-                        db, handleIdentity: handleIdentity
+                        db, handleIdentity: handleIdentity,
+                        handleChangeCounter: handleCounter
                     ) else {
                         mirrorTrusted = false
                         return .commit
@@ -666,6 +668,7 @@ public struct FTSSearcher: Sendable {
 
         let indexPath = store.url.path
         let handleIdentity = chatDB.openedFileIdentity
+        let handleCounter = IndexBuilder.sourceChangeCounter(of: chatDB.url)
         do {
             return try chatDB.dbQueue.writeWithoutTransaction { db in
                 try db.execute(sql: "ATTACH DATABASE ? AS idx", arguments: [indexPath])
@@ -678,7 +681,8 @@ public struct FTSSearcher: Sendable {
                 var count: Int?
                 try db.inTransaction(.deferred) {
                     guard try IndexStore.verifyAttachedSourceIdentity(
-                        db, handleIdentity: handleIdentity
+                        db, handleIdentity: handleIdentity,
+                        handleChangeCounter: handleCounter
                     ) else {
                         count = nil
                         return .commit

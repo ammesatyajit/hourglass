@@ -588,4 +588,148 @@ final class TraversedIntervalContinuityTests: XCTestCase {
         XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap + 10)
         XCTAssertFalse(vm.canLoadOlder)
     }
+
+    /// Codex round-7: a delayed iCloud edit can carry a `date_edited` that
+    /// sorts BELOW another row's existing stamp — a MAX-based term misses
+    /// exactly that. The COUNT + second-sum terms must still see it.
+    func testDelayedEditStampBelowTheIntervalMaxStillRestarts() async throws {
+        let url = try makeFixtureURL()
+        // One row already carries a HIGH edit stamp before the search.
+        let high = Self.baseRaw + 600 * Self.hourNS
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE message SET date_edited = ? WHERE ROWID = 605",
+                arguments: [high]
+            )
+        }
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        let editedID = vm.results[10].message.id
+        XCTAssertNotEqual(editedID, 605)
+
+        // The delayed edit: stamped LOWER than the interval's current max.
+        let delayedStamp = high - 24 * Self.hourNS
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'succulent (edited away)', date_edited = ?
+                WHERE ROWID = ?
+                """, arguments: [delayedStamp, editedID])
+        }
+
+        await drain(vm)
+        let got = vm.results.map(\.message.id)
+        XCTAssertFalse(got.contains(editedID),
+                       "a below-max edit stamp must still trigger the restart")
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 9)
+    }
+
+    /// Codex round-7: a group renamed between pages left 500 rows under
+    /// the old label and 9 under the new one. The label term of the
+    /// checksum must catch the rename and restart, so every displayed row
+    /// carries the chat's REAL current name.
+    func testGroupRenameBetweenPagesRefreshesEveryLabel() async throws {
+        let url = try makeFixtureURL()
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE chat SET style = 43, display_name = 'Old Crew' WHERE ROWID = 1"
+            )
+        }
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        XCTAssertTrue(vm.results.allSatisfy { $0.partnerName == "Old Crew" })
+
+        try mutatePaginationFixtureDB(at: url) { db in
+            try db.execute(
+                sql: "UPDATE chat SET display_name = 'New Crew 2024' WHERE ROWID = 1"
+            )
+        }
+
+        await drain(vm)
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap + 10)
+        XCTAssertTrue(
+            vm.results.allSatisfy { $0.partnerName == "New Crew 2024" },
+            "no displayed row may keep the stale label after the restart"
+        )
+    }
+
+    /// Codex round-7: sustained writes INSIDE the displayed span caused an
+    /// unbounded restart-per-append loop. The streak budget must stop
+    /// extending after repeated restarts — honestly, with the list intact —
+    /// and a USER search must re-arm everything.
+    func testSustainedInSpanChurnDisarmsInsteadOfLoopingForever() async throws {
+        let url = try makeFixtureURL()
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        let inSpanDate = Self.baseRaw + 300 * Self.hourNS + 1
+
+        for i in 0..<6 as Range<Int64> {
+            // A non-matching row lands INSIDE the displayed span before
+            // every attempt — each append sees a changed interval.
+            try mutatePaginationFixtureDB(at: url) { db in
+                try db.execute(sql: """
+                    INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                    VALUES (?, ?, 'unrelated churn', 1, 0, ?)
+                    """, arguments: [3000 + i, "CHURN-\(i)", inSpanDate + i])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, ?)",
+                    arguments: [3000 + i]
+                )
+            }
+            await vm.loadOlderResults()
+        }
+
+        XCTAssertFalse(vm.canLoadOlder,
+                       "after the restart budget, stop advertising more")
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap,
+                       "the displayed page-one list survives intact")
+
+        // A user-initiated search resets the budget and, with the churn
+        // stopped, pagination reaches everything.
+        await vm.search()
+        await drain(vm)
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap + 10)
+        XCTAssertFalse(vm.canLoadOlder)
+    }
+
+    /// Codex round-7: ordinary growth — new messages timestamped just past
+    /// the displayed endpoint — stalled pagination inside the old 2-second
+    /// pad. Fresh arrivals must neither restart nor stop the drain.
+    func testOrdinaryGrowthBeyondTheSpanDoesNotRestart() async throws {
+        let url = try makeFixtureURL()
+        let vm = try makeViewModel(url: url, sortDescending: true)
+        await vm.search()
+        XCTAssertEqual(vm.results.count, SearchViewModel.liveResultCap)
+        // Just past the newest displayed row — inside the OLD 2 s pad,
+        // outside the new one.
+        let newestRaw = Self.baseRaw
+            + Int64(SearchViewModel.liveResultCap + 9) * Self.hourNS
+        var next: Int64 = 0
+        while vm.canLoadOlder, next < 8 {
+            try mutatePaginationFixtureDB(at: url) { db in
+                try db.execute(sql: """
+                    INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                    VALUES (?, ?, ?, 1, 0, ?)
+                    """, arguments: [
+                        4000 + next, "ARRIVAL-\(next)", "cactus arrival \(next)",
+                        newestRaw + 100_000_000 + next,
+                    ])
+                try db.execute(
+                    sql: "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, ?)",
+                    arguments: [4000 + next]
+                )
+            }
+            await vm.loadOlderResults()
+            next += 1
+        }
+
+        let got = vm.results.map(\.message.id)
+        XCTAssertEqual(got.count, SearchViewModel.liveResultCap + 10,
+                       "the drain reaches every original match despite arrivals")
+        XCTAssertFalse(got.contains { $0 >= 4000 },
+                       "no restart happened — a restarted page one would lead with the arrivals")
+        XCTAssertFalse(vm.canLoadOlder)
+    }
 }

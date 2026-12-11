@@ -612,13 +612,26 @@ public struct ScopedPersonChat: Sendable, Equatable {
     /// member of (the documented fallback) — but a group is NEVER chosen just
     /// because its display name contains the person's name.
     public let chatRowIDs: [Int64]
+    /// The chats' GUIDs, captured in the SAME read that selected the
+    /// ROWIDs. ROWIDs are allocation-order artifacts — a database restored
+    /// between resolution and any later read can hand the same ROWID to a
+    /// DIFFERENT chat, and a consumer that re-derives identity from the
+    /// ROWID would bind the replacement. Parallel to `chatRowIDs` where
+    /// available; empty for mock/legacy constructors.
+    public let chatGUIDs: [String]
     /// True when we found a real 1:1 (style 45). False when we fell back to
     /// group membership. The caller surfaces this honestly in the trace.
     public let isOneToOne: Bool
 
-    public init(resolvedName: String, chatRowIDs: [Int64], isOneToOne: Bool) {
+    public init(
+        resolvedName: String,
+        chatRowIDs: [Int64],
+        isOneToOne: Bool,
+        chatGUIDs: [String] = []
+    ) {
         self.resolvedName = resolvedName
         self.chatRowIDs = chatRowIDs
+        self.chatGUIDs = chatGUIDs
         self.isOneToOne = isOneToOne
     }
 }

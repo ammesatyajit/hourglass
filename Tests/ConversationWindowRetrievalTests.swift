@@ -2578,6 +2578,264 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         }
     }
 
+    /// Codex round-7: a restore can PRESERVE the inode — `cp backup
+    /// chat.db` writes into the existing file — so the identity stamp
+    /// passes while the content is a different history. SQLite's change
+    /// counter only ever grows on a given database; the restored bytes
+    /// carry the OLD counter, and that rewind must refuse serving and
+    /// trigger the content comparison at catch-up.
+    func testInodePreservingRestoreIsCaughtByTheChangeCounter() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+
+        // Snapshot the bytes AS OF NOW (the "backup").
+        let backup = try Data(contentsOf: sourceURL)
+        let identityBefore = IndexBuilder.sourceFileIdentity(of: sourceURL)
+
+        // Life goes on: a new message lands and the mirror catches up,
+        // advancing the change-counter watermark past the backup's.
+        try appendSourceRow(
+            source, rowID: 7, chatID: 1, body: "alpha turn 6",
+            minuteOffset: 6, isFromMe: false, handleID: 101
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 1)
+        let chatDB = try ChatDatabase(url: sourceURL)
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready)
+
+        // The restore: write the backup's bytes INTO the existing file.
+        let handle = try FileHandle(forWritingTo: sourceURL)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: backup)
+        try handle.close()
+        XCTAssertEqual(
+            IndexBuilder.sourceFileIdentity(of: sourceURL), identityBefore,
+            "the restore must have kept the inode for this repro to mean anything"
+        )
+
+        XCTAssertTrue(store.sourceChangeCounterRewound(for: sourceURL))
+        XCTAssertEqual(
+            try store.freshness(against: chatDB), .stale,
+            "a rewound change counter must refuse the mirror at serving time"
+        )
+
+        // Catch-up: the comparison sees the mirror's row 7 missing from the
+        // restored source and rebuilds to the restored truth.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_meta")
+            }, 6
+        )
+        XCTAssertEqual(try store.freshness(against: chatDB), .ready)
+    }
+
+    /// Codex round-7: a file renamed over the path WHILE a full build runs
+    /// must not get its identity stamped against the old file's rows. The
+    /// build stamps only when the end-of-build stat matches the start; on
+    /// mismatch it keeps the mirror provenance-suspect, and the next
+    /// catch-up rebuilds from whatever is at the path.
+    func testRenameDuringBuildLeavesTheMirrorSuspect() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        // The replacement that will be renamed over the path mid-build.
+        let replacementURL = directory.appending(path: "replacement.db")
+        let replacement = try makeSourceChatDB(at: replacementURL)
+        try insertSourceChat(replacement, chatID: 1, displayName: "Bravo")
+        for index in 0..<7 {
+            try appendSourceRow(
+                replacement, rowID: Int64(index + 1), chatID: 1,
+                body: "bravo turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        try replacement.close()
+        try source.close()
+
+        final class SwapOnce: @unchecked Sendable {
+            let sourceURL: URL
+            let replacementURL: URL
+            var done = false
+            let lock = NSLock()
+            init(sourceURL: URL, replacementURL: URL) {
+                self.sourceURL = sourceURL
+                self.replacementURL = replacementURL
+            }
+            func fire() {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !done else { return }
+                done = true
+                // Rename-style swap (what a restore tool does): the old
+                // file moves aside, the replacement takes the path. The
+                // builder's open connection keeps reading the old inode.
+                let aside = sourceURL.deletingLastPathComponent()
+                    .appending(path: "displaced-original.db")
+                try? FileManager.default.moveItem(at: sourceURL, to: aside)
+                try? FileManager.default.moveItem(at: replacementURL, to: sourceURL)
+            }
+        }
+        let swap = SwapOnce(sourceURL: sourceURL, replacementURL: replacementURL)
+
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        // Fire at the FINAL progress callback — after the source rows were
+        // ingested, before the completion stamp (the Codex round-7 repro).
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store) { p in
+            if let total = p.total, total > 0, p.indexed >= total {
+                swap.fire()
+            }
+        }
+        XCTAssertTrue(swap.done, "the mid-build swap must actually have run")
+
+        XCTAssertTrue(
+            store.isRebuildRequested(),
+            "a build that watched the file change under it must stay suspect"
+        )
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .stale)
+
+        // The next catch-up rebuilds from the file now at the path.
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 7)
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try String.fetchOne(
+                    db, sql: "SELECT body FROM messages_fts WHERE rowid = 7"
+                )
+            },
+            "bravo turn 6"
+        )
+        XCTAssertEqual(try store.freshness(against: ChatDatabase(url: sourceURL)), .ready)
+    }
+
+    /// Codex round-7: a LEGACY store (no provenance stamp) followed by a
+    /// cold swap must not adopt the current file blindly — adoption runs
+    /// the same full-content comparison, and divergence rebuilds.
+    func testLegacyStoreAdoptionRunsTheContentComparison() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: "alpha turn \(index)", minuteOffset: index,
+                isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        // Erase the stamps — the legacy-store shape.
+        try store.setState(.sourceFileIdentity, value: "")
+        try store.setState(.sourceChangeCounter, value: "")
+        try source.close()
+
+        // Cold swap with an interior same-GUID body change.
+        let copyURL = directory.appending(path: "restored-backup.db")
+        try FileManager.default.copyItem(at: sourceURL, to: copyURL)
+        let copyQueue = try DatabaseQueue(path: copyURL.path)
+        try copyQueue.write { db in
+            try db.execute(
+                sql: "UPDATE message SET text = 'legacy divergent body' WHERE ROWID = 2"
+            )
+        }
+        try copyQueue.close()
+        removeSourceFile(at: sourceURL)
+        try FileManager.default.moveItem(at: copyURL, to: sourceURL)
+
+        XCTAssertEqual(
+            try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6,
+            "legacy adoption must compare, see the divergence, and rebuild"
+        )
+        XCTAssertEqual(
+            try store.dbQueue.read { db in
+                try String.fetchOne(
+                    db, sql: "SELECT body FROM messages_fts WHERE rowid = 2"
+                )
+            },
+            "legacy divergent body"
+        )
+        XCTAssertEqual(
+            try store.state(.sourceFileIdentity),
+            IndexBuilder.sourceFileIdentity(of: sourceURL)
+        )
+    }
+
+    /// Codex round-7: Swift String equality is CANONICAL equivalence —
+    /// composed and decomposed forms compare equal — but FTS5 indexes the
+    /// stored bytes, so adopting a replacement that re-normalized text
+    /// makes mirror and live results diverge. The comparison must be
+    /// byte-level and rebuild instead.
+    func testAdoptionComparesBodiesByBytesNotCanonicalEquivalence() throws {
+        let (directory, sourceURL) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let composed = "caf\u{E9} plans"          // é as one scalar
+        let decomposed = "cafe\u{301} plans"      // e + combining acute
+        XCTAssertTrue(composed == decomposed, "canonically equal by design")
+        XCTAssertFalse(Array(composed.utf8) == Array(decomposed.utf8))
+
+        let source = try makeSourceChatDB(at: sourceURL)
+        try insertSourceChat(source, chatID: 1, displayName: "Alpha")
+        for index in 0..<6 {
+            try appendSourceRow(
+                source, rowID: Int64(index + 1), chatID: 1,
+                body: index == 2 ? composed : "alpha turn \(index)",
+                minuteOffset: index, isFromMe: false, handleID: 101
+            )
+        }
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: sourceURL, store: store)
+        try source.close()
+
+        // Cold swap whose only change is the normalization form of row 3.
+        let copyURL = directory.appending(path: "renormalized.db")
+        try FileManager.default.copyItem(at: sourceURL, to: copyURL)
+        let copyQueue = try DatabaseQueue(path: copyURL.path)
+        try copyQueue.write { db in
+            try db.execute(
+                sql: "UPDATE message SET text = ? WHERE ROWID = 3",
+                arguments: [decomposed]
+            )
+        }
+        try copyQueue.close()
+        removeSourceFile(at: sourceURL)
+        try FileManager.default.moveItem(at: copyURL, to: sourceURL)
+
+        XCTAssertFalse(
+            try IndexBuilder.sourceMatchesMirror(
+                chatDBURL: sourceURL, store: store,
+                upTo: try store.lastIndexedROWID()
+            ),
+            "byte-divergent bodies must not adopt"
+        )
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: sourceURL, store: store), 6)
+        let mirrorBody = try store.dbQueue.read { db in
+            try String.fetchOne(db, sql: "SELECT body FROM messages_fts WHERE rowid = 3")
+        }
+        XCTAssertEqual(Array((mirrorBody ?? "").utf8), Array(decomposed.utf8))
+    }
+
     /// Codex round-6 #1 (unscoped half): the hybrid pin must come from the
     /// SAME mirror read that nominated the window — hits therefore carry
     /// each member's (guid, date), and consumers never re-read identity

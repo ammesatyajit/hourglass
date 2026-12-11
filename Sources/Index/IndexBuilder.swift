@@ -110,6 +110,14 @@ public enum IndexBuilder {
         // and keep reporting `.stale` against a now-healthy mirror.
         store.invalidateSourceVerification()
 
+        // Provenance sandwich: capture the FILE identity and change counter
+        // BEFORE opening the source. The stamp at the end is only written
+        // when the end-of-build stat agrees — a file renamed over the path
+        // mid-build must not get the replacement's identity recorded
+        // against the old file's rows (Codex round 7).
+        let identityAtStart = Self.sourceFileIdentity(of: chatDBURL)
+        let counterAtStart = Self.sourceChangeCounter(of: chatDBURL)
+
         // Open a private read-only connection to the source. Sharing the
         // main app's `ChatDatabase.dbQueue` here would serialize every UI
         // search against the indexer, defeating the point of running in the
@@ -212,16 +220,39 @@ public enum IndexBuilder {
         _ = try ConversationWindowIndexer.rebuildAll(store: store)
         let iso = ISO8601DateFormatter().string(from: Date())
         try store.setState(.lastFullReindexAt, value: iso)
-        // Bind the mirror to the FILE it was just built from. Catch-up
-        // compares this against a fresh stat and rebuilds on mismatch —
-        // the only way to notice a replacement that happened while the
-        // app was NOT RUNNING (no live displacement hook ever saw it).
-        if let identity = Self.sourceFileIdentity(of: chatDBURL) {
-            try store.setState(.sourceFileIdentity, value: identity)
+        // Bind the mirror to the FILE it was just built from — identity
+        // (dev:ino) AND the SQLite change counter, which only ever grows
+        // on a given database, so a future rewind proves a restore even
+        // when the inode survived (cp over the file). Stamp ONLY when the
+        // end-of-build stat matches the start-of-build stat: a file
+        // renamed over the path mid-build would otherwise get ITS identity
+        // recorded against the old file's rows. On mismatch, leave the
+        // provenance-suspect request armed so the next catch-up rebuilds.
+        let identityAtEnd = Self.sourceFileIdentity(of: chatDBURL)
+        let counterAtEnd = Self.sourceChangeCounter(of: chatDBURL)
+        if let identity = identityAtEnd {
+            if identity == identityAtStart,
+               (counterAtEnd ?? 0) >= (counterAtStart ?? 0) {
+                try store.setState(.sourceFileIdentity, value: identity)
+                if let counter = counterAtEnd {
+                    try store.setState(.sourceChangeCounter, value: "\(counter)")
+                }
+                // This build satisfies any pending provenance-suspect
+                // request (the wipe cleared the disk flag; release the
+                // in-memory shadow).
+                store.clearInMemoryRebuildRequest()
+            } else {
+                // The file changed UNDER the build. The rows just written
+                // may describe the old file; keep the mirror provenance-
+                // suspect so the next catch-up rebuilds from whatever is
+                // at the path then.
+                store.requestRebuild()
+            }
+        } else {
+            // Unstattable file (shouldn't happen for one we just read):
+            // nothing to stamp or judge; don't spin rebuild loops over it.
+            store.clearInMemoryRebuildRequest()
         }
-        // This build satisfies any pending provenance-suspect request
-        // (the wipe cleared the disk flag; release the in-memory shadow).
-        store.clearInMemoryRebuildRequest()
 
         // Mirror now describes the source we just read; drop any verdict
         // cached mid-build so the next check verifies the finished state.
@@ -263,36 +294,51 @@ public enum IndexBuilder {
             )
         }
 
-        // File-identity binding, for replacements NO live hook ever saw
+        // File provenance binding, for replacements NO live hook ever saw
         // (the swap happened while the app was closed, or before this
-        // store existed). The identity is provenance EVIDENCE, not a
-        // verdict: a restored IDENTICAL backup, or a tool rewriting the
-        // same bytes at a new inode, must not torch the dense-vector
-        // corpus (the expensive part of a rebuild — round-1's
-        // identical-content guarantee). So a mismatch triggers a full
-        // CONTENT comparison through the exact ingestion transform:
-        // byte-for-byte equivalent mirrors adopt the new identity in
-        // place; ANY divergence — including the round-6 interior
-        // same-GUID body swap that sampling provably cannot see —
+        // store existed). Three triggers, same response:
+        //   - identity (dev:ino) differs from the stamp — rename/move swap;
+        //   - change counter REWOUND below the stamp — restore that kept
+        //     the inode (cp over the file); the counter only grows on a
+        //     given database;
+        //   - no stamp at all (legacy store) — provenance never proven.
+        // The evidence is not a verdict: a restored IDENTICAL backup must
+        // not torch the dense-vector corpus (round-1's identical-content
+        // guarantee). Each trigger runs the full CONTENT comparison
+        // through the exact ingestion transform: equivalent mirrors adopt
+        // the new provenance in place; ANY divergence — including the
+        // interior same-GUID body swap sampling provably cannot see —
         // rebuilds from scratch. Until one or the other happens, serving
-        // refuses the mirror (freshness/attached-gate check the stamp).
-        // Legacy stores without a stamp adopt the current file once —
-        // their content was already verified by the probes.
-        if let current = sourceFileIdentity(of: chatDBURL) {
+        // refuses the mirror (freshness/attached gates check the stamps).
+        let identityAtStart = sourceFileIdentity(of: chatDBURL)
+        let counterAtStart = sourceChangeCounter(of: chatDBURL)
+        if let current = identityAtStart {
             let stamped = try store.state(.sourceFileIdentity)
-            if let stamped, !stamped.isEmpty, stamped != current {
+            let stampedCounter = try store.state(.sourceChangeCounter)
+                .flatMap { UInt32($0) }
+            let identityChanged = (stamped?.isEmpty == false) && stamped != current
+            let counterRewound: Bool
+            if let stampedCounter, let counterAtStart {
+                counterRewound = counterAtStart < stampedCounter
+            } else {
+                counterRewound = false
+            }
+            let unstamped = stamped == nil || stamped?.isEmpty == true
+            if identityChanged || counterRewound || unstamped {
                 if try sourceMatchesMirror(
                     chatDBURL: chatDBURL, store: store, upTo: last
                 ) {
                     try store.setState(.sourceFileIdentity, value: current)
+                    if let counterAtStart {
+                        try store.setState(
+                            .sourceChangeCounter, value: "\(counterAtStart)"
+                        )
+                    }
                 } else {
                     return try buildFullIndex(
                         chatDBURL: chatDBURL, store: store, progress: progress
                     )
                 }
-            }
-            if stamped == nil || stamped?.isEmpty == true {
-                try store.setState(.sourceFileIdentity, value: current)
             }
         }
 
@@ -406,6 +452,19 @@ public enum IndexBuilder {
             return try buildFullIndex(
                 chatDBURL: chatDBURL, store: store, progress: progress
             )
+        }
+
+        // Advance the change-counter watermark, sandwiched like the build
+        // stamp: only when the file at the path is still the one this pass
+        // started on (same identity, counter not rewound). A swap mid-pass
+        // keeps the old watermark, so the next pass's rewind/identity
+        // check re-judges it.
+        if let identityAtStart,
+           sourceFileIdentity(of: chatDBURL) == identityAtStart {
+            let counterAtEnd = sourceChangeCounter(of: chatDBURL)
+            if let counterAtEnd, counterAtEnd >= (counterAtStart ?? 0) {
+                try store.setState(.sourceChangeCounter, value: "\(counterAtEnd)")
+            }
         }
 
         if liveMax <= last {
@@ -703,6 +762,26 @@ public enum IndexBuilder {
         return "\(UInt64(bitPattern: Int64(st.st_dev))):\(st.st_ino)"
     }
 
+    /// SQLite's file-change counter (header bytes 24–27, big-endian). It
+    /// only ever INCREASES on a given database (each committed write in
+    /// rollback mode, each checkpoint in WAL mode) — so a value BELOW the
+    /// one the mirror stamped is hard provenance evidence of a restore,
+    /// even when the restore preserved the inode (cp over the file) and
+    /// every content probe agrees. A lagging-but-not-rewound counter is
+    /// normal WAL behavior and proves nothing either way.
+    static func sourceChangeCounter(of url: URL) -> UInt32? {
+        guard let handle = FileHandle(forReadingAtPath: url.path) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 28), data.count >= 28 else {
+            return nil
+        }
+        return data.withUnsafeBytes { raw -> UInt32 in
+            let b = raw.bindMemory(to: UInt8.self)
+            return (UInt32(b[24]) << 24) | (UInt32(b[25]) << 16)
+                 | (UInt32(b[26]) << 8) | UInt32(b[27])
+        }
+    }
+
     /// Dry-run content comparison: does the mirror EXACTLY describe the
     /// source's rows up to the checkpoint, through the same ingestion
     /// transform a rebuild would apply (same SELECT, same join-collapse,
@@ -789,9 +868,15 @@ public enum IndexBuilder {
             let mirror = try mirrorChunk(chunk.map(\.rowid))
             guard mirror.count == chunk.count else { return false }
             for r in chunk {
+                // Body equality is BYTE-level (UTF-8): Swift's String ==
+                // is canonical-equivalence (NFC == NFD), and FTS5 indexes
+                // the stored bytes — a replacement that swaps composed for
+                // decomposed text produces different search results while
+                // comparing "equal" as Strings (Codex round 7).
                 guard let m = mirror[r.rowid],
                       m.guid == r.guid,
-                      m.body == r.body,
+                      let mirrorBody = m.body,
+                      mirrorBody.utf8.elementsEqual(r.body.utf8),
                       m.date == r.date,
                       m.isFromMe == r.isFromMe,
                       m.chatID == r.chatID,

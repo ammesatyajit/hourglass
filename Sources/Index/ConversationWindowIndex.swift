@@ -1128,7 +1128,15 @@ enum ConversationWindowIndex {
             if $0.value.score != $1.value.score { return $0.value.score > $1.value.score }
             return $0.key > $1.key
         }.prefix(max(1, limit))
-        let memberMap = try members(for: selected.map(\.key), store: store)
+        let memberMap = try members(
+            for: selected.map { id, value in
+                RankedWindowKey(id: id, chatID: value.chatID, anchorRowID: value.anchor)
+            },
+            store: store
+        )
+        // A window whose members could not be verified against the SAME
+        // chat + anchor ranking saw (rebuilt/reused ID) nominates nothing:
+        // the identity-less anchor fallback is dropped by every consumer.
         let hits = selected.map { id, value in
             let members = memberMap[id]
                 ?? [ConversationWindowMember(rowid: value.anchor, guid: nil, date: nil)]
@@ -1359,30 +1367,51 @@ enum ConversationWindowIndex {
         return vectors
     }
 
+    /// A ranked window as the FUSION step saw it: its ID plus the chat and
+    /// anchor it claimed at ranking time.
+    struct RankedWindowKey: Hashable {
+        let id: Int64
+        let chatID: Int64
+        let anchorRowID: Int64
+    }
+
     private static func members(
-        for windowIDs: [Int64],
+        for selected: [RankedWindowKey],
         store: IndexStore
     ) throws -> [Int64: [ConversationWindowMember]] {
-        guard !windowIDs.isEmpty else { return [:] }
-        let placeholders = Array(repeating: "?", count: windowIDs.count).joined(separator: ",")
+        guard !selected.isEmpty else { return [:] }
+        let byID = Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0) })
+        let placeholders = Array(repeating: "?", count: selected.count).joined(separator: ",")
         return try store.dbQueue.read { db in
             // Join the mirror's identity columns IN THE NOMINATING READ —
             // the (guid, date) pair rides with the membership so a mirror
             // rebuilt a moment later cannot re-identify the nomination.
+            // The window's OWN identity (chat, anchor) is re-read in the
+            // same statement and must match what ranking saw: a rebuild
+            // between ranking and this read can hand the same window ID to
+            // a different conversation, and ID reuse must yield NOTHING,
+            // not another chat's members (Codex round 7).
             let rows = try Row.fetchAll(db, sql: """
                 SELECT wm.window_id      AS window_id,
                        wm.message_rowid  AS message_rowid,
+                       w.chat_id         AS chat_id,
+                       w.anchor_rowid    AS anchor_rowid,
                        meta.guid         AS guid,
                        meta.date         AS date
                 FROM window_member wm
+                JOIN conversation_window w ON w.id = wm.window_id
                 LEFT JOIN message_meta meta ON meta.rowid = wm.message_rowid
                 WHERE wm.window_id IN (\(placeholders))
                 ORDER BY wm.window_id, wm.ordinal
-            """, arguments: StatementArguments(windowIDs))
+            """, arguments: StatementArguments(selected.map(\.id)))
             var output: [Int64: [ConversationWindowMember]] = [:]
             for row in rows {
                 guard let windowID: Int64 = row["window_id"],
-                      let messageID: Int64 = row["message_rowid"] else { continue }
+                      let messageID: Int64 = row["message_rowid"],
+                      let expected = byID[windowID],
+                      (row["chat_id"] as Int64?) == expected.chatID,
+                      (row["anchor_rowid"] as Int64?) == expected.anchorRowID
+                else { continue }
                 output[windowID, default: []].append(ConversationWindowMember(
                     rowid: messageID,
                     guid: row["guid"] as String?,
