@@ -10,15 +10,22 @@
 //    ~/Library/Application Support/AddressBook/Sources/<UUID>/AddressBook-v22.abcddb
 //
 //  Schema bits we care about:
-//    ZABCDRECORD       (Z_PK, ZFIRSTNAME, ZLASTNAME)
+//    ZABCDRECORD       (Z_PK, ZFIRSTNAME, ZLASTNAME, ZLINKID)
 //    ZABCDPHONENUMBER  (ZOWNER → ZABCDRECORD.Z_PK, ZFULLNUMBER)
 //    ZABCDEMAILADDRESS (ZOWNER → ZABCDRECORD.Z_PK, ZADDRESS)
 //
-//  Merging:
-//    Multiple Source DBs can list the same person (the iCloud one will
-//    typically have everything; the local one might add a few). We merge
-//    by display name — two records with the same first+last name combine
-//    their handle sets.
+//  Merging — two records are the same person iff:
+//    1. They share a normalized handle (the legitimate "iCloud +
+//       on-my-mac duplicate" case), or
+//    2. They share a non-empty ZLINKID — Contacts.app "linked cards",
+//       the user's EXPLICIT declaration that two cards are one human.
+//       When the user links cards, Contacts stamps the same link UUID
+//       into each linked record's ZLINKID (the store even carries a
+//       dedicated index, Z_ABCDContact_byLinkIdIndex, for exactly this
+//       grouping). Works within one Source DB and across Source DBs —
+//       each source's row carries its own copy of the shared UUID.
+//    Records are NEVER merged by display name alone — two different
+//    people can share a name (codex audit M7 / P1 #6 conflation bug).
 //
 
 import Foundation
@@ -138,6 +145,12 @@ public enum ContactResolver {
             /// source's "Me" entry has no handles of its own, a merged group
             /// containing it is still marked as `meContact`.
             var isMe: Bool
+            /// `ZABCDRECORD.ZLINKID`, trimmed, when non-empty. Contacts.app
+            /// stamps the same UUID string into every record the user linked
+            /// via "Link Selected Cards" — records sharing a link ID are ONE
+            /// person by the user's explicit say-so. Nil for the (vastly
+            /// common) unlinked records, which behave exactly as before.
+            var linkID: String? = nil
         }
         var perRecord: [RecordKey: RecordAcc] = [:]
 
@@ -239,12 +252,39 @@ public enum ContactResolver {
                 }
                 perRecord[key] = acc
             }
+
+            // Linked cards: fetch `ZLINKID` in its OWN tolerant query rather
+            // than in the main SELECT — if some ancient v22 store predates
+            // the column (present in the Core Data model since at least
+            // ABAddressBook-14-1), only link resolution degrades; names and
+            // handles above are untouched. Only records that survived the
+            // name guard above (i.e. exist in `perRecord`) can carry a link.
+            let linkRows: [Row] = (try? queue.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT Z_PK AS pk, ZLINKID AS linkid
+                    FROM ZABCDRECORD
+                    WHERE ZLINKID IS NOT NULL
+                """)
+            }) ?? []
+            for row in linkRows {
+                guard let pk: Int64 = row["pk"],
+                      let rawLink: String = row["linkid"] else { continue }
+                let linkID = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
+                // Empty/whitespace link ids never merge anything — an empty
+                // string is not a user-made link, and unioning on it would
+                // fuse every record that carries one.
+                guard !linkID.isEmpty else { continue }
+                let key = RecordKey(source: dbURL, pk: pk)
+                guard perRecord[key] != nil else { continue }
+                perRecord[key]!.linkID = linkID
+            }
         }
 
-        // Union-find over records to merge across Sources when they share
-        // a handle (legitimate iCloud-vs-local duplicates of the same
-        // person). Records with no overlapping handles stay separate
-        // even if they share a display name.
+        // Union-find over records to merge when they share a handle
+        // (legitimate iCloud-vs-local duplicates of the same person) OR a
+        // link id (the user linked the cards in Contacts.app). Records
+        // sharing NEITHER stay separate even if they share a display name
+        // — same-name-only merging is the conflation bug (codex M7).
         let recordKeys = Array(perRecord.keys)
         var parent: [RecordKey: RecordKey] = Dictionary(uniqueKeysWithValues: recordKeys.map { ($0, $0) })
         func find(_ k: RecordKey) -> RecordKey {
@@ -275,6 +315,20 @@ public enum ContactResolver {
                 }
             }
         }
+        // Linked cards: union records sharing a non-empty link id, within
+        // AND across Source DBs. This is additive to the handle unions —
+        // mixed chains (A linked to B, B sharing a handle with C) merge
+        // transitively through union-find. Records with no link id are
+        // untouched by this pass.
+        var firstRecordForLinkID: [String: RecordKey] = [:]
+        for key in recordKeys {
+            guard let linkID = perRecord[key]!.linkID else { continue }
+            if let existing = firstRecordForLinkID[linkID] {
+                union(key, existing)
+            } else {
+                firstRecordForLinkID[linkID] = key
+            }
+        }
 
         // Group records by their union-find root.
         var groups: [RecordKey: [RecordKey]] = [:]
@@ -288,7 +342,17 @@ public enum ContactResolver {
         var byHandle: [Handle: Contact] = [:]
         var meContact: Contact? = nil
         contacts.reserveCapacity(groups.count)
-        for (_, memberKeys) in groups {
+        for (_, unsortedMemberKeys) in groups {
+            // Deterministic fold order: (source path, pk) ascending. Before
+            // linked cards this only mattered in theory (handle-merged
+            // records across sources virtually always share a name); linked
+            // cards can legitimately carry DIFFERENT names, and the name /
+            // avatar donor must not flip between launches with dictionary
+            // order. Lowest pk in the lexicographically first source wins —
+            // in practice the oldest card.
+            let memberKeys = unsortedMemberKeys.sorted {
+                ($0.source.path, $0.pk) < ($1.source.path, $1.pk)
+            }
             var displayName = ""
             var handles: Set<Handle> = []
             var avatar: Data? = nil

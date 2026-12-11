@@ -1,0 +1,308 @@
+//
+//  ContactResolverLinkedCardsTests.swift
+//  Hourglass
+//
+//  `ContactResolver` union rules, pinned against synthetic AddressBook
+//  fixture databases (temp sqlite files shaped like AddressBook-v22.abcddb):
+//
+//    1. Records sharing a non-empty `ZLINKID` (Contacts.app "linked cards")
+//       merge into ONE contact — within a Source DB and across Source DBs,
+//       transitively, including mixed link+handle chains.
+//    2. Same-NAME-only records never merge (the conflation invariant —
+//       codex audit M7 / P1 #6). Linking is the user's explicit opt-in.
+//    3. Records without a link id behave exactly as before (shared-handle
+//       unions, Me-record detection, avatar pick).
+//
+//  All names/numbers are synthetic. Each fixture DB lives in its own temp
+//  directory and is deleted in the test body.
+//
+
+import Foundation
+import XCTest
+import GRDB
+@testable import Hourglass
+
+/// Minimal framed inline avatar (0x01 + PNG magic) — enough for
+/// `AvatarStorage.decodeBest` to strip the framing byte and return bytes.
+private let framedAvatar = Data([0x01, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+private let framedAvatarPayload = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+final class ContactResolverLinkedCardsTests: XCTestCase {
+
+    // MARK: - Fixture plumbing
+
+    private struct FixtureRecord {
+        var pk: Int64
+        var first: String?
+        var last: String?
+        var phones: [String] = []
+        var emails: [String] = []
+        var linkID: String? = nil
+        var isMe: Bool = false
+        var thumbnail: Data? = nil
+    }
+
+    private var tempDirs: [URL] = []
+
+    override func tearDown() {
+        for dir in tempDirs { try? FileManager.default.removeItem(at: dir) }
+        tempDirs = []
+        super.tearDown()
+    }
+
+    /// Stand up a synthetic Source DB with the exact tables/columns the
+    /// resolver touches. Returns the file URL to pass to `resolve`.
+    private func makeSourceDB(_ records: [FixtureRecord]) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "LinkedCardsTests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        let dbURL = dir.appending(path: "AddressBook-v22.abcddb", directoryHint: .notDirectory)
+
+        let queue = try DatabaseQueue(path: dbURL.path)
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE ZABCDRECORD (
+                    Z_PK INTEGER PRIMARY KEY,
+                    ZFIRSTNAME VARCHAR,
+                    ZLASTNAME VARCHAR,
+                    ZCONTAINERWHERECONTACTISME INTEGER,
+                    ZLINKID VARCHAR,
+                    ZTHUMBNAILIMAGEDATA BLOB,
+                    ZIMAGEDATA BLOB
+                )
+                """)
+            try db.execute(sql: "CREATE TABLE ZABCDPHONENUMBER (ZOWNER INTEGER, ZFULLNUMBER VARCHAR)")
+            try db.execute(sql: "CREATE TABLE ZABCDEMAILADDRESS (ZOWNER INTEGER, ZADDRESS VARCHAR)")
+            // Mirror the real store's link index (schema fidelity; the
+            // resolver doesn't require it).
+            try db.execute(sql: "CREATE INDEX Z_ABCDContact_byLinkIdIndex ON ZABCDRECORD (ZLINKID COLLATE BINARY ASC)")
+
+            for r in records {
+                try db.execute(
+                    sql: """
+                        INSERT INTO ZABCDRECORD
+                        (Z_PK, ZFIRSTNAME, ZLASTNAME, ZCONTAINERWHERECONTACTISME, ZLINKID, ZTHUMBNAILIMAGEDATA)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                    arguments: [r.pk, r.first, r.last, r.isMe ? 1 : nil, r.linkID, r.thumbnail]
+                )
+                for p in r.phones {
+                    try db.execute(sql: "INSERT INTO ZABCDPHONENUMBER (ZOWNER, ZFULLNUMBER) VALUES (?, ?)",
+                                   arguments: [r.pk, p])
+                }
+                for e in r.emails {
+                    try db.execute(sql: "INSERT INTO ZABCDEMAILADDRESS (ZOWNER, ZADDRESS) VALUES (?, ?)",
+                                   arguments: [r.pk, e])
+                }
+            }
+        }
+        return dbURL
+    }
+
+    private func resolve(_ urls: [URL], loadAvatars: Bool = false) -> ResolvedContacts {
+        ContactResolver.resolve(databaseURLs: urls, loadAvatars: loadAvatars)
+    }
+
+    // MARK: - 1. Linked cards merge
+
+    func testLinkedCardsWithDisjointHandlesMergeIntoOneContact() throws {
+        // The motivating case: two cards for the same human — an old number
+        // and a new number, zero handle overlap — linked in Contacts.app.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Avery", last: "Stone",
+                          phones: ["+15550000001"], linkID: "LINK-UUID-1"),
+            FixtureRecord(pk: 2, first: "Avery", last: "Stone",
+                          phones: ["+15550000002"], linkID: "LINK-UUID-1"),
+        ])
+        let resolved = resolve([db])
+
+        let averys = resolved.allContacts.filter { $0.displayName == "Avery Stone" }
+        XCTAssertEqual(averys.count, 1, "Linked cards must merge into one contact")
+        XCTAssertEqual(averys.first?.handles,
+                       [Handle(raw: "+15550000001"), Handle(raw: "+15550000002")],
+                       "The merged contact unions both cards' handles")
+
+        // Both numbers resolve to the SAME person identity.
+        let a = resolved.contact(for: Handle(raw: "+15550000001"))
+        let b = resolved.contact(for: Handle(raw: "+15550000002"))
+        XCTAssertNotNil(a)
+        XCTAssertEqual(a?.personKey, b?.personKey,
+                       "One leaderboard row / one search identity for a linked pair")
+    }
+
+    func testThreeWayLinkMergesAll() throws {
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Rowan", last: "Vale", phones: ["+15550000011"], linkID: "L3"),
+            FixtureRecord(pk: 2, first: "Rowan", last: "Vale", phones: ["+15550000012"], linkID: "L3"),
+            FixtureRecord(pk: 3, first: "Rowan", last: "Vale", emails: ["rowan@example.com"], linkID: "L3"),
+        ])
+        let resolved = resolve([db])
+        XCTAssertEqual(resolved.allContacts.count, 1)
+        XCTAssertEqual(resolved.allContacts.first?.handles.count, 3)
+    }
+
+    func testTransitiveMixedLinkAndHandleChainMerges() throws {
+        // A linked to B; C shares a handle with B but has no link id.
+        // Union-find must fuse all three.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Ellis", last: "Marsh", phones: ["+15550000021"], linkID: "L-M"),
+            FixtureRecord(pk: 2, first: "Ellis", last: "Marsh", phones: ["+15550000022"], linkID: "L-M"),
+            FixtureRecord(pk: 3, first: "Ellis", last: "Marsh",
+                          phones: ["+15550000022", "+15550000023"]),
+        ])
+        let resolved = resolve([db])
+        XCTAssertEqual(resolved.allContacts.count, 1)
+        XCTAssertEqual(resolved.allContacts.first?.handles,
+                       [Handle(raw: "+15550000021"),
+                        Handle(raw: "+15550000022"),
+                        Handle(raw: "+15550000023")])
+    }
+
+    func testLinkAcrossSourcesMergesDisjointHandles() throws {
+        // The same link UUID appearing in two Source DBs (e.g. iCloud +
+        // Exchange cards linked by the user) merges across sources, while
+        // an unlinked bystander in either source stays separate.
+        let sourceA = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Sasha", last: "Quill",
+                          phones: ["+15550000031"], linkID: "XSRC-LINK"),
+        ])
+        let sourceB = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Sasha", last: "Quill",
+                          emails: ["sasha@example.com"], linkID: "XSRC-LINK"),
+            FixtureRecord(pk: 2, first: "Morgan", last: "Reed",
+                          phones: ["+15550000039"]),
+        ])
+        let resolved = resolve([sourceA, sourceB])
+
+        XCTAssertEqual(resolved.allContacts.count, 2)
+        let sasha = resolved.contact(for: Handle(raw: "+15550000031"))
+        XCTAssertEqual(sasha?.handles,
+                       [Handle(raw: "+15550000031"), Handle(raw: "sasha@example.com")])
+        XCTAssertEqual(sasha?.personKey,
+                       resolved.contact(for: Handle(raw: "sasha@example.com"))?.personKey)
+        XCTAssertEqual(resolved.contact(for: Handle(raw: "+15550000039"))?.displayName, "Morgan Reed")
+    }
+
+    func testLinkIDsInOneSourceOnlyDoNotTouchOtherSources() throws {
+        // Link ids populated in source A only. The pair in A merges; a
+        // same-named record in source B (no link, no shared handle) must
+        // stay a separate person — cross-source same-name is NOT a merge key.
+        let sourceA = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Jordan", last: "Lake",
+                          phones: ["+15550000041"], linkID: "A-ONLY"),
+            FixtureRecord(pk: 2, first: "Jordan", last: "Lake",
+                          phones: ["+15550000042"], linkID: "A-ONLY"),
+        ])
+        let sourceB = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Jordan", last: "Lake",
+                          phones: ["+15550000043"]),
+        ])
+        let resolved = resolve([sourceA, sourceB])
+
+        XCTAssertEqual(resolved.allContacts.count, 2,
+                       "Linked pair merges; unlinked same-name stays separate")
+        let merged = resolved.contact(for: Handle(raw: "+15550000041"))
+        XCTAssertEqual(merged?.handles,
+                       [Handle(raw: "+15550000041"), Handle(raw: "+15550000042")])
+        let lone = resolved.contact(for: Handle(raw: "+15550000043"))
+        XCTAssertNotEqual(merged?.personKey, lone?.personKey)
+    }
+
+    // MARK: - 2. Conflation invariant (same name is NEVER a merge key)
+
+    func testSameNameUnlinkedCardsStayTwoContacts() throws {
+        // The just-fixed conflation bug, pinned: two people named the same,
+        // disjoint handles, NO link → two contacts, two identities.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Avery", last: "Stone", phones: ["+15550000051"]),
+            FixtureRecord(pk: 2, first: "Avery", last: "Stone", phones: ["+15550000052"]),
+        ])
+        let resolved = resolve([db])
+
+        XCTAssertEqual(resolved.allContacts.count, 2,
+                       "Same-name-only records must NOT merge (conflation invariant)")
+        let a = resolved.contact(for: Handle(raw: "+15550000051"))
+        let b = resolved.contact(for: Handle(raw: "+15550000052"))
+        XCTAssertNotEqual(a?.personKey, b?.personKey)
+        XCTAssertEqual(a?.handles.count, 1)
+        XCTAssertEqual(b?.handles.count, 1)
+    }
+
+    func testEmptyOrWhitespaceLinkIDNeverMerges() throws {
+        // An empty-string link id is not a user-made link. Unioning on it
+        // would fuse every record carrying one — the conflation bug by a
+        // different door.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Avery", last: "Stone", phones: ["+15550000061"], linkID: ""),
+            FixtureRecord(pk: 2, first: "Avery", last: "Stone", phones: ["+15550000062"], linkID: ""),
+            FixtureRecord(pk: 3, first: "Kai", last: "Moss", phones: ["+15550000063"], linkID: "   "),
+            FixtureRecord(pk: 4, first: "Kai", last: "Moss", phones: ["+15550000064"], linkID: "   "),
+        ])
+        let resolved = resolve([db])
+        XCTAssertEqual(resolved.allContacts.count, 4,
+                       "Empty/whitespace link ids must not union anything")
+    }
+
+    func testDistinctLinkIDsStaySeparate() throws {
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Avery", last: "Stone", phones: ["+15550000071"], linkID: "L-A"),
+            FixtureRecord(pk: 2, first: "Avery", last: "Stone", phones: ["+15550000072"], linkID: "L-B"),
+        ])
+        let resolved = resolve([db])
+        XCTAssertEqual(resolved.allContacts.count, 2,
+                       "Different link ids are different link groups")
+    }
+
+    // MARK: - 3. Existing behavior preserved
+
+    func testSharedHandleMergeAcrossSourcesStillWorks() throws {
+        // Pre-existing union rule, re-pinned: no link ids anywhere, shared
+        // normalized handle across sources → one contact.
+        let sourceA = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Harper", last: "Finch", phones: ["+15550000081"]),
+        ])
+        let sourceB = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Harper", last: "Finch",
+                          phones: ["(555) 000-0081"], emails: ["harper@example.com"]),
+        ])
+        let resolved = resolve([sourceA, sourceB])
+        XCTAssertEqual(resolved.allContacts.count, 1)
+        XCTAssertEqual(resolved.allContacts.first?.handles,
+                       [Handle(raw: "+15550000081"), Handle(raw: "harper@example.com")])
+    }
+
+    func testLinkedMeRecordPropagatesMeAcrossTheMerge() throws {
+        // The "Me" card linked to a second card that owns the handles: the
+        // merged group must surface as meContact WITH those handles.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Riley", last: "Soto", linkID: "ME-L", isMe: true),
+            FixtureRecord(pk: 2, first: "Riley", last: "Soto",
+                          phones: ["+15550000091"], linkID: "ME-L"),
+        ])
+        let resolved = resolve([db])
+        XCTAssertEqual(resolved.allContacts.count, 1)
+        XCTAssertNotNil(resolved.meContact)
+        XCTAssertEqual(resolved.meContact?.handles, [Handle(raw: "+15550000091")],
+                       "Me-ness propagates through the link union to the merged contact")
+    }
+
+    func testLinkedCardsNameAndAvatarDonorIsDeterministic() throws {
+        // Linked cards can carry DIFFERENT names. The donor must be stable:
+        // lowest pk (within one source) wins the name; the avatar is the
+        // first non-nil in the same order.
+        let db = try makeSourceDB([
+            FixtureRecord(pk: 2, first: "Avery", last: "Stone",
+                          phones: ["+15550000101"], linkID: "L-D"),
+            FixtureRecord(pk: 5, first: "Ave", last: "Stone-Smith",
+                          phones: ["+15550000102"], linkID: "L-D", thumbnail: framedAvatar),
+        ])
+        let resolved = resolve([db], loadAvatars: true)
+        XCTAssertEqual(resolved.allContacts.count, 1)
+        let merged = try XCTUnwrap(resolved.allContacts.first)
+        XCTAssertEqual(merged.displayName, "Avery Stone", "Lowest-pk record donates the name")
+        XCTAssertEqual(merged.avatarData, framedAvatarPayload,
+                       "First non-nil avatar in deterministic member order is kept")
+        XCTAssertEqual(merged.handles.count, 2)
+    }
+}
