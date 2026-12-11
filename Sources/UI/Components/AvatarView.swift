@@ -115,10 +115,13 @@ public struct AvatarView: View {
         return image
     }
 
-    /// Largest pixel dimension kept in the cache. 128px covers the app's
-    /// biggest avatar (48pt @2x = 96px) with headroom; bump this if a
-    /// larger avatar size ever ships.
-    private static let maxThumbnailPixel = 128
+    /// Largest pixel dimension kept in the cache. The cap applies to the
+    /// LONG edge, but circular avatars crop to the short edge — so the cap
+    /// must keep the short edge of a rectangular (16:9) photo at or above
+    /// the biggest circle drawn from this cache: the 52pt profile-popover
+    /// avatar (104px @2x). 256 gives a 16:9 photo a 144px short edge
+    /// (codex review of df0fdcc).
+    private static let maxThumbnailPixel = 256
 
     /// Decode-and-downsample through ImageIO. Falls back to `NSImage(data:)`
     /// for byte blobs ImageIO can't read but AppKit can, so nothing that
@@ -131,7 +134,13 @@ public struct AvatarView: View {
             kCGImageSourceThumbnailMaxPixelSize: maxThumbnailPixel,
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+              // HEIC collections can mark a non-zero image as primary;
+              // this returns 0 for every other format (codex review).
+              let cg = CGImageSourceCreateThumbnailAtIndex(
+                  source,
+                  CGImageSourceGetPrimaryImageIndex(source),
+                  options as CFDictionary
+              ) else {
             return NSImage(data: data)
         }
         return NSImage(cgImage: cg, size: .zero)
