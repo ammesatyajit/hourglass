@@ -1647,7 +1647,14 @@ public extension NLAgent {
         comps.year = y
         comps.month = mo
         comps.day = day
-        return Calendar.current.date(from: comps)
+        // The canonical `YYYY-MM-DD` wire form carries GREGORIAN digits
+        // (NLAgentNeedle.isoDate pins a Gregorian formatter). Composing
+        // these components in `Calendar.current` misread them as ERA years
+        // under a Japanese/Coptic user calendar — only the TIME ZONE may
+        // track the user (codex round-6 P2, 2026-12-10).
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = Calendar.current.timeZone
+        return cal.date(from: comps)
     }
 
     /// EXCLUSIVE end (the NEXT local day's first instant) of the LOCAL

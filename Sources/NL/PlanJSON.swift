@@ -80,9 +80,15 @@ public struct PlanJSON: Codable, Sendable, Equatable {
         /// just the carrier. The inclusive-contract DashboardLoader paths
         /// take the exclusive cutoff explicitly at the delegation boundary
         /// (`Tools.swift` passes `upperExclusive: true`).
+        /// Defaults to `.current`, NOT a constructed Gregorian: the keyword
+        /// engine resolves the same phrases with the user's calendar
+        /// (first-weekday, calendar system), and a Gregorian default made
+        /// Ask's "last week" start on a different day than keyword's under
+        /// en_GB, and ignore a selected Coptic calendar entirely (codex
+        /// round-6 P2, 2026-12-10). Tests inject a fixed calendar.
         public func toDateRange(
             now: Date,
-            calendar: Calendar = Calendar(identifier: .gregorian)
+            calendar: Calendar = .current
         ) -> ClosedRange<Date>? {
             let cal = calendar
             switch self {

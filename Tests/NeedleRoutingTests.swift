@@ -613,6 +613,21 @@ final class NeedleRoutingTests: XCTestCase {
             let expected: [String: NLToolArg]
             let absent: [String]
         }
+        // "this year" serializes [year start, today] — calendar-derived day
+        // names (round 7: the old whole-year literal came from
+        // `component(.year)`, an ERA year under non-Gregorian calendars).
+        // Computed with the needle's own formatter rules (local Gregorian
+        // day names) so the pin is timezone-robust.
+        let localISO: (Date) -> String = { date in
+            let df = DateFormatter()
+            df.calendar = Calendar(identifier: .gregorian)
+            df.timeZone = .current
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "yyyy-MM-dd"
+            return df.string(from: date)
+        }
+        let thisYearWindow = "2026-01-01..\(localISO(now))"
+
         let cases: [Case] = [
             Case(
                 query: "show my messages to Beck about rent",
@@ -666,7 +681,7 @@ final class NeedleRoutingTests: XCTestCase {
             ),
             Case(
                 query: "show my top 10 contacts this year",
-                expected: ["limit": .int(10), "in": .string("2026-01-01..2026-12-31")],
+                expected: ["limit": .int(10), "in": .string(thisYearWindow)],
                 absent: ["query"]
             ),
             Case(

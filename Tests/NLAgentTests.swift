@@ -299,8 +299,9 @@ final class NLAgentTests: XCTestCase {
     func testBestEffortKeywordQuery_handlesThisWeek() {
         let q = NLAgent.bestEffortKeywordQuery(from: "what did mom say about dinner this week?")
         // "say" is a stopword in the extractor — accepted as a minor loss
-        // (the keyword search still scopes by mom + dinner + last:7d).
-        XCTAssertTrue(q.contains("last:7d"), "should detect 'this week' as last:7d, got: \(q)")
+        // (the keyword search still scopes by mom + dinner + the calendar week).
+        XCTAssertTrue(q.contains("on:\"this week\""),
+                      "should detect 'this week' as the calendar week, got: \(q)")
         XCTAssertTrue(q.contains("mom"), "should preserve content noun, got: \(q)")
         XCTAssertTrue(q.contains("dinner"), "should preserve content noun, got: \(q)")
     }

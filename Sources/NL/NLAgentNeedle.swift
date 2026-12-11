@@ -357,8 +357,25 @@ enum NeedleCallValidator {
             ("this month", "this_month"), ("last month", "last_month"),
         ]
         for (phrase, value) in named where containsPhrase(q, phrase) { return value }
-        if containsPhrase(q, "this year") { return yearRange(Calendar.current.component(.year, from: now)) }
-        if containsPhrase(q, "last year") { return yearRange(Calendar.current.component(.year, from: now) - 1) }
+        // Calendar-derived, NOT year arithmetic: `component(.year)` returns
+        // the ERA year under a non-Gregorian user calendar — with Japanese
+        // selected, "last year" serialized "5-01-01..5-12-31" and the
+        // executor resolved Gregorian AD 5; Coptic dropped the final four
+        // days of the year (codex round-6 P2, 2026-12-10). These derive the
+        // period in the USER's calendar and serialize its Gregorian day
+        // names (`isoDate` pins a Gregorian formatter — the canonical
+        // `YYYY-MM-DD..` wire form is Gregorian by definition).
+        if containsPhrase(q, "this year"),
+           let r = DateParser.currentYear(now: now, calendar: Calendar.current) {
+            return "\(isoDate(r.lowerBound))..\(isoDate(now))"
+        }
+        if containsPhrase(q, "last year"),
+           let r = DateParser.previousYear(now: now, calendar: Calendar.current) {
+            // The range's upper bound is the current year's EXCLUSIVE first
+            // instant; 1 s before it is inside the previous year's final
+            // civil day — the inclusive day name the canonical form wants.
+            return "\(isoDate(r.lowerBound))..\(isoDate(r.upperBound.addingTimeInterval(-1)))"
+        }
 
         // Center "N units ago" around its target rather than treating it as
         // an ever-widening lookback from now.
@@ -530,7 +547,11 @@ enum NeedleCallValidator {
         var upper = endpointBounds(upperRaw, now: now, preferredYear: upperYear)
 
         if let lo = lower, let hi = upper, lo.lower > hi.upper {
-            if lowerExplicitYear != nil, upperExplicitYear == nil {
+            if lowerExplicitYear != nil, upperExplicitYear != nil {
+                // BOTH years are the user's own words — a reversed pair is
+                // a CONTRADICTION, not a year-inference problem. Don't
+                // rewrite either endpoint; carry the reversal through.
+            } else if lowerExplicitYear != nil {
                 upperYear = (lowerExplicitYear ?? currentYear) + 1
                 upper = endpointBounds(upperRaw, now: now, preferredYear: upperYear)
             } else {
@@ -538,7 +559,14 @@ enum NeedleCallValidator {
                 lower = endpointBounds(lowerRaw, now: now, preferredYear: lowerYear)
             }
         }
-        guard let lower, let upper, lower.lower <= upper.upper else { return nil }
+        guard let lower, let upper else { return nil }
+        // Reversed bounds are returned AS-IS: every caller serializes them
+        // into the canonical `lo..hi` form, and `resolveDateArg` maps a
+        // reversed range to the EMPTY [x, x) at execution. Returning nil
+        // here let the standalone `after` matcher reparse HALF of
+        // "after 2024-04-05 and before 2024-03-29" and BROADEN the search,
+        // and dropped "between 2024-04-05 and 2024-03-29" entirely (codex
+        // round-6 P2, 2026-12-10).
         return DateBounds(lower: lower.lower, upper: upper.upper)
     }
 
@@ -546,7 +574,11 @@ enum NeedleCallValidator {
         let cal = Calendar.current
         var cleaned = raw
             .replacingOccurrences(of: ",", with: " ")
-            .replacingOccurrences(of: #"(?i)(\\d)(st|nd|rd|th)\\b"#, with: "$1", options: .regularExpression)
+            // NOTE: single-escaped metacharacters — this is ALREADY a raw
+            // string, so `\\d` would be a literal backslash in the pattern
+            // and "March 1st" silently resolved to nil (codex round-6 P2,
+            // 2026-12-10).
+            .replacingOccurrences(of: #"(?i)(\d)(st|nd|rd|th)\b"#, with: "$1", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
         let endpointWords = words(cleaned)
@@ -632,7 +664,19 @@ enum NeedleCallValidator {
         guard let current = cal.dateInterval(of: component, for: cal.gapProofAnchor(for: now)),
               let next = cal.dateInterval(of: component, for: cal.gapProofAnchor(for: current.end))
         else { return nil }
-        return "\(isoDate(next.start))..\(isoDate(next.end.addingTimeInterval(-1)))"
+        // Foundation's `next.end` is NOT the exclusive cutoff: across
+        // Samoa's skipped civil day (Pacific/Apia, Dec 2011) it OVERLAPS
+        // the following week's start, and "next week" from Dec 21 included
+        // Jan 1 — a day belonging to the week AFTER (codex round-6 P3,
+        // 2026-12-10). The cutoff is the FOLLOWING period's resolved start;
+        // 1 s before it is inside the next period's final civil day — the
+        // inclusive day name the canonical form wants.
+        var exclusiveUpper = next.end
+        if let following = cal.dateInterval(of: component, for: cal.gapProofAnchor(for: next.end)),
+           following.start > next.start, following.start <= next.end {
+            exclusiveUpper = following.start
+        }
+        return "\(isoDate(next.start))..\(isoDate(exclusiveUpper.addingTimeInterval(-1)))"
     }
 
     private static func explicitYear(in raw: String) -> Int? {
@@ -765,13 +809,31 @@ enum NeedleCallValidator {
         return containsPhrase(query, value) ? value : nil
     }
 
+    /// ONLY for an explicit user-typed year ("in 2023") — that literal is a
+    /// Gregorian year by definition. Relative phrases ("this year", "last
+    /// year") must derive the period in the user's calendar instead (see
+    /// `dateArgument`); `Calendar.current.component(.year)` is an ERA year
+    /// under non-Gregorian calendars (codex round-6 P2, 2026-12-10).
     private static func yearRange(_ year: Int) -> String { "\(year)-01-01..\(year)-12-31" }
     private static func startOfCurrentYear(_ date: Date) -> String {
-        "\(Calendar.current.component(.year, from: date))-01-01"
+        guard let r = DateParser.currentYear(now: date, calendar: Calendar.current) else {
+            return isoDate(date)
+        }
+        return isoDate(r.lowerBound)
     }
     private static func isoDate(_ date: Date) -> String {
         let formatter = DateFormatter()
-        formatter.calendar = .current
+        // The canonical `YYYY-MM-DD` wire form is GREGORIAN: the executor
+        // parses it as Gregorian digits. Formatting with `.current` wrote
+        // era years under a Japanese/Coptic user calendar (codex round-6
+        // P2, 2026-12-10). Only the TIME ZONE tracks the user — taken from
+        // `Calendar.current` (NOT `TimeZone.current`, which a process can
+        // cache past an `NSTimeZone.default` change and desynchronize from
+        // the calendar lookups that produced `date`).
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = Calendar.current.timeZone
+        formatter.calendar = cal
+        formatter.timeZone = cal.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.string(from: date)

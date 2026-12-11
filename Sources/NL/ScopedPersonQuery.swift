@@ -234,7 +234,10 @@ public enum ScopedPersonQuery {
     static func parseWindow(
         from query: String,
         now: Date,
-        calendar: Calendar = Calendar(identifier: .gregorian)
+        // `.current`, NOT a constructed Gregorian — the keyword engine uses
+        // the user's calendar for the same phrases (codex round-6 P2,
+        // 2026-12-10). Tests inject a fixed calendar.
+        calendar: Calendar = .current
     ) -> (ClosedRange<Date>?, String) {
         let cal = calendar
 
@@ -292,8 +295,14 @@ public enum ScopedPersonQuery {
             }
             return r
         }
+        // "yesterday" before "today": neither contains the other, but keep
+        // the more specific day phrases adjacent and ordered. "today" was
+        // MISSING here — it already terminates the person name, so "with
+        // Sam today" returned a nil window labeled "recently" and the
+        // direct-chat reader answered from earlier days (codex round-6 P2,
+        // 2026-12-10).
         for phrase in ["last month", "this month", "last week", "this week",
-                       "last year", "this year", "yesterday"] {
+                       "last year", "this year", "yesterday", "today"] {
             if lower.contains(phrase), let r = calendarPhrase(phrase) {
                 return (r, phrase)
             }
@@ -322,7 +331,7 @@ public enum ScopedPersonQuery {
     static func parseNamedMonth(
         from query: String,
         now: Date,
-        calendar: Calendar = Calendar(identifier: .gregorian)
+        calendar: Calendar = .current  // see parseWindow — match the keyword engine
     ) -> (ClosedRange<Date>, String)? {
         let cal = calendar
         let tokens = query.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)

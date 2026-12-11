@@ -261,8 +261,29 @@ public enum DateParser {
     // MARK: - Calendar helpers
 
     static func currentWeek(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let interval = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now)) else { return nil }
-        return interval.start...interval.end
+        currentPeriod(of: .weekOfYear, now: now, calendar: cal)
+    }
+
+    /// The current calendar period with a TILING exclusive upper bound.
+    ///
+    /// Foundation's `dateInterval.end` is NOT trustworthy as the exclusive
+    /// cutoff: across Samoa's skipped civil day (Pacific/Apia, Dec 30 2011
+    /// never existed) the current week's `end` OVERLAPS the next week's
+    /// start, so keyword "this week" from Dec 28 included Jan 1 — a day
+    /// that belongs to the FOLLOWING Sunday-start week (codex round-6 P3,
+    /// 2026-12-10). The upper bound here is the NEXT period's resolved
+    /// start (probed at the noon of its first civil day), mirroring how
+    /// `previousPeriod` uses the current period's resolved start. Falls
+    /// back to Foundation's `end` only if the next-period probe fails or
+    /// doesn't advance.
+    static func currentPeriod(
+        of unit: Calendar.Component, now: Date, calendar cal: Calendar
+    ) -> ClosedRange<Date>? {
+        guard let current = cal.dateInterval(of: unit, for: cal.gapProofAnchor(for: now)) else { return nil }
+        guard let next = cal.dateInterval(of: unit, for: cal.gapProofAnchor(for: current.end)),
+              next.start > current.start, next.start <= current.end
+        else { return current.start...current.end }
+        return current.start...next.start
     }
 
     /// The previous calendar period, for ANY unit and ANY calendar:
@@ -299,8 +320,7 @@ public enum DateParser {
     }
 
     static func currentMonth(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let interval = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)) else { return nil }
-        return interval.start...interval.end
+        currentPeriod(of: .month, now: now, calendar: cal)
     }
 
     static func previousMonth(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
@@ -308,8 +328,7 @@ public enum DateParser {
     }
 
     static func currentYear(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let interval = cal.dateInterval(of: .year, for: cal.gapProofAnchor(for: now)) else { return nil }
-        return interval.start...interval.end
+        currentPeriod(of: .year, now: now, calendar: cal)
     }
 
     static func previousYear(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {

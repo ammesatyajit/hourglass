@@ -79,7 +79,7 @@ final class RuleBasedQueryBuilderTests: XCTestCase {
             contactNames: ["Henry", "Henry Park"]
         )
         XCTAssertEqual(r.person, "Henry Park", "should pick the longest match")
-        XCTAssertEqual(r.dateOperator, "last:14d")
+        XCTAssertEqual(r.dateOperator, "on:\"last week\"")
     }
 
     func testStopwords_dropped() {
@@ -88,7 +88,7 @@ final class RuleBasedQueryBuilderTests: XCTestCase {
             contactNames: ["Mom"]
         )
         XCTAssertEqual(r.person, "Mom")
-        XCTAssertEqual(r.dateOperator, "last:7d")
+        XCTAssertEqual(r.dateOperator, "on:\"this week\"")
         // "did", "say", "about", "this", "week" should all be dropped.
         XCTAssertFalse(r.query.contains("did"))
         XCTAssertFalse(r.query.contains("say"))
@@ -102,22 +102,22 @@ final class RuleBasedQueryBuilderTests: XCTestCase {
 
     func testYesterday() {
         let r = RuleBasedQueryBuilder.build(from: "messages from yesterday", contactNames: [])
-        XCTAssertEqual(r.dateOperator, "last:2d")
+        XCTAssertEqual(r.dateOperator, "on:yesterday")
     }
 
     func testThisWeek() {
         let r = RuleBasedQueryBuilder.build(from: "messages this week", contactNames: [])
-        XCTAssertEqual(r.dateOperator, "last:7d")
+        XCTAssertEqual(r.dateOperator, "on:\"this week\"")
     }
 
     func testThisMonth() {
         let r = RuleBasedQueryBuilder.build(from: "what happened this month", contactNames: [])
-        XCTAssertEqual(r.dateOperator, "last:30d")
+        XCTAssertEqual(r.dateOperator, "on:\"this month\"")
     }
 
     func testThisYear() {
         let r = RuleBasedQueryBuilder.build(from: "all messages this year", contactNames: [])
-        XCTAssertEqual(r.dateOperator, "last:365d")
+        XCTAssertEqual(r.dateOperator, "on:\"this year\"")
     }
 
     func testNumberAndUnitAgo() {
@@ -163,7 +163,7 @@ final class RuleBasedQueryBuilderTests: XCTestCase {
             contactNames: []
         )
         XCTAssertNil(r.person)
-        XCTAssertEqual(r.dateOperator, "last:2d")
+        XCTAssertEqual(r.dateOperator, "on:yesterday")
         XCTAssertTrue(r.concepts.contains("argument"))
     }
 

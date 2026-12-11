@@ -293,16 +293,23 @@ public enum RuleBasedQueryBuilder {
             }
         }
 
-        // "last week", "this week", "this month", etc.
+        // "last week", "this week", "this month", etc. — CALENDAR periods,
+        // emitted as calendar operators the query grammar resolves through
+        // DateParser (the quoted forms parse under every date operator —
+        // pinned by the suggestion round-trip test). The old rolling
+        // approximations ("last week" → `last:14d`) admitted CURRENT-week
+        // rows into "photos last week" (codex round-6 P2, 2026-12-10).
+        // "recently" stays a rolling 30 days by design — it names no
+        // calendar period.
         let phrasePatterns: [(String, String)] = [
-            (#"(?i)\bthis\s+week\b"#, "last:7d"),
-            (#"(?i)\blast\s+week\b"#, "last:14d"),
-            (#"(?i)\bthis\s+month\b"#, "last:30d"),
-            (#"(?i)\blast\s+month\b"#, "last:60d"),
-            (#"(?i)\bthis\s+year\b"#, "last:365d"),
-            (#"(?i)\blast\s+year\b"#, "last:730d"),
-            (#"(?i)\byesterday\b"#, "last:2d"),
-            (#"(?i)\btoday\b"#, "last:1d"),
+            (#"(?i)\bthis\s+week\b"#, "on:\"this week\""),
+            (#"(?i)\blast\s+week\b"#, "on:\"last week\""),
+            (#"(?i)\bthis\s+month\b"#, "on:\"this month\""),
+            (#"(?i)\blast\s+month\b"#, "on:\"last month\""),
+            (#"(?i)\bthis\s+year\b"#, "on:\"this year\""),
+            (#"(?i)\blast\s+year\b"#, "on:\"last year\""),
+            (#"(?i)\byesterday\b"#, "on:yesterday"),
+            (#"(?i)\btoday\b"#, "on:today"),
             (#"(?i)\brecently\b"#, "last:30d"),
         ]
         for (pat, op) in phrasePatterns {

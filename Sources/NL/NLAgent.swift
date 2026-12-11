@@ -762,8 +762,11 @@ public final class NLAgent: Sendable {
     /// Build a permissive keyword query from `userQuery`. Strategy:
     /// 1. Strip common NL filler ("find", "show me", "around", "ago", "the").
     /// 2. Preserve proper-noun-shaped words (capitalized, len > 2) as-is.
-    /// 3. Apply a simple relative-date heuristic ("last week", "2 weeks ago"
-    ///    → `last:7d`/`last:14d`).
+    /// 3. Apply a simple relative-date heuristic: calendar phrases become
+    ///    calendar operators (`on:"last week"` — the same DateParser window
+    ///    the keyword engine resolves; rolling approximations admitted
+    ///    current-period rows, codex round-6 P2, 2026-12-10), and "N units
+    ///    ago" becomes a rolling `last:Nd`.
     /// Doesn't aim for correctness; aims for *plausibility* so the search
     /// engine has something to chew on instead of an unfiltered "all messages".
     public static func bestEffortKeywordQuery(from userQuery: String) -> String {
@@ -785,10 +788,14 @@ public final class NLAgent: Sendable {
         // and "this week / last week / this year" patterns.
         var dateOperator: String? = nil
         let lower = cleaned.lowercased()
-        if lower.contains("this week") { dateOperator = "last:7d" }
-        else if lower.contains("last week") { dateOperator = "last:14d" }
-        else if lower.contains("this month") { dateOperator = "last:30d" }
-        else if lower.contains("this year") { dateOperator = "last:365d" }
+        if lower.contains("this week") { dateOperator = "on:\"this week\"" }
+        else if lower.contains("last week") { dateOperator = "on:\"last week\"" }
+        else if lower.contains("this month") { dateOperator = "on:\"this month\"" }
+        else if lower.contains("last month") { dateOperator = "on:\"last month\"" }
+        else if lower.contains("this year") { dateOperator = "on:\"this year\"" }
+        else if lower.contains("last year") { dateOperator = "on:\"last year\"" }
+        else if lower.contains("yesterday") { dateOperator = "on:yesterday" }
+        else if lower.contains("today") { dateOperator = "on:today" }
         // Match patterns like "2 weeks ago", "three days ago"
         let regex = try? NSRegularExpression(
             pattern: #"(\d+)\s+(day|week|month|year)s?\s+ago"#,
