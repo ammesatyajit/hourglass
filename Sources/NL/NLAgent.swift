@@ -596,8 +596,12 @@ public final class NLAgent: Sendable {
 
         let nStr = String(query[nRange]).lowercased()
         let unit = String(query[unitRange]).lowercased()
-        let n = RuleBasedQueryBuilder.wordToInt(nStr) ?? Int(nStr) ?? 1
-        let totalDays = RuleBasedQueryBuilder.daysFor(n: n, unit: unit)
+        // Saturate, don't default: a count too large for Int executed
+        // "2e18 weeks ago" as ONE week ago (codex round-11 P1 family).
+        // Int.max days makes every `date(byAdding:)` below return nil —
+        // callers treat the matched-but-unresolvable shape as EMPTY.
+        let n = RuleBasedQueryBuilder.wordToInt(nStr) ?? Int(nStr)
+        let totalDays = n.map { RuleBasedQueryBuilder.daysFor(n: $0, unit: unit) } ?? Int.max
         let cal = Calendar.current
         guard let target = cal.date(byAdding: .day, value: -totalDays, to: now),
               let lower = cal.date(byAdding: .day, value: -padDays, to: target),

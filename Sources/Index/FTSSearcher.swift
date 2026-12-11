@@ -142,6 +142,7 @@ public struct FTSSearcher: Sendable {
         // (m.text, m.attributedBody, ch.display_name, h.id) which we keep
         // by aliasing the join targets the same way.
         let (chatSQL, chatArgs) = MessageSearch.chatClause(parsed.chatFilters, contacts: contacts)
+        let (chatIDSQL, chatIDArgs) = MessageSearch.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = MessageSearch.fromClause(parsed.fromFilters, contacts: contacts)
         let (toSQL, toArgs)     = MessageSearch.toClause(parsed.toFilters, contacts: contacts)
         let (withSQL, withArgs) = MessageSearch.withClause(parsed.withFilters, contacts: contacts)
@@ -150,6 +151,11 @@ public struct FTSSearcher: Sendable {
         // Date — push down to message_meta.date for speed (the indexed
         // column lives in the mirror, no join needed).
         let (metaDateSQL, metaDateArgs) = Self.metaDateClause(combinedRange)
+        // Exact integer-ns cutoffs for timestamped operators — the Date
+        // range above is a deliberate SUPERSET (codex round-11 P2).
+        let (exactSQL, exactArgs) = MessageSearch.exactInstantClause(
+            dateColumn: "meta.date",
+            lowerNanos: parsed.exactNanoLower, upperNanos: parsed.exactNanoUpper)
         // Strict keyset cursor — shared builder with the INSTR engine so
         // the predicate and the ORDER BY tie-break below can never drift
         // apart between the two paths.
@@ -228,8 +234,10 @@ public struct FTSSearcher: Sendable {
             WHERE \(matchSQL)
               AND meta.associated_message_type = 0
               \(metaDateSQL)
+              \(exactSQL)
               \(cursorSQL)
               \(chatSQL)
+              \(chatIDSQL)
               \(fromSQL)
               \(toSQL)
               \(withSQL)
@@ -263,8 +271,10 @@ public struct FTSSearcher: Sendable {
 
         var args: [DatabaseValueConvertible] = matchArgs
         args.append(contentsOf: metaDateArgs)
+        args.append(contentsOf: exactArgs)
         args.append(contentsOf: cursorArgs)
         args.append(contentsOf: chatArgs)
+        args.append(contentsOf: chatIDArgs)
         args.append(contentsOf: fromArgs)
         args.append(contentsOf: toArgs)
         args.append(contentsOf: withArgs)
@@ -501,12 +511,16 @@ public struct FTSSearcher: Sendable {
         // where `matchSQL` is "1" and the FROM is meta-only). COUNT(*) over the
         // identical predicate.
         let (chatSQL, chatArgs) = MessageSearch.chatClause(parsed.chatFilters, contacts: contacts)
+        let (chatIDSQL, chatIDArgs) = MessageSearch.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = MessageSearch.fromClause(parsed.fromFilters, contacts: contacts)
         let (toSQL, toArgs)     = MessageSearch.toClause(parsed.toFilters, contacts: contacts)
         let (withSQL, withArgs) = MessageSearch.withClause(parsed.withFilters, contacts: contacts)
         let (reactionsSQL, reactionsArgs) = MessageSearch.reactionsClause(parsed.reactionFilters)
         let typeSQL = MessageSearch.typeClause(parsed.typeFilters)
         let (metaDateSQL, metaDateArgs) = Self.metaDateClause(combinedRange)
+        let (exactSQL, exactArgs) = MessageSearch.exactInstantClause(
+            dateColumn: "meta.date",
+            lowerNanos: parsed.exactNanoLower, upperNanos: parsed.exactNanoUpper)
 
         let sql = """
             SELECT COUNT(*) AS c
@@ -518,7 +532,9 @@ public struct FTSSearcher: Sendable {
             WHERE 1
               AND meta.associated_message_type = 0
               \(metaDateSQL)
+              \(exactSQL)
               \(chatSQL)
+              \(chatIDSQL)
               \(fromSQL)
               \(toSQL)
               \(withSQL)
@@ -527,7 +543,9 @@ public struct FTSSearcher: Sendable {
             """
 
         var args: [DatabaseValueConvertible] = metaDateArgs
+        args.append(contentsOf: exactArgs)
         args.append(contentsOf: chatArgs)
+        args.append(contentsOf: chatIDArgs)
         args.append(contentsOf: fromArgs)
         args.append(contentsOf: toArgs)
         args.append(contentsOf: withArgs)

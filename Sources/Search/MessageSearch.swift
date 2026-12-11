@@ -254,6 +254,9 @@ public struct MessageSearch: Sendable {
             cursor, order: order, dateColumn: "m.date", rowIDColumn: "m.ROWID"
         )
         let (phraseSQL, phraseArgs) = Self.phraseClause(ast: phraseAST, caseSensitive: caseSensitive)
+        let (exactSQL, exactArgs) = Self.exactInstantClause(
+            dateColumn: "m.date",
+            lowerNanos: parsed.exactNanoLower, upperNanos: parsed.exactNanoUpper)
         let (chatSQL, chatArgs) = Self.chatClause(parsed.chatFilters, contacts: contacts)
         let (chatIDSQL, chatIDArgs) = Self.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = Self.fromClause(parsed.fromFilters, contacts: contacts)
@@ -282,6 +285,7 @@ public struct MessageSearch: Sendable {
             LEFT JOIN handle h ON h.ROWID = m.handle_id
             WHERE m.associated_message_type = 0
               \(dateSQL)
+              \(exactSQL)
               \(cursorSQL)
               \(phraseSQL)
               \(chatSQL)
@@ -297,6 +301,7 @@ public struct MessageSearch: Sendable {
             """
 
         var args: [DatabaseValueConvertible] = dateArgs
+        args.append(contentsOf: exactArgs)
         args.append(contentsOf: cursorArgs)
         args.append(contentsOf: phraseArgs)
         args.append(contentsOf: chatArgs)
@@ -548,6 +553,9 @@ public struct MessageSearch: Sendable {
         // clause is empty (AST is empty) so it contributes nothing — identical
         // to `search`'s emitted SQL minus the SELECT/ORDER/LIMIT.
         let (dateSQL, dateArgs) = Self.dateClause(constraint: combinedConstraint)
+        let (exactSQL, exactArgs) = Self.exactInstantClause(
+            dateColumn: "m.date",
+            lowerNanos: parsed.exactNanoLower, upperNanos: parsed.exactNanoUpper)
         let (chatSQL, chatArgs) = Self.chatClause(parsed.chatFilters, contacts: contacts)
         let (chatIDSQL, chatIDArgs) = Self.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = Self.fromClause(parsed.fromFilters, contacts: contacts)
@@ -564,6 +572,7 @@ public struct MessageSearch: Sendable {
             LEFT JOIN handle h ON h.ROWID = m.handle_id
             WHERE m.associated_message_type = 0
               \(dateSQL)
+              \(exactSQL)
               \(chatSQL)
               \(chatIDSQL)
               \(fromSQL)
@@ -574,6 +583,7 @@ public struct MessageSearch: Sendable {
             """
 
         var args: [DatabaseValueConvertible] = dateArgs
+        args.append(contentsOf: exactArgs)
         args.append(contentsOf: chatArgs)
         args.append(contentsOf: chatIDArgs)
         args.append(contentsOf: fromArgs)
@@ -761,6 +771,12 @@ public struct MessageSearch: Sendable {
         /// `in:"Sam"` also matched a group named "Sam reunion" through the
         /// display-name LIKE (codex round-10 P2, 2026-12-11).
         public let chatRowIDFilters: [Int64]
+        /// EXACT integer-nanosecond cutoffs from timestamped operators.
+        /// `Date` is a Double with a ~119 ns ulp in the present era; the
+        /// directional Date range is a SUPERSET and these conjuncts trim it
+        /// to the half-open interval the operator named (codex round-11 P2).
+        public let exactNanoLower: Int64?
+        public let exactNanoUpper: Int64?
 
         public init(
             freeText: String,
@@ -774,7 +790,9 @@ public struct MessageSearch: Sendable {
             reactionFilters: [ReactionFilter] = [],
             typeFilters: [TypeFilter] = [],
             tokens: [Token] = [],
-            chatRowIDFilters: [Int64] = []
+            chatRowIDFilters: [Int64] = [],
+            exactNanoLower: Int64? = nil,
+            exactNanoUpper: Int64? = nil
         ) {
             self.freeText = freeText
             self.chatFilters = chatFilters
@@ -788,6 +806,8 @@ public struct MessageSearch: Sendable {
             self.typeFilters = typeFilters
             self.tokens = tokens
             self.chatRowIDFilters = chatRowIDFilters
+            self.exactNanoLower = exactNanoLower
+            self.exactNanoUpper = exactNanoUpper
         }
     }
 
@@ -822,7 +842,7 @@ public struct MessageSearch: Sendable {
         var tos: [String] = []
         var withs: [String] = []
         var dateRanges: [ClosedRange<Date>] = []
-        var dateInstants: [(TokenPrefix, Date)] = []
+        var dateInstants: [(TokenPrefix, Date, Int64?)] = []
         var invalidDateTokens: [Token] = []
         var reactionFilters: [ReactionFilter] = []
         var typeFilters: [TypeFilter] = []
@@ -919,11 +939,14 @@ public struct MessageSearch: Sendable {
                     // round-10 P2, 2026-12-11).
                     switch prefix {
                     case .before:
-                        dateInstants.append((.before, ts.ceil))
+                        dateInstants.append((.before, ts.ceil, ts.ceilNanos))
                     case .after:
-                        dateInstants.append((.after, ts.floor))
+                        dateInstants.append((.after, ts.floor, ts.ceilNanos))
                     case .on:
-                        dateInstants.append((.on, ts.nearest))
+                        // FLOOR picks the containing civil day: `nearest`
+                        // rounded …T23:59:59.999999999Z ACROSS midnight and
+                        // selected the following day (codex round-11 P2).
+                        dateInstants.append((.on, ts.floor, nil))
                     default:
                         // `last:` is a rolling DURATION; an instant value is
                         // recognized-but-unsatisfiable, never dropped.
@@ -956,7 +979,7 @@ public struct MessageSearch: Sendable {
                             invalidDateTokens.append(
                                 Token(prefix: prefix, value: raw, range: token.range))
                         } else {
-                            dateInstants.append((prefix, d))
+                            dateInstants.append((prefix, d, nil))
                         }
                     }
                 } else {
@@ -999,7 +1022,9 @@ public struct MessageSearch: Sendable {
                 combined = r
             }
         }
-        for (op, d) in dateInstants {
+        var exactNanoLower: Int64? = nil
+        var exactNanoUpper: Int64? = nil
+        for (op, d, nanos) in dateInstants {
             if contradictory { break }
             let r: ClosedRange<Date>
             switch op {
@@ -1008,8 +1033,17 @@ public struct MessageSearch: Sendable {
             // built a lower bound past distantFuture (year 4001); the
             // calendar-date branch above has carried the same clamp since
             // codex round-7 (codex round-10 P1, 2026-12-11).
-            case .before: r = Date.distantPast...max(d, Date.distantPast)
-            case .after: r = min(d, Date.distantFuture)...Date.distantFuture
+            case .before:
+                r = Date.distantPast...max(d, Date.distantPast)
+                // EXACT integer-ns cutoff: the directional Date bounds are
+                // deliberately OUTWARD (a superset), and the extra ~119 ns
+                // admitted rows outside the half-open interval — a row at
+                // exactly noon matched `before:…T12:00:00.000000001Z
+                // after:…` with an EMPTY true interval (codex round-11 P2).
+                if let nanos { exactNanoUpper = min(exactNanoUpper ?? Int64.max, nanos) }
+            case .after:
+                r = min(d, Date.distantFuture)...Date.distantFuture
+                if let nanos { exactNanoLower = max(exactNanoLower ?? Int64.min, nanos) }
             case .on:
                 guard let day = DateParser.dayRange(containing: d, calendar: calendar) else {
                     continue
@@ -1044,7 +1078,9 @@ public struct MessageSearch: Sendable {
             reactionFilters: reactionFilters,
             typeFilters: typeFilters,
             tokens: recognized,
-            chatRowIDFilters: chatRowIDs
+            chatRowIDFilters: chatRowIDs,
+            exactNanoLower: exactNanoLower,
+            exactNanoUpper: exactNanoUpper
         )
     }
 
@@ -1204,6 +1240,35 @@ public struct MessageSearch: Sendable {
     /// escalation from an Ask answer reproduces the chat(s) the answer
     /// actually read; the name-based `in:` LIKE also matched same-named
     /// groups (codex round-10 P2, 2026-12-11).
+    /// EXACT instant conjuncts for timestamped operators, layered ON TOP of
+    /// the (outward, superset) Date-derived range clause. ns rows compare
+    /// against the integer-ns ceiling directly; legacy seconds rows against
+    /// its ceiling in seconds. One value serves both directions exactly:
+    /// `row >= d` iff `row >= ceil(d)` and `row < d` iff `row < ceil(d)`
+    /// for integer rows (codex round-11 P2).
+    static func exactInstantClause(
+        dateColumn: String, lowerNanos: Int64?, upperNanos: Int64?
+    ) -> (String, [DatabaseValueConvertible]) {
+        var sql = ""
+        var args: [DatabaseValueConvertible] = []
+        func ceilSeconds(_ nanos: Int64) -> Int64 {
+            let q = nanos / 1_000_000_000
+            let r = nanos % 1_000_000_000
+            return r > 0 ? q + 1 : q
+        }
+        if let lo = lowerNanos {
+            sql += "\nAND ((\(dateColumn) > 1000000000000 AND \(dateColumn) >= ?) OR (\(dateColumn) <= 1000000000000 AND \(dateColumn) >= ?))"
+            args.append(lo)
+            args.append(ceilSeconds(lo))
+        }
+        if let hi = upperNanos {
+            sql += "\nAND ((\(dateColumn) > 1000000000000 AND \(dateColumn) < ?) OR (\(dateColumn) <= 1000000000000 AND \(dateColumn) < ?))"
+            args.append(hi)
+            args.append(ceilSeconds(hi))
+        }
+        return (sql, args)
+    }
+
     static func chatRowIDClause(_ ids: [Int64]) -> (String, [DatabaseValueConvertible]) {
         guard !ids.isEmpty else { return ("", []) }
         let placeholders = ids.map { _ in "?" }.joined(separator: ", ")

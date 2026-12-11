@@ -189,12 +189,14 @@ enum NeedleCallValidator {
             // the filter didn't know ("6/12/1999") and deleted genuine body
             // text ("how many messages mentioned 1st last week" counted
             // EVERY message that week) — codex round-9 P2, 2026-12-11.
+            let strippedForBody = date == nil ? query : strippedOfDateSpans(query, now: now)
             let builtForBody = date == nil ? built
                 : RuleBasedQueryBuilder.build(
-                    from: strippedOfDateSpans(query, now: now),
+                    from: strippedForBody,
                     contactNames: contactNames, now: now)
             if let bodyQuery = bodyQuery(
                 original: query,
+                stripped: strippedForBody,
                 built: builtForBody,
                 modelArgs: modelArgs,
                 person: person,
@@ -258,6 +260,7 @@ enum NeedleCallValidator {
 
     private static func bodyQuery(
         original: String,
+        stripped: String,
         built: RuleBasedFallbackResult,
         modelArgs: [String: NLToolArg],
         person: String?,
@@ -265,7 +268,7 @@ enum NeedleCallValidator {
         hasReaction: Bool,
         hasDate: Bool
     ) -> String? {
-        let filtered = built.concepts.filter { concept in
+        var filtered = built.concepts.filter { concept in
             let c = normalized(concept)
             if genericBodyWords.contains(c) { return false }
             if hasMedia && mediaWords.contains(c) { return false }
@@ -279,6 +282,19 @@ enum NeedleCallValidator {
             // months" is never body signal.
             if hasDate && temporalConnectorWords.contains(c) { return false }
             return person.map { normalized($0).contains(c) } != true
+        }
+        // RESCUE month names the rule builder's stopword list ate: "may" is
+        // a modal verb there, so "how many messages mentioned May last
+        // week" lost its only body term and counted the whole week (codex
+        // round-11 P2). After span-stripping, a surviving standalone month
+        // token is body text by construction.
+        if hasDate {
+            let have = Set(filtered.map(normalized))
+            for token in words(stripped)
+            where DateParser.monthIndex(token) != nil && !have.contains(normalized(token))
+                && person.map({ !normalized($0).contains(normalized(token)) }) ?? true {
+                filtered.append(token)
+            }
         }
         if !filtered.isEmpty {
             // The old literal fallback intentionally kept one keyword to
@@ -345,7 +361,9 @@ enum NeedleCallValidator {
         "today", "yesterday", "tomorrow", "week", "weeks", "month", "months", "year", "years",
         "day", "days", "between", "through", "thru", "until", "since", "before", "after", "over",
         "during", "past", "previous", "recent", "recently",
-        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        // NO spelled numbers: the digits of a recognized span are stripped
+        // WITH the span, so a surviving "ten" is body text ("mentioned ten
+        // last week" counted the whole week — codex round-11 P2).
     ]
 
     private static func mediaType(in q: String) -> String? {
@@ -419,7 +437,11 @@ enum NeedleCallValidator {
     }
 
     private static func dateArgument(_ query: String, now: Date) -> String? {
-        if containsPhrase(normalized(query), "all time") { return "all_time" }
+        // "all time" is the IDENTITY under intersection, not an early
+        // return: "on 2/31/2024 all time" dropped the recognized-invalid
+        // date and ran unbounded (codex round-11 P2). It only names the
+        // window when nothing else constrains.
+        let wantsAllTime = containsPhrase(normalized(query), "all time")
 
         // EVERY recognized constraint applies, by INTERSECTION — "recently
         // in 1999" counted all of 1999, "in 1999 in the past 7 days" too,
@@ -442,12 +464,12 @@ enum NeedleCallValidator {
             ("this week", "this_week"), ("last week", "last_week"),
             ("this month", "this_month"), ("last month", "last_month"),
         ]
-        // FIRST named phrase only: "today and yesterday" is a union
-        // request, and intersecting adjacent days would empty it — the
-        // longstanding first-match rule stands for the coarse vocabulary.
+        // EVERY named phrase constrains — the first-match rule silently
+        // dropped the second of two coarse phrases (codex round-11 P2).
+        // "today and yesterday" therefore intersects to EMPTY, same as any
+        // other pair of disjoint recognized constraints.
         for (phrase, value) in named where containsPhrase(q, phrase) {
             constraints.append(value)
-            break
         }
         // Calendar-derived, NOT year arithmetic: `component(.year)` returns
         // the ERA year under a non-Gregorian user calendar — with Japanese
@@ -479,17 +501,26 @@ enum NeedleCallValidator {
         // Center "N units ago" around its target rather than treating it as
         // an ever-widening lookback from now — only when nothing firmer
         // matched (the ago-window is deliberately fuzzy padding).
-        if constraints.isEmpty,
-           let window = NLAgent.extractCenteredWindow(fromQuery: residual, now: now, padDays: 3) {
-            constraints.append("\(isoDate(window.lower))..\(isoDate(window.upper))")
+        if constraints.isEmpty {
+            if let window = NLAgent.extractCenteredWindow(fromQuery: residual, now: now, padDays: 3),
+               DateParser.gregorian(matching: Calendar.current)
+                   .component(.era, from: window.upper) == 1 {
+                constraints.append("\(isoDate(window.lower))..\(isoDate(window.upper))")
+            } else if residual.range(of: agoShapePattern, options: .regularExpression) != nil {
+                // The "N units ago" SHAPE matched but the count is
+                // unrepresentable (Calendar CLAMPS absurd subtractions into
+                // BCE instead of failing, and `isoDate` is era-less) —
+                // recognized, therefore EMPTY, never a vanished constraint
+                // (codex round-11 P1 family).
+                constraints.append(unresolvableWindow(now: now))
+            }
         }
 
         // Arbitrary rolling windows MUST be concrete ranges. `last_10d`, for
         // example, is not a PlanJSON.TimeWindow and used to silently resolve
-        // to nil (all history).
-        if let rolling = rollingDateWindow(in: residual, now: now) {
-            constraints.append(rolling)
-        }
+        // to nil (all history). ALL of them: "last 30 days but last 0 days"
+        // executed as the 30-day window alone (codex round-11 P2).
+        constraints.append(contentsOf: rollingDateWindows(in: residual, now: now))
 
         // Bare "in <year>" fallback. The lookahead skips year RANGES
         // ("in 1999-2000", "in 1999 - 2000") the connected matcher owns —
@@ -504,7 +535,7 @@ enum NeedleCallValidator {
 
         var seen = Set<String>()
         constraints = constraints.filter { seen.insert($0).inserted }
-        if constraints.isEmpty { return nil }
+        if constraints.isEmpty { return wantsAllTime ? "all_time" : nil }
         if constraints.count == 1 { return constraints[0] }
         return intersectionWindow(of: constraints, now: now)
     }
@@ -822,6 +853,11 @@ enum NeedleCallValidator {
     /// an unfiltered query (codex round-7 P2). Today's day name paired
     /// with yesterday's resolves to [today 00:00, today 00:00): zero rows
     /// on every engine (half-open convention).
+    /// The "N units ago" shape `NLAgent.extractCenteredWindow` recognizes —
+    /// used to tell "didn't match" from "matched but unrepresentable".
+    static let agoShapePattern =
+        #"(?i)(?:about|around|maybe|approximately|roughly)?\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(day|week|month|year)s?\s+(?:ago|back)"#
+
     private static func unresolvableWindow(now: Date) -> String {
         let dayStart = Calendar.current.dateInterval(of: .day, for: now)?.start ?? now
         return "\(isoDate(now))..\(isoDate(dayStart.addingTimeInterval(-1)))"
@@ -829,12 +865,21 @@ enum NeedleCallValidator {
 
     private static var dateEndpointPattern: String {
         let month = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        let iso = "(?:19|20)\\d{2}-\\d{1,2}-\\d{1,4}"
-        let us = "\\d{1,2}/\\d{1,2}(?:/(?:(?:19|20)\\d{2}|\\d{2}))?(?![\\d/])"
+        // Date-SHAPED garbage must be CONSUMED (recognized → EMPTY), not
+        // decay to a narrower reading: "2024-123-01" fell through to the
+        // bare-year alternative and "before 2024-123-01" meant everything
+        // before 2024; "6/12/202" decayed to the yearless form (codex
+        // rounds 10–11). Month/day take 1–4 digits; validation rejects.
+        let iso = "(?:19|20)\\d{2}-\\d{1,4}-\\d{1,4}"
+        let us = "\\d{1,2}/\\d{1,2}(?:/\\d{1,4})?(?![\\d/])"
         let namedDay = "\(month)\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+(?:19|20)\\d{2})?"
         let namedMonth = "\(month)(?:\\s+(?:19|20)\\d{2})?"
         let relative = "(?:today|yesterday|this\\s+week|last\\s+week|this\\s+month|last\\s+month|this\\s+year|last\\s+year)"
-        return "(?:\(iso)|\(us)|\(namedDay)|\(namedMonth)|(?:19|20)\\d{2}(?!\\d)(?!/)(?!-\\d{1,2}(?!\\d))|\(relative))"
+        // Bare year: refuse ANY "-digits" continuation except an exact
+        // 4-digit year (the connected range "1999-2000") — "\\d{1,2}" let
+        // "2024-123-01" decay to the bare year (codex round-11 P2).
+        let bareYear = "(?:19|20)\\d{2}(?!\\d)(?!/)(?!-(?!(?:19|20)\\d{2}(?!\\d)(?!-\\d))\\d)"
+        return "(?:\(iso)|\(us)|\(namedDay)|\(namedMonth)|\(bareYear)|\(relative))"
     }
 
     private static func canonicalRange(from lowerRaw: String, through upperRaw: String, now: Date) -> String? {
@@ -902,6 +947,11 @@ enum NeedleCallValidator {
                 let end = cal.date(byAdding: .second, value: -1, to: parsed.upperBound) ?? parsed.upperBound
                 return DateBounds(lower: parsed.lowerBound, upper: end)
             }
+        } else if cleaned.range(of: #"^\d{1,2}/\d{1,2}/\d+$"#, options: .regularExpression) != nil {
+            // Slash form with a MALFORMED year ("6/12/202") — recognized,
+            // unresolvable. Falling through let lenient parsing reinterpret
+            // it (codex round-11 P2).
+            return nil
         }
 
         // A bare month means the whole calendar month, choosing the most
@@ -939,9 +989,18 @@ enum NeedleCallValidator {
         return DateBounds(lower: parsed.lowerBound, upper: end)
     }
 
-    private static func rollingDateWindow(in query: String, now: Date) -> String? {
+    /// EVERY rolling window in the query — each one is an independent
+    /// recognized constraint (codex round-11 P2).
+    private static func rollingDateWindows(in query: String, now: Date) -> [String] {
         let pattern = #"(?i)\b(?:last|past|previous|recent)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(day|week|month|year)s?\b"#
-        guard let values = captures(pattern, in: query), values.count == 2 else { return nil }
+        return allCaptures(pattern, in: query).compactMap { match in
+            guard match.groups.count == 2 else { return nil }
+            return rollingWindow(amountRaw: match.groups[0], unitRaw: match.groups[1], now: now)
+        }
+    }
+
+    private static func rollingWindow(amountRaw: String, unitRaw: String, now: Date) -> String? {
+        let values = [amountRaw, unitRaw]
         let amount = Int(values[0].lowercased()) ?? RuleBasedQueryBuilder.wordToInt(values[0].lowercased())
         guard let amount, amount > 0 else {
             // The rolling SHAPE matched but the count is unusable ("last 0
@@ -961,6 +1020,14 @@ enum NeedleCallValidator {
             // Unrepresentable lookback ("last 99999999999 days") — same
             // doctrine: recognized, EMPTY.
             return unresolvableWindow(now: now)
+        }
+        // A lookback reaching before 1 AD cannot be era-encoded on the
+        // wire: "past 4050 years" serialized its BCE bound era-less as
+        // 2025 AD and executed as a ONE-YEAR window (codex round-11 P2).
+        // Clamp the serialized lower to the year-1 floor — no message
+        // predates it, so the window the user meant is preserved exactly.
+        if DateParser.gregorian(matching: Calendar.current).component(.era, from: lower) == 0 {
+            return "0001-01-01..\(isoInstant(now))"
         }
         // ROLLING windows are exact instants, not civil days: day-naming
         // widened "past 7 days" at 12:30 to include the whole morning of

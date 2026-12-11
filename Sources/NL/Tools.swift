@@ -433,8 +433,13 @@ public protocol NLAgentTools: Sendable {
     /// handle and is correctly excluded. Returns contacts ranked by post-cutoff
     /// volume — the answer "who are my new friends" that `topContacts` (volume,
     /// not recency) gets exactly backwards.
+    /// `cutoffNanos` is the EXACT integer-nanosecond cutoff when the caller
+    /// parsed a timestamped `since` — Date (a Double) carries only ~119 ns
+    /// of precision in the present era, and nearest-rounding re-classified
+    /// rows within that slack into the BEFORE history (codex round-11 P2).
     func friendsMadeSince(
         _ cutoff: Date,
+        cutoffNanos: Int64?,
         until: Date?,
         minAfter: Int,
         minAfterShare: Double,
@@ -530,7 +535,7 @@ public extension NLAgentTools {
     }
     func rawSearchSQL(sql: String, limit: Int) async throws -> [[String: String]] { [] }
     func plansInWindow(in dateRange: ClosedRange<Date>?, limit: Int) async throws -> [MessageSearch.Result] { [] }
-    func friendsMadeSince(_ cutoff: Date, until: Date?, minAfter: Int, minAfterShare: Double, maxBefore: Int, limit: Int) async throws -> [NewFriend] { [] }
+    func friendsMadeSince(_ cutoff: Date, cutoffNanos: Int64?, until: Date?, minAfter: Int, minAfterShare: Double, maxBefore: Int, limit: Int) async throws -> [NewFriend] { [] }
 
     /// Default: no resolution. The production `MessageSearchTools` overrides
     /// this with the real AddressBook + chat.db lookup. Mocks that exercise
@@ -1507,14 +1512,24 @@ public struct MessageSearchTools: NLAgentTools {
     /// `after/(before+after) >= minAfterShare`.
     public func friendsMadeSince(
         _ cutoff: Date,
+        cutoffNanos: Int64?,
         until: Date?,
         minAfter: Int,
         minAfterShare: Double,
         maxBefore: Int,
         limit: Int
     ) async throws -> [NewFriend] {
-        let cutNS = MessageDate.nanosecondsSinceMacEpoch(from: cutoff)
-        let cutS = MessageDate.secondsSinceMacEpoch(from: cutoff)
+        // Exact ns cutoff when supplied; the Date conversion is the
+        // fallback for whole-second cutoffs (exact there by construction).
+        let cutNS = cutoffNanos ?? MessageDate.nanosecondsSinceMacEpoch(from: cutoff)
+        let cutS: DatabaseValueConvertible
+        if let cutoffNanos {
+            let q = cutoffNanos / 1_000_000_000
+            let r = cutoffNanos % 1_000_000_000
+            cutS = r > 0 ? q + 1 : q
+        } else {
+            cutS = MessageDate.secondsSinceMacEpoch(from: cutoff)
+        }
         // The "after" count is bounded ABOVE by the requested window's
         // exclusive end — without it, "who did I meet last week" admitted a
         // contact whose 100 messages all arrived AFTER that week (codex

@@ -284,9 +284,24 @@ public enum RuleBasedQueryBuilder {
                let unitRange = Range(m.range(at: 2), in: input) {
                 let nStr = String(input[nRange]).lowercased()
                 let unit = String(input[unitRange]).lowercased()
-                let n = wordToInt(nStr) ?? Int(nStr) ?? 1
-                let totalDays = daysFor(n: n, unit: unit)
-                let widened = isFuzzy ? Int(Double(totalDays) * 1.5) : totalDays + max(totalDays / 4, 1)
+                // A count too large for Int is STILL a recognized date
+                // phrase — defaulting to 1 executed "2e18 weeks ago" as
+                // yesterday-ish (codex round-11 P1). Saturate; the grammar
+                // resolves an unrepresentable `last:` to the EMPTY range.
+                let n = wordToInt(nStr) ?? Int(nStr)
+                let totalDays = n.map { daysFor(n: $0, unit: unit) } ?? Int.max
+                // Saturating widen: `Int.max + 1` and `Int(Double(Int.max)
+                // * 1.5)` both TRAP (same codex P1 — the daysFor clamp
+                // alone just moved the crash one line down).
+                let widened: Int
+                if isFuzzy {
+                    let scaled = Double(totalDays) * 1.5
+                    widened = scaled >= Double(Int.max) ? Int.max : Int(scaled)
+                } else {
+                    let (sum, overflow) = totalDays
+                        .addingReportingOverflow(max(totalDays / 4, 1))
+                    widened = overflow ? Int.max : sum
+                }
                 let op = "last:\(widened)d"
                 let stripped = strippingMatch(in: input, fullRange: m.range)
                 return (op, stripped)

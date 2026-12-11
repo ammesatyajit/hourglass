@@ -253,7 +253,11 @@ public enum ScopedPersonQuery {
                let uR = Range(m.range(at: 2), in: query) {
                 let nStr = String(query[nR]).lowercased()
                 let unit = String(query[uR]).lowercased()
-                let n = RuleBasedQueryBuilder.wordToInt(nStr) ?? Int(nStr) ?? 1
+                // Saturate, don't default to 1 — a count too large for Int
+                // must not read YESTERDAY (codex round-11 P1 family). The
+                // guards below then fail and the matched shape returns the
+                // EMPTY window.
+                let n = RuleBasedQueryBuilder.wordToInt(nStr) ?? Int(nStr) ?? Int.max
                 let totalDays = RuleBasedQueryBuilder.daysFor(n: n, unit: unit)
                 // Padding: ±3d for "weeks", ±2d for "days", ±10d for "months",
                 // ±21d for "years". Wide enough to absorb the fuzziness of NL
@@ -265,12 +269,30 @@ public enum ScopedPersonQuery {
                 case "month": pad = 10
                 default: pad = 21
                 }
+                let remainder = (query as NSString)
+                    .replacingCharacters(in: m.range, with: " ")
                 if let target = cal.date(byAdding: .day, value: -totalDays, to: now),
                    let lo = cal.date(byAdding: .day, value: -pad, to: target),
-                   let hi = cal.date(byAdding: .day, value: pad, to: target) {
+                   let hi = cal.date(byAdding: .day, value: pad, to: target),
+                   // Calendar CLAMPS absurd subtractions instead of failing:
+                   // "Int.max days ago" came back as a real window around
+                   // 4713 BCE. A point-window before 1 AD matches nothing —
+                   // say so honestly (codex round-11 P1 family).
+                   DateParser.gregorian(matching: cal).component(.era, from: hi) == 1 {
                     let label = "around \(n) \(unit)\(n == 1 ? "" : "s") ago"
-                    return (lo...hi, label)
+                    // The ago span itself is EXCLUDED from the remainder:
+                    // the needle reads the same shape with tighter padding,
+                    // and self-intersection would silently shrink the
+                    // scoped window. Everything else still constrains —
+                    // "about 1 day ago on 2/31/2024" returned the fuzzy
+                    // window and ignored the invalid date (codex round-11
+                    // P2).
+                    return constrained(lo...hi, label: label,
+                                       remainder: remainder, now: now)
                 }
+                // The shape matched but the count is unrepresentable —
+                // recognized, therefore EMPTY.
+                return (now...now, "in an empty date window")
             }
         }
 
@@ -287,7 +309,8 @@ public enum ScopedPersonQuery {
         if query.range(of: operatorKeywords, options: .regularExpression) != nil,
            let serialized = NeedleCallValidator.explicitWindow(in: query, now: now),
            let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
-            return (r, boundedWindowLabel(for: r, serialized: serialized))
+            return constrained(r, label: boundedWindowLabel(for: r, serialized: serialized),
+                               remainder: query, now: now)
         }
 
         // 1c. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
@@ -297,7 +320,14 @@ public enum ScopedPersonQuery {
         // round-10 P2, 2026-12-11; previously it also had to precede the
         // named-month branch — "on March 1st" is that DAY, codex round-7 P2).
         if let day = explicitDayWindow(in: query, now: now, calendar: cal) {
-            return day
+            // Every OTHER recognized constraint still applies: "on May 1
+            // and on May 2" returned May 1 while the keyword engine
+            // returned EMPTY (codex round-11 P2). The branch's OWN span is
+            // stripped first — the needle re-reads it with the process
+            // calendar, and self-intersection shifted injected-calendar
+            // windows.
+            return constrained(day.window, label: day.label,
+                               remainder: strippingFirst(day.matched, from: query), now: now)
         }
 
         // 2. Coarse relative phrases.
@@ -328,11 +358,13 @@ public enum ScopedPersonQuery {
         for phrase in ["last month", "this month", "last week", "this week",
                        "last year", "this year", "yesterday", "today"] {
             if containsWholePhrase(lower, phrase), let r = calendarPhrase(phrase) {
-                return (r, phrase)
+                return constrained(r, label: phrase,
+                                   remainder: strippingFirst(phrase, from: query), now: now)
             }
         }
         if containsWholePhrase(lower, "recently"), let r = range(daysBack: 30) {
-            return (r, "recently")
+            return constrained(r, label: "recently",
+                               remainder: strippingFirst("recently", from: query), now: now)
         }
 
         // 2b. "next week/month/year" — real calendar windows. These used to
@@ -343,13 +375,18 @@ public enum ScopedPersonQuery {
         ]
         for (phrase, unit) in nextPhrases where containsWholePhrase(lower, phrase) {
             if let r = DateParser.nextPeriod(of: unit, now: now, calendar: cal) {
-                return (r, phrase)
+                return constrained(r, label: phrase,
+                                   remainder: strippingFirst(phrase, from: query), now: now)
             }
         }
 
         // 3. "in <Month> [<Year>]".
         if let monthRange = parseNamedMonth(from: query, now: now, calendar: cal) {
-            return monthRange
+            let monthSpan = #"(?i)\b(?:in\s+|during\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\s*(?:\d{4})?"#
+            return constrained(monthRange.0, label: monthRange.1,
+                               remainder: query.replacingOccurrences(
+                                   of: monthSpan, with: " ", options: .regularExpression),
+                               now: now)
         }
 
         // 4. Anything the needle's FULL recognizer still finds — "in 1999",
@@ -376,6 +413,41 @@ public enum ScopedPersonQuery {
             of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    /// Intersects a branch-matched window with every OTHER date constraint
+    /// the needle's FULL recognizer finds in `remainder` — a scoped branch
+    /// returning early used to bypass intersection entirely (codex round-11
+    /// P2). When the needle re-reads the branch's own span (same calendar,
+    /// same zone) the intersection is the identity, so existing windows and
+    /// labels are untouched; a disjoint extra constraint yields the honest
+    /// EMPTY window.
+    /// `query` with the first word-bounded occurrence of `phrase` removed —
+    /// each branch excludes its OWN span before asking the needle for
+    /// REMAINING constraints (self-intersection shifted injected-calendar
+    /// windows by the zone difference).
+    private static func strippingFirst(_ phrase: String, from query: String) -> String {
+        let pattern = "(?i)\\b\(NSRegularExpression.escapedPattern(for: phrase))\\b"
+        guard let range = query.range(of: pattern, options: .regularExpression) else {
+            return query
+        }
+        return query.replacingCharacters(in: range, with: " ")
+    }
+
+    private static func constrained(
+        _ window: ClosedRange<Date>, label: String,
+        remainder: String, now: Date
+    ) -> (ClosedRange<Date>?, String) {
+        guard let serialized = NeedleCallValidator.recognizedDateWindow(in: remainder, now: now),
+              serialized != "all_time",
+              let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) else {
+            return (window, label)
+        }
+        let lo = Swift.max(window.lowerBound, r.lowerBound)
+        let hi = Swift.min(window.upperBound, r.upperBound)
+        guard lo < hi else { return (now...now, "in an empty date window") }
+        if lo == window.lowerBound, hi == window.upperBound { return (window, label) }
+        return (lo...hi, label)
+    }
+
     /// Label for a needle-bridged window: honest and compact. An EMPTY
     /// window says so (the reader will honestly find nothing).
     private static func boundedWindowLabel(
@@ -395,7 +467,7 @@ public enum ScopedPersonQuery {
     /// user zone — codex round-7 P1/P2).
     static func explicitDayWindow(
         in query: String, now: Date, calendar cal: Calendar
-    ) -> (ClosedRange<Date>, String)? {
+    ) -> (window: ClosedRange<Date>, label: String, matched: String)? {
         func captures(_ pattern: String) -> [String]? {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
             let ns = NSRange(query.startIndex..., in: query)
@@ -410,9 +482,9 @@ public enum ScopedPersonQuery {
         // the WHOLE month of February (codex round-8 P2, 2026-12-10).
         if let iso = captures(#"\b((?:19|20)\d{2}-\d{1,2}-\d{1,2})\b"#)?.first {
             guard case .range(let r)? = DateParser.parse(iso, now: now, calendar: cal) else {
-                return (now...now, "in an empty date window")
+                return (now...now, "in an empty date window", iso)
             }
-            return (r, "on \(iso)")
+            return (r, "on \(iso)", iso)
         }
         // US slash dates — "on 2/31/2024" passed a NIL window to the reader
         // and the valid "on 6/12/1999" did too (codex round-9 P2,
@@ -426,9 +498,9 @@ public enum ScopedPersonQuery {
                 normalized = "\(parts[0])/\(parts[1])/\(year)"
             }
             guard case .range(let r)? = DateParser.parse(normalized, now: now, calendar: cal) else {
-                return (now...now, "in an empty date window")
+                return (now...now, "in an empty date window", us)
             }
-            return (r, "on \(us)")
+            return (r, "on \(us)", us)
         }
         let month = "(?:january|february|march|april|august|september|october|"
             + "november|december|june|july|jan|feb|mar|apr|may|jun|jul|aug|"
@@ -439,13 +511,16 @@ public enum ScopedPersonQuery {
         let dayNumber = values[2]
         let year = values.count >= 4 ? values[3] : nil
         let phrase = year.map { "\(monthName) \(dayNumber) \($0)" } ?? "\(monthName) \(dayNumber)"
+        // The RAW matched span (strip-from-remainder needs the user's own
+        // text, including ordinal suffixes and comma years).
+        let rawSpan = values[0]
         guard case .range(let r)? = DateParser.parse(phrase, now: now, calendar: cal) else {
             // Recognized month-day shape, no such date ("February 31") —
             // EMPTY, never a fall-through to the whole month (codex
             // round-8 P2, 2026-12-10).
-            return (now...now, "in an empty date window")
+            return (now...now, "in an empty date window", rawSpan)
         }
-        return (r, "on \(phrase)")
+        return (r, "on \(phrase)", rawSpan)
     }
 
     static let monthNames: [String: Int] = [
@@ -693,11 +768,19 @@ public extension NLAgent {
     /// PLUS operators reproducing the time window — the bare chat token
     /// searched the whole conversation history for a windowed question
     /// (codex round-7 P2, 2026-12-10).
-    private func scopedFallbackQuery(chat: ScopedPersonChat, question: ScopedPersonQuestion) -> String {
-        // Use the resolved name; `chat:` matches the 1:1 by participant.
-        let nameToken = chat.resolvedName.contains(" ")
-            ? "chat:\"\(chat.resolvedName)\""
-            : "chat:\(chat.resolvedName)"
+    func scopedFallbackQuery(chat: ScopedPersonChat, question: ScopedPersonQuestion) -> String {
+        // EXACT scope: this path holds the very chat ROWIDs the answer
+        // read — `chat:"Sam Rivera"` also matched a group named "Sam
+        // Rivera reunion" through the display-name LIKE (codex round-11
+        // P2). The name form remains only for the no-rowid fallback.
+        let nameToken: String
+        if !chat.chatRowIDs.isEmpty {
+            nameToken = "chatid:\(chat.chatRowIDs.map(String.init).joined(separator: ","))"
+        } else {
+            nameToken = chat.resolvedName.contains(" ")
+                ? "chat:\"\(chat.resolvedName)\""
+                : "chat:\(chat.resolvedName)"
+        }
         if let window = question.window,
            let ops = DateParser.keywordDateOperators(reproducing: window) {
             return "\(nameToken) \(ops)"

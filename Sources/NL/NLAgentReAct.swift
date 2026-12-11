@@ -1065,6 +1065,7 @@ public extension NLAgent {
             // that resolves to zero, never the one-year default.
             var sinceInvalid = false
             var sinceCutoff: Date? = nil
+            var sinceNanos: Int64? = nil
             if let s = call.args["since"]?.asString {
                 // STRICT shape first: `localDayStart` splits on "-" and
                 // dropped the empty component of "2024--03-01"; and an
@@ -1078,8 +1079,13 @@ public extension NLAgent {
                                         options: .regularExpression) != nil,
                           let d = Self.localDayStart(trimmed) {
                     sinceCutoff = d
-                } else if let d = DateParser.parseStrictTimestamp(trimmed) {
-                    sinceCutoff = d
+                } else if let ts = DateParser.parseStrictTimestampBounds(trimmed) {
+                    // FLOOR, with the exact integer-ns cutoff alongside:
+                    // nearest-rounding moved a sub-ulp `since` by up to
+                    // 119 ns and re-classified the rows inside the slack
+                    // (codex round-11 P2).
+                    sinceCutoff = ts.floor
+                    sinceNanos = ts.ceilNanos
                 } else {
                     sinceInvalid = true
                 }
@@ -1095,6 +1101,9 @@ public extension NLAgent {
             }
             let cutoff = [dateRange?.lowerBound, sinceCutoff].compactMap { $0 }.max()
                 ?? Calendar.current.date(byAdding: .year, value: -1, to: now)!
+            // The exact ns rides along only when the `since` instant IS the
+            // governing cutoff.
+            let cutoffNanos = (cutoff == sinceCutoff) ? sinceNanos : nil
             if let until = dateRange?.upperBound, cutoff >= until {
                 // since=September inside in=March: no intersection.
                 lastCandidates = []
@@ -1126,7 +1135,7 @@ public extension NLAgent {
                 // that week (codex round-8 P2, 2026-12-10).
                 let until = dateRange?.upperBound
                 let friends = try await tools.friendsMadeSince(
-                    cutoff, until: until,
+                    cutoff, cutoffNanos: cutoffNanos, until: until,
                     minAfter: 100, minAfterShare: 0.85, maxBefore: 250, limit: limit)
                 lastCandidates = []
                 let since = NLAgent.formatISODate(cutoff)
@@ -1695,6 +1704,17 @@ public extension NLAgent {
         if parts.count == 2 {
             let loStr = parts[0].trimmingCharacters(in: .whitespaces)
             let hiStr = parts[1].trimmingCharacters(in: .whitespaces)
+            // EXACT emptiness first: `T..T` acquired a 119 ns span when the
+            // two sides took their directional floor/ceil around a decimal
+            // Date cannot represent, and a row inside that span satisfied
+            // the empty interval (codex round-11 P2). The integer-nanosecond
+            // ceilings decide exactly — chat.db timestamps are integer ns,
+            // so `[lo, hi)` is empty iff ceilNs(lo) >= ceilNs(hi).
+            if let loTS = DateParser.parseStrictTimestampBounds(loStr),
+               let hiTS = DateParser.parseStrictTimestampBounds(hiStr),
+               loTS.ceilNanos >= hiTS.ceilNanos {
+                return loTS.floor...loTS.floor
+            }
             if let lo = resolveBound(loStr, asHigh: false),
                let hi = resolveBound(hiStr, asHigh: true) {
                 // A RECOGNIZED but contradictory range is EMPTY, never a

@@ -448,8 +448,8 @@ public enum DateParser {
     /// "+14:59" through (codex round-10 P2).
     public static func parseStrictTimestampBounds(
         _ s: String
-    ) -> (floor: Date, ceil: Date, nearest: Date)? {
-        let pattern = #"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,18}))?(?:Z|([+-])(\d{2}):(\d{2}))$"#
+    ) -> (floor: Date, ceil: Date, nearest: Date, ceilNanos: Int64)? {
+        let pattern = #"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,60}))?(?:Z|([+-])(\d{2}):(\d{2}))$"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
         else { return nil }
@@ -475,23 +475,136 @@ public enum DateParser {
         comps.year = y; comps.month = mo; comps.day = d
         comps.hour = h; comps.minute = mi; comps.second = se
         guard let base = greg.date(from: comps) else { return nil }
-        guard let digits = group(7), !digits.isEmpty else { return (base, base, base) }
-        guard let frac = Double("0.\(digits)") else { return nil }
-        let nearest = base.addingTimeInterval(frac)
-        let t = nearest.timeIntervalSinceReferenceDate
-        // Which side of the TRUE decimal did rounding land on? Compare in
-        // fixed-width decimal space (18 digits matches the regex width;
-        // the subtraction below is exact — Sterbenz).
-        let candFrac = t - base.timeIntervalSinceReferenceDate
-        if candFrac >= 1 {
-            return (Date(timeIntervalSinceReferenceDate: t.nextDown), nearest, nearest)
+        let baseSeconds = base.timeIntervalSinceReferenceDate
+        let digits = group(7) ?? ""
+        let nanos = nanosCeil(wholeSeconds: baseSeconds, fractionDigits: digits)
+        guard digits.contains(where: { $0 != "0" }) else {
+            return (base, base, base, nanos)
         }
-        let candStr = String(String(format: "%.18f", candFrac).dropFirst(2))
-        let padded = digits.padding(toLength: 18, withPad: "0", startingAt: 0)
-        if candStr == padded { return (nearest, nearest, nearest) }
-        return candStr < padded
-            ? (nearest, Date(timeIntervalSinceReferenceDate: t.nextUp), nearest)
-            : (Date(timeIntervalSinceReferenceDate: t.nextDown), nearest, nearest)
+        // ONE correctly-rounded parse of the full decimal. Composing
+        // `base.addingTimeInterval(fraction)` rounds the fraction FIRST:
+        // "…T23:59:59.999999999999999999Z" (one attosecond before the
+        // epoch) rounded its fraction to 1.0, landed exactly ON the epoch,
+        // and the one-ulp bracket around that wrong sum produced a floor
+        // LATER than the true cutoff (codex round-11 P3).
+        let decimalString: String
+        if baseSeconds >= 0 {
+            decimalString = String(format: "%.0f", baseSeconds) + "." + digits
+        } else {
+            // whole + 0.f  ==  -((|whole| - 1) + (1 - 0.f)) for 0 < f < 1.
+            decimalString = "-" + String(format: "%.0f", -baseSeconds - 1)
+                + "." + decimalComplement(digits)
+        }
+        guard let t = Double(decimalString) else { return nil }
+        let nearest = Date(timeIntervalSinceReferenceDate: t)
+        // Which side of the TRUE decimal did rounding land on? Compared via
+        // EXACT decimal expansions — the earlier fixed-width fractional
+        // subtraction was inexact for negative composites (codex round-11
+        // P3), and `nearest` above is correctly rounded, so the true value
+        // lies within one ulp.
+        let cmp = compareExactDecimal(t, againstWholeSeconds: baseSeconds, fractionDigits: digits)
+        if cmp == 0 { return (nearest, nearest, nearest, nanos) }
+        return cmp < 0
+            ? (nearest, Date(timeIntervalSinceReferenceDate: t.nextUp), nearest, nanos)
+            : (Date(timeIntervalSinceReferenceDate: t.nextDown), nearest, nearest, nanos)
+    }
+
+    /// chat.db stores integer NANOSECONDS since the 2001 reference epoch.
+    /// For a decimal cutoff `d`, integer rows satisfy `row >= d` iff
+    /// `row >= ceilNs(d)` and `row < d` iff `row < ceilNs(d)` — ONE integer
+    /// expresses both directions exactly, which Date (a binary Double with
+    /// a ~119 ns ulp in the present era) cannot (codex round-11 P2).
+    static func nanosCeil(wholeSeconds: Double, fractionDigits: String) -> Int64 {
+        guard wholeSeconds >= -9.3e9, wholeSeconds <= 9.2e9,
+              let whole = Int64(exactly: wholeSeconds) else {
+            return wholeSeconds < 0 ? Int64.min : Int64.max
+        }
+        let padded = fractionDigits.padding(toLength: max(9, fractionDigits.count), withPad: "0", startingAt: 0)
+        let nsDigits = String(padded.prefix(9))
+        var ns = Int64(nsDigits) ?? 0
+        if padded.dropFirst(9).contains(where: { $0 != "0" }) { ns += 1 }
+        let (scaled, overflow1) = whole.multipliedReportingOverflow(by: 1_000_000_000)
+        guard !overflow1 else { return whole < 0 ? Int64.min : Int64.max }
+        let (total, overflow2) = scaled.addingReportingOverflow(ns)
+        guard !overflow2 else { return Int64.max }
+        return total
+    }
+
+    /// Sign-aware exact comparison of a Double against the decimal
+    /// `wholeSeconds + 0.fractionDigits` (whole is an exact integer Double).
+    /// Returns -1 / 0 / +1 for candidate < / == / > true value. Both sides
+    /// expand to their exact decimal forms — a Double is a dyadic rational,
+    /// and `%f` with enough requested digits prints it exactly.
+    static func compareExactDecimal(
+        _ candidate: Double, againstWholeSeconds whole: Double, fractionDigits: String
+    ) -> Int {
+        let cand = exactDecimalParts(candidate)
+        // True value = whole + 0.f with 0 <= 0.f < 1.
+        let trueParts: (sign: Bool, int: String, frac: String)
+        if whole >= 0 {
+            trueParts = (false, String(format: "%.0f", whole), fractionDigits)
+        } else if fractionDigits.contains(where: { $0 != "0" }) {
+            // -(|whole| - 0.f) = -( (|whole|-1) + (1 - 0.f) )
+            let mag = String(format: "%.0f", -whole - 1)
+            trueParts = (true, mag, decimalComplement(fractionDigits))
+        } else {
+            trueParts = (true, String(format: "%.0f", -whole), "")
+        }
+        return compareDecimalParts(cand, trueParts)
+    }
+
+    private static func exactDecimalParts(_ value: Double) -> (sign: Bool, int: String, frac: String) {
+        // 140 fractional digits covers every Double whose magnitude is at
+        // least 2^-80 s from zero — beyond that the comparison degrades to
+        // 140-digit granularity (sub-zeptosecond Dates at the epoch).
+        let printed = String(format: "%.140f", abs(value))
+        let pieces = printed.components(separatedBy: ".")
+        var frac = pieces.count == 2 ? pieces[1] : ""
+        while frac.hasSuffix("0") { frac.removeLast() }
+        return (value < 0, pieces[0], frac)
+    }
+
+    /// `1 - 0.digits` as decimal digits. Requires at least one nonzero
+    /// digit (the caller handles the all-zero case).
+    private static func decimalComplement(_ digits: String) -> String {
+        var out: [Character] = []
+        var seenNonzero = false
+        for ch in digits.reversed() {
+            let d = ch.wholeNumberValue ?? 0
+            if !seenNonzero {
+                if d == 0 {
+                    out.append("0")
+                } else {
+                    out.append(Character(String(10 - d)))
+                    seenNonzero = true
+                }
+            } else {
+                out.append(Character(String(9 - d)))
+            }
+        }
+        var result = String(out.reversed())
+        while result.hasSuffix("0") { result.removeLast() }
+        return result
+    }
+
+    private static func compareDecimalParts(
+        _ a: (sign: Bool, int: String, frac: String),
+        _ b: (sign: Bool, int: String, frac: String)
+    ) -> Int {
+        let aZero = a.int.allSatisfy { $0 == "0" } && a.frac.isEmpty
+        let bZero = b.int.allSatisfy { $0 == "0" } && b.frac.isEmpty
+        if aZero && bZero { return 0 }
+        if a.sign != b.sign { return a.sign ? -1 : 1 }
+        let flip = a.sign ? -1 : 1
+        let ai = a.int.drop(while: { $0 == "0" })
+        let bi = b.int.drop(while: { $0 == "0" })
+        if ai.count != bi.count { return (ai.count < bi.count ? -1 : 1) * flip }
+        if ai != bi { return (ai < bi ? -1 : 1) * flip }
+        let width = max(a.frac.count, b.frac.count)
+        let af = a.frac.padding(toLength: width, withPad: "0", startingAt: 0)
+        let bf = b.frac.padding(toLength: width, withPad: "0", startingAt: 0)
+        if af == bf { return 0 }
+        return (af < bf ? -1 : 1) * flip
     }
 
     /// Exact ISO-8601 UTC serialization of an instant — the wire form for
@@ -505,38 +618,48 @@ public enum DateParser {
         df.formatOptions = [.withInternetDateTime]
         df.timeZone = TimeZone(identifier: "UTC")
         let t = date.timeIntervalSinceReferenceDate
-        var whole = t.rounded(.down)
-        let frac = t - whole
+        let whole = t.rounded(.down)
+        let frac = t - whole // exact: whole and t share the binade
         let baseDate = Date(timeIntervalSinceReferenceDate: whole)
         let base = df.string(from: baseDate)
         guard frac > 0 else { return base }
-        // SHORTEST digits that round-trip to the same Date: ms, µs, ns and
-        // beyond ("12:00:00.123456" serialized as ".123456001" when the raw
-        // 9-digit print exposed binary noise). Near the reference epoch a
-        // Date resolves finer than a nanosecond, so widths extend to 15
-        // (codex round-10 P3: 0.9999999996 carried to a full second at 9
-        // digits and came back as 1.0).
-        var digits = ""
-        var exact = false
-        for width in [3, 6, 9, 12, 15] {
-            var candidate = String(format: "%.\(width)f", frac)
-            guard !candidate.hasPrefix("1") else { continue } // carried up
-            candidate.removeFirst(2) // "0."
-            digits = candidate
-            if let value = Double("0.\(candidate)"),
-               baseDate.addingTimeInterval(value) == date {
-                exact = true
-                break
-            }
-        }
-        if digits.isEmpty, !exact {
-            // Every width carried: the fraction is within 5e-16 of the next
-            // whole second — serialize that second.
-            whole += 1
-            return df.string(from: Date(timeIntervalSinceReferenceDate: whole))
-        }
+        // EXACT decimal of the fraction — a Double is a dyadic rational and
+        // `%f` with enough digits prints its exact value. A shortest-round-
+        // trip serialization moved on the wire: execution reads the decimal
+        // DIRECTIONALLY (floor for lowers, ceiling for uppers), so a
+        // nearest-round-trip digit string put a generated rolling bound
+        // 119 ns away from the instant the window actually meant (codex
+        // round-11 P2); exactness also fixes the epoch-adjacent fractions
+        // that shortest-round-trip couldn't express (codex round-11 P3).
+        var digits = String(format: "%.140f", frac)
+        digits.removeFirst(2) // "0."
         while digits.count > 3, digits.hasSuffix("0") { digits.removeLast() }
         guard digits.contains(where: { $0 != "0" }) else { return base }
+        if digits.count > 60 {
+            // Finer than the 60-digit wire grammar (a sub-attosecond
+            // residue near the epoch): round the decimal UP at the grammar
+            // boundary. Parsing is directional, so truncating would move
+            // the named instant EARLIER; the error here is below 1e-60 s.
+            var head = Array(digits.prefix(60))
+            var index = head.count - 1
+            var carry = true
+            while carry, index >= 0 {
+                let d = head[index].wholeNumberValue ?? 0
+                if d == 9 {
+                    head[index] = "0"
+                } else {
+                    head[index] = Character(String(d + 1))
+                    carry = false
+                }
+                index -= 1
+            }
+            if carry {
+                // Carried past the fraction entirely: next whole second.
+                return df.string(from: Date(timeIntervalSinceReferenceDate: whole + 1))
+            }
+            digits = String(head)
+            while digits.count > 3, digits.hasSuffix("0") { digits.removeLast() }
+        }
         return base.replacingOccurrences(of: "Z", with: ".\(digits)Z")
     }
 
@@ -677,23 +800,26 @@ public enum DateParser {
             let name = gregorianDayName(loDay.start, calendar: cal)
             return "after:\(name) before:\(name)"
         }
-        let afterPart: String?
+        let afterPart: String
         if range.lowerBound == loDay.start {
             let previousDay = loDay.start.addingTimeInterval(-1)
             // A floor at year 1 has no namable previous day: formatting the
             // BCE day without an era produced "0001-12-31", which re-parses
             // as Dec 31 of year 1 AD — a year LATE (codex round-10 P3).
-            // The floor is artificial; an open lower reproduces it exactly.
+            // Dropping the after-part instead substituted `distantPast` for
+            // the LOCAL year-1 floor and shifted the reparsed lower bound
+            // by the zone offset (codex round-11 P3) — the timestamped
+            // `after:` (inclusive of its exact instant) reproduces the
+            // floor in every zone.
             afterPart = gregorian(matching: cal).component(.era, from: previousDay) == 1
                 ? "after:\(gregorianDayName(previousDay, calendar: cal))"
-                : nil
+                : "after:\(instantName(range.lowerBound))"
         } else {
             afterPart = "after:\(instantName(range.lowerBound))"
         }
         let beforePart = range.upperBound == hiDay.start
             ? "before:\(gregorianDayName(hiDay.start, calendar: cal))"
             : "before:\(instantName(range.upperBound))"
-        guard let afterPart else { return beforePart }
         return "\(afterPart) \(beforePart)"
     }
 
