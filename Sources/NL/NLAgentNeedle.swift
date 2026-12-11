@@ -435,11 +435,20 @@ enum NeedleCallValidator {
                 now: now,
                 preferredYear: cal.component(.year, from: bounds.upper)
             )
+            // "after X" starts the day AFTER X's final included day: take
+            // that day's `dateInterval.end` (the next day's genuine first
+            // instant). Day-ADDITION on the 23:59:59 reference lands inside
+            // a DST-skipped hour and Foundation advances PAST the next day —
+            // "after 2024-03-29" skipped March 30 entirely in America/Nuuk
+            // (codex round-4 P2, 2026-12-08). "before Y" mirrors with the
+            // instant 1 s before Y's first instant — always inside the last
+            // included civil day, no calendar arithmetic to go wrong.
+            let lowerRef = lowerEndpoint?.upper ?? bounds.lower
             let lower = values[0].lowercased() == "after"
-                ? (cal.date(byAdding: .day, value: 1, to: lowerEndpoint?.upper ?? bounds.lower) ?? bounds.lower)
+                ? (cal.dateInterval(of: .day, for: lowerRef)?.end ?? lowerRef)
                 : bounds.lower
             let upper = values[2].lowercased() == "before"
-                ? (cal.date(byAdding: .day, value: -1, to: upperEndpoint?.lower ?? bounds.upper) ?? bounds.upper)
+                ? (upperEndpoint?.lower ?? bounds.upper).addingTimeInterval(-1)
                 : bounds.upper
             if lower <= upper { return "\(isoDate(lower))..\(isoDate(upper))" }
         }
@@ -455,8 +464,10 @@ enum NeedleCallValidator {
                 bounds = endpointBounds(raw, now: now, preferredYear: preferredYear)
             }
             if let bounds {
+                // Day-interval end, not day-addition — see the bounded
+                // branch above (codex round-4 P2, Nuuk skipped-hour).
                 let lower = operation == "after"
-                    ? (Calendar.current.date(byAdding: .day, value: 1, to: bounds.upper) ?? bounds.upper)
+                    ? (Calendar.current.dateInterval(of: .day, for: bounds.upper)?.end ?? bounds.upper)
                     : bounds.lower
                 return "\(isoDate(lower))..\(isoDate(now))"
             }
@@ -465,9 +476,11 @@ enum NeedleCallValidator {
         let upperBoundary = "(?i)\\b(before|until)\\s+(\(endpoint))\\b"
         if let values = captures(upperBoundary, in: query), values.count == 2,
            let bounds = endpointBounds(values[1], now: now, preferredYear: nil) {
-            let cal = Calendar.current
+            // 1 s before the excluded day's first instant is always inside
+            // the last included civil day — day-subtraction could land in a
+            // DST gap and be advanced out of it (codex round-4 P2).
             let inclusive = values[0].lowercased() == "before"
-                ? (cal.date(byAdding: .day, value: -1, to: bounds.lower) ?? bounds.lower)
+                ? bounds.lower.addingTimeInterval(-1)
                 : bounds.upper
             return "2001-01-01..\(isoDate(inclusive))"
         }

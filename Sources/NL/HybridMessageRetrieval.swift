@@ -398,7 +398,12 @@ extension MessageSearchTools {
                         partnerName: partner,
                         senderName: senderName,
                         chatGUID: row["chat_guid"],
-                        senderAvatar: senderAvatar
+                        senderAvatar: senderAvatar,
+                        // Raw timestamp for half-open membership — losing it
+                        // here made the window filter fall back to the
+                        // ~119 ns-rounded Date and drop a row 1 ns before
+                        // the cutoff (codex round-4 P3, 2026-12-08).
+                        pageCursor: MessageSearch.PageCursor(rawDate: rawDate, rowID: rowID)
                     )
                 }
             }
@@ -423,7 +428,8 @@ extension MessageSearchTools {
                         chatGUID: result.chatGUID,
                         reactions: reactions[guid] ?? [],
                         senderAvatar: result.senderAvatar,
-                        messageType: types[guid] ?? .text
+                        messageType: types[guid] ?? .text,
+                        pageCursor: result.pageCursor // preserve through enrichment
                     )
                 }
             }

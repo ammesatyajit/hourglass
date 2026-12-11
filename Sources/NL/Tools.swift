@@ -59,7 +59,12 @@ private func contextRowResult(_ row: Row) -> MessageSearch.Result {
                 message: m,
                 partnerName: partner,
                 senderName: sender,
-                chatGUID: row["chat_guid"]
+                chatGUID: row["chat_guid"],
+                // Carry the STORED timestamp — half-open date-range
+                // membership must judge the raw value, not the ~119 ns-
+                // rounded Date (Result.isWithinHalfOpen; codex round-4 P3,
+                // 2026-12-08).
+                pageCursor: MessageSearch.PageCursor(rawDate: rawDate, rowID: m.id)
             )
 }
 
@@ -1080,7 +1085,10 @@ public struct MessageSearchTools: NLAgentTools {
                             message: m,
                             partnerName: partner,
                             senderName: sender,
-                            chatGUID: row["chat_guid"]
+                            chatGUID: row["chat_guid"],
+                            // Raw timestamp for half-open membership — see
+                            // Result.isWithinHalfOpen (codex round-4 P3).
+                            pageCursor: MessageSearch.PageCursor(rawDate: rawDate, rowID: m.id)
                         )
                     }
                     return (bRows.map(map), aRows.map(map))
@@ -1357,7 +1365,10 @@ public struct MessageSearchTools: NLAgentTools {
                         message: m,
                         partnerName: partner,
                         senderName: sender,
-                        chatGUID: row["chat_guid"]
+                        chatGUID: row["chat_guid"],
+                        // Raw timestamp for half-open membership — see
+                        // Result.isWithinHalfOpen (codex round-4 P3).
+                        pageCursor: MessageSearch.PageCursor(rawDate: rawDate, rowID: m.id)
                     )
                 }
             }
@@ -1471,7 +1482,10 @@ public struct MessageSearchTools: NLAgentTools {
                     else { partner = "(unknown)" }
                     out.append(MessageSearch.Result(
                         message: m, partnerName: partner, senderName: "You",
-                        chatGUID: row["chat_guid"]
+                        chatGUID: row["chat_guid"],
+                        // Raw timestamp for half-open membership — see
+                        // Result.isWithinHalfOpen (codex round-4 P3).
+                        pageCursor: MessageSearch.PageCursor(rawDate: rawDate, rowID: m.id)
                     ))
                     if out.count >= safeLimit * 3 { break }   // headroom before the chronological trim
                 }

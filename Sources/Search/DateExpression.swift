@@ -62,6 +62,21 @@
 
 import Foundation
 
+extension Calendar {
+    /// A DST-gap-proof anchor for period lookups: noon-ish of `date`'s
+    /// civil day (the day's first instant + 12 h — inside the same day for
+    /// any ≥ 13 h day, and every real civil day is ≥ 23 h). Foundation's
+    /// `dateInterval(of: .weekOfYear, for:)` can return NIL outright for a
+    /// late-evening instant when the enclosing week's nominal start sits
+    /// in a skipped hour (America/Nuuk 2024 — codex rounds 4–5,
+    /// 2026-12-08/10), so EVERY period lookup anchors here first. Day-level
+    /// interval lookups do not exhibit the bug.
+    func gapProofAnchor(for date: Date) -> Date {
+        guard let day = dateInterval(of: .day, for: date) else { return date }
+        return day.start.addingTimeInterval(43_200)
+    }
+}
+
 extension ClosedRange where Bound == Date {
     /// Membership under the search convention this file defines: every
     /// range is `[lower, upper)` with the EXCLUSIVE end instant stored in
@@ -145,12 +160,15 @@ public enum DateParser {
                 return .range(range)
             }
         case "yesterday":
-            // Anchor on the instant ONE SECOND before today's first
-            // instant — always inside yesterday, even when a DST jump
-            // skips midnight (`startOfDay − 1 day` can land outside the
-            // previous civil day in those zones).
+            // Anchor on an instant in the MIDDLE of yesterday (12 h before
+            // today's first instant — any civil day is ≥ 23 h, so that is
+            // always inside the previous day). Day-subtraction can land
+            // outside the previous civil day across a skipped midnight, and
+            // boundary-adjacent probes (`start − 1 s`) have made
+            // `dateInterval(of:)` return nil near a gap (codex round-4 P2,
+            // 2026-12-08; see `previousWeek`).
             if let today = cal.dateInterval(of: .day, for: now),
-               let range = dayRange(containing: today.start.addingTimeInterval(-1), calendar: cal) {
+               let range = dayRange(containing: today.start.addingTimeInterval(-43_200), calendar: cal) {
                 return .range(range)
             }
         case "this week":
@@ -248,35 +266,61 @@ public enum DateParser {
     // MARK: - Calendar helpers
 
     static func currentWeek(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let interval = cal.dateInterval(of: .weekOfYear, for: now) else { return nil }
+        guard let interval = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now)) else { return nil }
         return interval.start...interval.end
     }
 
+    /// Previous periods anchor on an instant in the MIDDLE of the target
+    /// period — the current period's first instant minus half a (minimal)
+    /// period — never on period subtraction from `now` and never on an
+    /// instant near a boundary:
+    ///
+    ///   - `byAdding(-1 week, to: now)` preserves the clock time, and when
+    ///     the target time fell in a DST gap Foundation ADVANCED it — at
+    ///     Sat 23:30 before a midnight-skipping transition (America/Nuuk
+    ///     2024-03-30) "last week" came back as the CURRENT week (codex
+    ///     round-4 P2, 2026-12-08).
+    ///   - Probing the boundary itself (`start − 1 s`) can make
+    ///     `dateInterval(of:)` return NIL outright when the enclosing
+    ///     period's nominal start sits in the gap (same codex round).
+    ///
+    /// A mid-period instant always exists and is unambiguous; DST shifts
+    /// are ≤ 2 h against a ≥ 23 h margin.
     static func previousWeek(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let lastWeek = cal.date(byAdding: .weekOfYear, value: -1, to: now),
-              let interval = cal.dateInterval(of: .weekOfYear, for: lastWeek) else { return nil }
+        guard let thisWeek = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now)),
+              let interval = cal.dateInterval(
+                  of: .weekOfYear, for: thisWeek.start.addingTimeInterval(-302_400)) // 3.5 d
+        else { return nil }
         return interval.start...interval.end
     }
 
     static func currentMonth(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let interval = cal.dateInterval(of: .month, for: now) else { return nil }
+        guard let interval = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)) else { return nil }
         return interval.start...interval.end
     }
 
     static func previousMonth(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let lastMonth = cal.date(byAdding: .month, value: -1, to: now),
-              let interval = cal.dateInterval(of: .month, for: lastMonth) else { return nil }
+        // Mid-previous-month probe — see `previousWeek` for the DST
+        // rationale. 15 d back from this month's start is inside any
+        // previous month (all are ≥ 28 d).
+        guard let thisMonth = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)),
+              let interval = cal.dateInterval(
+                  of: .month, for: thisMonth.start.addingTimeInterval(-1_296_000)) // 15 d
+        else { return nil }
         return interval.start...interval.end
     }
 
     static func currentYear(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let interval = cal.dateInterval(of: .year, for: now) else { return nil }
+        guard let interval = cal.dateInterval(of: .year, for: cal.gapProofAnchor(for: now)) else { return nil }
         return interval.start...interval.end
     }
 
     static func previousYear(now: Date, calendar cal: Calendar) -> ClosedRange<Date>? {
-        guard let lastYear = cal.date(byAdding: .year, value: -1, to: now),
-              let interval = cal.dateInterval(of: .year, for: lastYear) else { return nil }
+        // Mid-previous-year probe — see `previousWeek`.
+        guard let thisYear = cal.dateInterval(of: .year, for: cal.gapProofAnchor(for: now)),
+              let interval = cal.dateInterval(
+                  of: .year, for: thisYear.start.addingTimeInterval(-15_552_000)) // 180 d
+        else { return nil }
         return interval.start...interval.end
     }
 

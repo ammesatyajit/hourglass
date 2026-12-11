@@ -662,6 +662,141 @@ final class SearchDateReviewRound4Tests: XCTestCase {
     }
 }
 
+// MARK: - Review round 5 (codex 2026-12-08 on the round-4 commit)
+
+/// Round-5 findings, all America/Nuuk: the zone skips the LAST hour of the
+/// civil day before DST (2024-03-30 is a 23 h day whose 23:00–24:00 never
+/// exists), putting the gap on a week boundary when weeks start on Sunday.
+/// Period SUBTRACTION from `now` advanced through the gap (keyword "last
+/// week" selected the current week), a boundary-adjacent interval probe
+/// returned NIL (Ask `last_week` searched all history), and day-ADDITION on
+/// a 23:59:59 reference skipped the short day entirely (needle "after").
+/// Plus: production retrieval must carry `pageCursor` so half-open
+/// membership judges the stored timestamp.
+final class SearchDateReviewRound5Tests: XCTestCase {
+
+    private var nuuk: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "America/Nuuk")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        c.firstWeekday = 1 // Sunday — the repro configuration
+        return c
+    }
+    private func nuukDate(
+        _ y: Int, _ mo: Int, _ d: Int, _ h: Int = 12, _ mi: Int = 0
+    ) -> Date {
+        nuuk.date(from: DateComponents(year: y, month: mo, day: d, hour: h, minute: mi))!
+    }
+
+    func testNuukSkipsAnHourOnMarch30_precondition() {
+        let day = nuuk.dateInterval(of: .day, for: nuukDate(2024, 3, 30))!
+        XCTAssertEqual(day.duration, 82_800,
+                       "fixture: 2024-03-30 must be a 23 h day in Nuuk")
+    }
+
+    /// Keyword "last week" at Sat 23:30 just before the gap: subtracting a
+    /// week from `now` targeted the skipped 23:30 and Foundation advanced
+    /// it into the NEXT week, so "last week" returned the current week.
+    func testKeywordLastWeekAtGapAdjacentInstant() throws {
+        let now = nuukDate(2024, 4, 6, 23, 30)
+        guard case .range(let r) = try XCTUnwrap(DateParser.parse(
+            "last week", now: now, calendar: nuuk)) else {
+            return XCTFail("range expected")
+        }
+        let thisWeek = nuuk.dateInterval(of: .weekOfYear, for: nuukDate(2024, 4, 3))!
+        let prevWeek = nuuk.dateInterval(of: .weekOfYear, for: nuukDate(2024, 3, 27))!
+        XCTAssertEqual(r.lowerBound, prevWeek.start,
+                       "the PREVIOUS week, not the current one")
+        XCTAssertEqual(r.upperBound, thisWeek.start,
+                       "previous week ends where this week begins")
+        // The sibling producers share the probe pattern — they must at
+        // least resolve at the same gap-adjacent instant.
+        XCTAssertNotNil(DateParser.parse("last month", now: now, calendar: nuuk))
+        XCTAssertNotNil(DateParser.parse("last year", now: now, calendar: nuuk))
+        XCTAssertNotNil(DateParser.parse("yesterday", now: now, calendar: nuuk))
+    }
+
+    /// Ask `last_week`: the boundary-adjacent probe (`start − 1 s`) made
+    /// `dateInterval(of: .weekOfYear)` return NIL for the gap-starting
+    /// week, and `resolveDateArg` passed the nil through as an
+    /// UNRESTRICTED all-history search.
+    func testAskLastWeekNeverSearchesAllHistoryAcrossTheGap() throws {
+        for day in [7, 10, 13] {
+            let now = nuukDate(2024, 4, day)
+            let r = try XCTUnwrap(
+                PlanJSON.TimeWindow.lastWeek.toDateRange(now: now, calendar: nuuk),
+                "nil here means Ask silently searches all history (April \(day))")
+            let thisWeek = nuuk.dateInterval(of: .weekOfYear, for: now)!
+            XCTAssertEqual(r.upperBound, thisWeek.start, "tiling (April \(day))")
+        }
+        let r = try XCTUnwrap(PlanJSON.TimeWindow.lastWeek.toDateRange(
+            now: nuukDate(2024, 4, 10), calendar: nuuk))
+        XCTAssertEqual(
+            r.lowerBound,
+            nuuk.dateInterval(of: .weekOfYear, for: nuukDate(2024, 4, 3))!.start,
+            "the gap-starting week [Mar 31, Apr 7) is last week, intact"
+        )
+    }
+
+    /// Needle "after <day>": day-ADDITION on the 23:59:59 endpoint landed
+    /// inside the skipped hour and Foundation advanced it past March 30 —
+    /// "after 2024-03-29" produced a window starting March 31, silently
+    /// excluding a whole valid day.
+    func testNeedleAfterDoesNotSkipTheShortDay() {
+        // The needle anchors on Calendar.current — pin the process default
+        // zone to Nuuk for this test only.
+        let saved = NSTimeZone.default
+        NSTimeZone.default = TimeZone(identifier: "America/Nuuk")!
+        addTeardownBlock { NSTimeZone.default = saved }
+
+        let query = "how many messages after 2024-03-29"
+        let args = NeedleCallValidator.arguments(
+            for: NeedleCallValidator.highSignalTool(for: query) ?? "countMessages",
+            query: query,
+            modelArgs: [:],
+            contactNames: [],
+            now: nuukDate(2024, 4, 5)
+        )
+        let window = args["in"]?.asString ?? "(missing)"
+        XCTAssertTrue(window.hasPrefix("2024-03-30.."),
+                      "the first included day is March 30, the 23 h day — got \(window)")
+    }
+
+    /// Production retrieval carries the stored timestamp end-to-end: a row
+    /// read back through the direct-chat reader keeps `pageCursor`, so the
+    /// half-open membership judges the raw value — a row stored 1 ns
+    /// before the cutoff stays in even though its materialized `Date`
+    /// rounds TO the cutoff.
+    func testDirectChatReaderPreservesRawTimestampMembership() async throws {
+        var la = Calendar(identifier: .gregorian)
+        la.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let day = la.dateInterval(
+            of: .day, for: la.date(from: DateComponents(year: 2026, month: 4, day: 15))!)!
+        let range = day.start...day.end
+        let cutoffNS = MessageDate.nanosecondsSinceMacEpoch(from: day.end)
+
+        let url = try makeDiagnosticsFixtureDB(rows: [
+            (1, cutoffNS - 1, "pizza one ns before midnight"),
+            (2, cutoffNS, "pizza exactly midnight"),
+        ])
+        let db = try ChatDatabase(url: url)
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let tools = MessageSearchTools(
+            instr: MessageSearch(database: db, contacts: contacts),
+            fts: nil, indexStore: nil, chatDB: db)
+
+        let rows = try await tools.readMessagesInChats(rowIDs: [1], in: range, limit: 10)
+        XCTAssertEqual(rows.map(\.message.id), [1],
+                       "SQL keeps the 1 ns-before row and drops exact midnight")
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertNotNil(row.pageCursor,
+                        "the reader must carry the stored timestamp")
+        XCTAssertTrue(row.isWithinHalfOpen(range))
+        XCTAssertFalse(range.containsHalfOpen(row.message.date),
+                       "sanity: Date-space membership is exactly what would lose this row")
+    }
+}
+
 /// Minimal chat.db fixture (same shape as the pagination one; private copy
 /// so this file stays self-contained). Top-level + synchronous on purpose —
 /// see SearchPaginationTests.swift for the @MainActor/GRDB rationale.

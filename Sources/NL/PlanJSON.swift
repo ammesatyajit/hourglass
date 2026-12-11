@@ -99,34 +99,42 @@ public struct PlanJSON: Codable, Sendable, Equatable {
             case .today:
                 return cal.startOfDay(for: now)...now
             case .yesterday:
-                // The day INTERVAL containing (today's first instant − 1 s):
-                // day-SUBTRACTION preserves the clock time, so stepping back
-                // across a DST-skipped midnight lands an hour inside the
-                // wrong day (codex round-3 P2, 2026-12-08). The interval's
-                // `end` is today's first instant by construction — the
-                // windows tile.
+                // The day INTERVAL containing an instant in the MIDDLE of
+                // yesterday (12 h before today's first instant — any civil
+                // day is ≥ 23 h). Day-SUBTRACTION preserves the clock time
+                // across a DST-skipped midnight (codex round-3 P2), and a
+                // boundary-adjacent probe (`start − 1 s`) can make
+                // `dateInterval(of:)` return NIL outright near a gap —
+                // which `resolveDateArg` passed through as an UNRESTRICTED
+                // all-history search (codex round-4 P2, 2026-12-08,
+                // America/Nuuk; see DateParser.previousWeek). The
+                // interval's `end` is today's first instant — tiling holds.
                 let startToday = cal.startOfDay(for: now)
                 guard let y = cal.dateInterval(
-                    of: .day, for: startToday.addingTimeInterval(-1)) else { return nil }
+                    of: .day, for: startToday.addingTimeInterval(-43_200)) else { return nil }
                 return y.start...y.end
             case .thisWeek:
-                guard let wk = cal.dateInterval(of: .weekOfYear, for: now) else { return nil }
+                guard let wk = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now)) else { return nil }
                 return wk.start...now
             case .lastWeek:
-                // Previous period via its own dateInterval (not period
-                // addition) — same DST reasoning as `.yesterday`.
-                guard let wk = cal.dateInterval(of: .weekOfYear, for: now),
+                // Mid-previous-week probe (3.5 d before this week's start)
+                // — same DST reasoning as `.yesterday`: the `− 1 s` probe
+                // made `dateInterval(of: .weekOfYear)` nil in Nuuk when
+                // the enclosing week STARTED in the gap, and Ask searched
+                // all history (codex round-4 P2, 2026-12-08).
+                guard let wk = cal.dateInterval(of: .weekOfYear, for: cal.gapProofAnchor(for: now)),
                       let prev = cal.dateInterval(
-                          of: .weekOfYear, for: wk.start.addingTimeInterval(-1)) else { return nil }
+                          of: .weekOfYear, for: wk.start.addingTimeInterval(-302_400)) else { return nil }
                 return prev.start...prev.end
             case .thisMonth:
-                guard let mo = cal.dateInterval(of: .month, for: now) else { return nil }
+                guard let mo = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)) else { return nil }
                 return mo.start...now
             case .lastMonth:
-                // Previous period via its own dateInterval — see `.yesterday`.
-                guard let mo = cal.dateInterval(of: .month, for: now),
+                // Mid-previous-month probe (15 d — months are ≥ 28 d) —
+                // see `.yesterday` / `.lastWeek`.
+                guard let mo = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)),
                       let prev = cal.dateInterval(
-                          of: .month, for: mo.start.addingTimeInterval(-1)) else { return nil }
+                          of: .month, for: mo.start.addingTimeInterval(-1_296_000)) else { return nil }
                 return prev.start...prev.end
             }
         }

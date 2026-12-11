@@ -289,9 +289,13 @@ public enum ScopedPersonQuery {
             // clock time, so in a zone whose month starts at 01:00 (DST
             // skips midnight, e.g. America/Asuncion Oct 2023) it missed
             // the first hour of the month (codex round-3 P2, 2026-12-08).
-            if let thisMonth = cal.dateInterval(of: .month, for: now),
+            // Mid-previous-month probe (15 d — months are ≥ 28 d): a
+            // boundary-adjacent `− 1 s` probe can make `dateInterval(of:)`
+            // nil near a DST gap (codex round-4 P2, 2026-12-08; see
+            // DateParser.previousWeek).
+            if let thisMonth = cal.dateInterval(of: .month, for: cal.gapProofAnchor(for: now)),
                let prevMonth = cal.dateInterval(
-                   of: .month, for: thisMonth.start.addingTimeInterval(-1)) {
+                   of: .month, for: thisMonth.start.addingTimeInterval(-1_296_000)) {
                 return (prevMonth.start...prevMonth.end, "last month")
             }
         }
@@ -360,7 +364,8 @@ public enum ScopedPersonQuery {
             // preserve the clock time across a skipped midnight (a month
             // starting at 01:00 would leak the next month's first hour in
             // — codex round-3 P2, 2026-12-08, America/Asuncion Oct 2023).
-            guard let interval = cal.dateInterval(of: .month, for: start) else { continue }
+            guard let interval = cal.dateInterval(
+                of: .month, for: cal.gapProofAnchor(for: start)) else { continue }
             let label = "in \(tok.capitalized)\(hasExplicitYear ? " \(year)" : "")"
             return (interval.start...interval.end, label)
         }
