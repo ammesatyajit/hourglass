@@ -469,12 +469,55 @@ final class DashboardLoaderTests: XCTestCase {
         let query = try XCTUnwrap(SearchQueryBuilder.chats(ids))
         let old = try search.search(phrase: SearchQueryBuilder.oneOnOne(name: contact.displayName))
         XCTAssertEqual(try search.search(phrase: query).map { $0.message.id }, old.map { $0.message.id })
-        XCTAssertEqual(SearchQueryBuilder.person(chatRowIDs: ids, fallbackName: contact.displayName), query)
-        // Resolution failed or found no chats: the click still opens the
-        // name search instead of doing nothing.
-        let fallback = SearchQueryBuilder.person(chatRowIDs: [], fallbackName: contact.displayName)
-        XCTAssertEqual(fallback, "with:\"Taylor\" ")
-        XCTAssertEqual(try search.search(phrase: fallback).map { $0.message.id }, old.map { $0.message.id })
+        XCTAssertEqual(SearchQueryBuilder.person(chatRowIDs: ids), query)
+
+        // The click resolves through a fresh connection to the same file.
+        let fresh = await DashboardLoader.currentChatRowIDs(for: person, at: db.url)
+        XCTAssertEqual(fresh, ids)
+        let missing = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("no-such-chat-\(UUID().uuidString).db")
+        let unreadable = await DashboardLoader.currentChatRowIDs(for: person, at: missing)
+        XCTAssertNil(unreadable)
+
+        // No chats, or no readable database: a visibly empty search, never
+        // a name search (which substring-matches other people).
+        for empty in [SearchQueryBuilder.person(chatRowIDs: []), SearchQueryBuilder.person(chatRowIDs: nil)] {
+            XCTAssertEqual(empty, "chatid:0 ")
+            XCTAssertTrue(try search.search(phrase: empty).isEmpty)
+        }
+    }
+
+    /// Release gate 2: "Fixture" must never open "Fixture Two". A person
+    /// whose only conversation is gone gets an empty search, not the other
+    /// person's chats via a substring name match.
+    func testPersonWithNoChatsNeverOpensAnOverlappingName() async throws {
+        let db = try openFixture()
+        let first = Handle(raw: "+15551234567")
+        let other = Handle(raw: "+15559876543")
+        let fixture = Contact(displayName: "Fixture", handles: [first])
+        let fixtureTwo = Contact(displayName: "Fixture Two", handles: [other])
+        let contacts = ResolvedContacts(
+            byHandle: [first: fixture, other: fixtureTwo], allContacts: [fixture, fixtureTwo])
+        let search = MessageSearch(database: db, contacts: contacts)
+        // A stale leaderboard row for a person with no remaining memberships.
+        let gone = DashboardStats.ContactStat(
+            key: "person:+15550000000", displayName: "Fixture",
+            sent: 1, received: 0, total: 1, handles: ["+15550000000"])
+        let ids = await DashboardLoader.currentChatRowIDs(for: gone, at: db.url)
+        XCTAssertEqual(ids, [])
+        XCTAssertTrue(try search.search(phrase: SearchQueryBuilder.person(chatRowIDs: ids)).isEmpty)
+        // The old fallback would have broadened to both people.
+        XCTAssertFalse(try search.search(phrase: SearchQueryBuilder.oneOnOne(name: "Fixture")).isEmpty)
+    }
+
+    func testGroupNameWithQuoteUsesRowIDs() {
+        let quoted = DashboardStats.GroupStat(
+            chatRowID: 7, memberRowIDs: [7, 9], chatName: "Project \"Alpha\"",
+            displayName: "Project \"Alpha\"", sentByYou: 1, total: 1)
+        XCTAssertEqual(SearchQueryBuilder.group(quoted), "chatid:7,9 ")
+        let plain = DashboardStats.GroupStat(
+            chatRowID: 8, chatName: "Book Club", displayName: "Book Club", sentByYou: 1, total: 1)
+        XCTAssertEqual(SearchQueryBuilder.group(plain), "in:\"Book Club\" ")
     }
 
     /// P1 #6 (dashboard half): two genuinely different contacts who share

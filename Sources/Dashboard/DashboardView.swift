@@ -289,21 +289,24 @@ enum SearchQueryBuilder {
         return "chatid:\(rowIDs.sorted().map(String.init).joined(separator: ",")) "
     }
 
-    /// Leaderboard person row: the chats this person's handles belong to,
-    /// resolved at click time. When that resolution fails or comes back
-    /// empty (database replaced, membership gone), fall back to the name
-    /// search rather than doing nothing.
-    static func person(chatRowIDs: [Int64], fallbackName: String) -> String {
-        chats(chatRowIDs) ?? oneOnOne(name: fallbackName)
+    /// Leaderboard person row: exactly the chats this person's handles
+    /// belong to, resolved at click time against the current database.
+    /// No chats (conversation deleted) or an unreadable database opens a
+    /// visibly empty search. Never a name search: `with:` matches name
+    /// substrings, so it can open someone else's messages. SQLite never
+    /// assigns ROWID 0.
+    static func person(chatRowIDs: [Int64]?) -> String {
+        chats(chatRowIDs ?? []) ?? "chatid:0 "
     }
 
     /// Leaderboard group row. A named group searches by name: split rows
     /// only merge under the same name, so this covers every row, including
     /// ones iMessage creates after the dashboard loaded or a replaced
     /// database. Unnamed groups never merge; their generated label matches
-    /// nothing, so they use the row ID.
+    /// nothing, so they use the row ID. So does a name with a literal `"`,
+    /// which the `in:"…"` parser can't round-trip.
     static func group(_ stat: DashboardStats.GroupStat) -> String? {
-        if let name = stat.chatName { return anyChat(name: name) }
+        if let name = stat.chatName, !name.contains("\"") { return anyChat(name: name) }
         return chats(stat.memberRowIDs)
     }
 

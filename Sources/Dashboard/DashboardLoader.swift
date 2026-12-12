@@ -976,6 +976,20 @@ public enum DashboardLoader {
         return displayName
     }
 
+    /// The person's chats in the Messages database as it is NOW, through a
+    /// fresh read-only connection, so a dashboard connection still holding
+    /// a replaced file can't answer. Nil when the database can't be opened
+    /// or read.
+    static func currentChatRowIDs(
+        for contact: DashboardStats.ContactStat, at url: URL
+    ) async -> [Int64]? {
+        let fresh = await Task.detached(priority: .userInitiated) {
+            try? ChatDatabase(url: url)
+        }.value
+        guard let fresh else { return nil }
+        return try? await chatRowIDs(for: contact, database: fresh)
+    }
+
     /// Preserve the old with: scope (direct and shared chats), using only
     /// the selected person's normalized handles. Read membership on demand,
     /// off the main thread, without scanning any messages.

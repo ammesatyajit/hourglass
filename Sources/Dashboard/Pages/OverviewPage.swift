@@ -95,14 +95,13 @@ struct OverviewPage: View {
             historyUnavailable: aggregateFailed,
             onSearch: {
                 profilePersonKey = nil
-                let fallbackName = contact?.displayName ?? entry.displayName
-                guard let contact, let database = viewModel.database else {
-                    runSearch(SearchQueryBuilder.person(chatRowIDs: [], fallbackName: fallbackName))
+                guard let contact, let url = viewModel.database?.url else {
+                    runSearch(SearchQueryBuilder.person(chatRowIDs: nil))
                     return
                 }
                 Task {
-                    let ids = (try? await DashboardLoader.chatRowIDs(for: contact, database: database)) ?? []
-                    runSearch(SearchQueryBuilder.person(chatRowIDs: ids, fallbackName: fallbackName))
+                    let ids = await DashboardLoader.currentChatRowIDs(for: contact, at: url)
+                    runSearch(SearchQueryBuilder.person(chatRowIDs: ids))
                 }
             },
             onClose: { profilePersonKey = nil }
