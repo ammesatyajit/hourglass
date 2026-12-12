@@ -93,7 +93,7 @@ final class SearchDateBoundsEngineTests: XCTestCase {
         let instr: MessageSearch
         let fts: FTSSearcher
         let indexURL: URL
-        func cleanup() { try? FileManager.default.removeItem(at: indexURL) }
+        func cleanup() { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
     }
 
     /// The local calendar day under test: 2026-04-15 in the CURRENT zone

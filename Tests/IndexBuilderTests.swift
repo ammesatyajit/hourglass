@@ -48,7 +48,7 @@ final class IndexBuilderTests: XCTestCase {
 
     func testIndexStore_createsSchemaOnFirstOpen() throws {
         let url = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: url)
         let version = try store.state(.schemaVersion)
@@ -58,9 +58,34 @@ final class IndexBuilderTests: XCTestCase {
         XCTAssertEqual(try store.indexedRowCount(), 0)
     }
 
+    func testIndexStoreMigratesRollbackJournalAndWritesDuringReadSnapshot() throws {
+        let url = tempIndexURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let legacy = try DatabaseQueue(path: url.path)
+        try legacy.writeWithoutTransaction { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "PRAGMA journal_mode = DELETE"), "delete")
+            try db.execute(sql: """
+                CREATE TABLE index_state (key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO index_state VALUES ('last_indexed_rowid', '42');
+                """)
+        }
+        try legacy.close()
+        let store = try IndexStore(url: url)
+        XCTAssertEqual(try store.lastIndexedROWID(), 42)
+        let reader = try DatabaseQueue(path: url.path)
+        try reader.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "PRAGMA journal_mode"), "wal")
+            let query = "SELECT value FROM index_state WHERE key = 'last_indexed_rowid'"
+            XCTAssertEqual(try String.fetchOne(db, sql: query), "42")
+            try store.setState(.lastIndexedROWID, value: "43")
+            XCTAssertEqual(try String.fetchOne(db, sql: query), "42")
+        }
+        XCTAssertEqual(try store.lastIndexedROWID(), 43)
+    }
+
     func testIndexStore_reopenSurvivesAcrossInstances() throws {
         let url = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         let store1 = try IndexStore(url: url)
         try store1.setState(.lastIndexedROWID, value: "42")
@@ -75,7 +100,7 @@ final class IndexBuilderTests: XCTestCase {
     func testBuildFullIndex_indexesAllRealMessages() throws {
         let chatDBURL = try fixtureURL()
         let indexURL = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: indexURL) }
+        defer { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: indexURL)
         let indexed = try IndexBuilder.buildFullIndex(
@@ -105,7 +130,7 @@ final class IndexBuilderTests: XCTestCase {
     func testBuildFullIndex_isIdempotent() throws {
         let chatDBURL = try fixtureURL()
         let indexURL = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: indexURL) }
+        defer { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: indexURL)
         let n1 = try IndexBuilder.buildFullIndex(chatDBURL: chatDBURL, store: store)
@@ -117,7 +142,7 @@ final class IndexBuilderTests: XCTestCase {
     func testBuildFullIndex_updatesLastROWID() throws {
         let chatDBURL = try fixtureURL()
         let indexURL = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: indexURL) }
+        defer { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: indexURL)
         _ = try IndexBuilder.buildFullIndex(chatDBURL: chatDBURL, store: store)
@@ -135,7 +160,7 @@ final class IndexBuilderTests: XCTestCase {
     func testFreshness_missingBeforeIndexing() throws {
         let chatDBURL = try fixtureURL()
         let indexURL = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: indexURL) }
+        defer { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: indexURL)
         let chatDB = try ChatDatabase(url: chatDBURL)
@@ -145,7 +170,7 @@ final class IndexBuilderTests: XCTestCase {
     func testFreshness_readyAfterFullIndex() throws {
         let chatDBURL = try fixtureURL()
         let indexURL = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: indexURL) }
+        defer { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: indexURL)
         let chatDB = try ChatDatabase(url: chatDBURL)
@@ -156,7 +181,7 @@ final class IndexBuilderTests: XCTestCase {
     func testFreshness_behindAfterArtificialSetback() throws {
         let chatDBURL = try fixtureURL()
         let indexURL = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: indexURL) }
+        defer { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: indexURL)
         let chatDB = try ChatDatabase(url: chatDBURL)
@@ -178,7 +203,7 @@ final class IndexBuilderTests: XCTestCase {
     func testCatchUp_noopWhenAlreadyAtParity() throws {
         let chatDBURL = try fixtureURL()
         let indexURL = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: indexURL) }
+        defer { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: indexURL)
         _ = try IndexBuilder.buildFullIndex(chatDBURL: chatDBURL, store: store)
@@ -189,7 +214,7 @@ final class IndexBuilderTests: XCTestCase {
     func testCatchUp_picksUpFromArtificialSetback() throws {
         let chatDBURL = try fixtureURL()
         let indexURL = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: indexURL) }
+        defer { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
 
         let store = try IndexStore(url: indexURL)
         _ = try IndexBuilder.buildFullIndex(chatDBURL: chatDBURL, store: store)
@@ -212,7 +237,7 @@ final class IndexBuilderTests: XCTestCase {
 
     func testSchemaMismatch_rebuildsCleanly() throws {
         let url = tempIndexURL()
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         // First, open and store a row with the real schema version.
         let store1 = try IndexStore(url: url)

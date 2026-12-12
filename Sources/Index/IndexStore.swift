@@ -420,9 +420,9 @@ public final class IndexStore: @unchecked Sendable {
 
     /// Open the index DB at `url`, creating the parent directory and bootstrapping
     /// the schema if needed. If the on-disk schema version doesn't match
-    /// `schemaVersion` we delete the file and rebuild — Phase 1 has no real
-    /// migrations to write yet, so a forced rebuild is the simpler correct
-    /// answer.
+    /// `schemaVersion` we rebuild the tables in a transaction. Both schema
+    /// resets and full reindexes leave the database and its WAL/SHM files
+    /// together under SQLite's control.
     public init(url: URL = IndexStore.defaultURL) throws {
         self.url = url
 
@@ -441,6 +441,10 @@ public final class IndexStore: @unchecked Sendable {
         // Open (or create) the DB.
         var config = Configuration()
         config.busyMode = .timeout(2.0)
+        // GRDB enables WAL on new and existing rollback-mode stores before
+        // bootstrap. An attached prefix reader can then keep its snapshot
+        // while embedding commits release this queue for interactive search.
+        config.journalMode = .wal
         // Mirror-side provenance signatures (identity / stamp / home sums)
         // hash through the same SQL function the live side uses.
         config.prepareDatabase { db in RowDigest.register(db) }
@@ -460,9 +464,7 @@ public final class IndexStore: @unchecked Sendable {
         } catch {
             // If bootstrap fails (corrupt file, etc.), we leave the failure
             // visible — the caller will see a thrown error and fall back to
-            // INSTR. We don't auto-delete here; the user might have a backup
-            // expectation. The caller (IndexBuilder) handles the
-            // delete-and-retry policy.
+            // INSTR. Leave the database and its sidecars intact.
             throw OpenError.openFailed(url, underlying: error)
         }
     }

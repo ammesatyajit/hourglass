@@ -52,7 +52,7 @@ final class FTSSearcherTests: XCTestCase {
         let instr = MessageSearch(database: chatDB, contacts: contacts)
         let fts = FTSSearcher(store: store, chatDB: chatDB, contacts: contacts)
         let cleanup: () -> Void = {
-            try? FileManager.default.removeItem(at: indexURL)
+            try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent())
         }
         return (chatDB, store, instr, fts, cleanup)
     }

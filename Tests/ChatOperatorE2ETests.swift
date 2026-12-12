@@ -80,7 +80,7 @@ final class ChatOperatorE2ETests: XCTestCase {
             store: store,
             instr: instr,
             fts: fts,
-            cleanup: { try? FileManager.default.removeItem(at: indexURL) }
+            cleanup: { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
         )
     }
 
@@ -311,7 +311,7 @@ final class ChatOperatorE2ETests: XCTestCase {
         let fts = FTSSearcher(store: store, chatDB: chatDB, contacts: contacts)
         return Env(
             chatDB: chatDB, store: store, instr: instr, fts: fts,
-            cleanup: { try? FileManager.default.removeItem(at: indexURL) }
+            cleanup: { try? FileManager.default.removeItem(at: indexURL.deletingLastPathComponent()) }
         )
     }
 
