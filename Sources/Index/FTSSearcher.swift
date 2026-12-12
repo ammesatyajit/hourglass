@@ -600,6 +600,7 @@ public struct FTSSearcher: Sendable {
             // early with rows missing.
             return try fallback.search(
                 phrase: phrase, person: person, dateRange: dateRange,
+                dateLowerNanos: dateLowerNanos, dateUpperNanos: dateUpperNanos,
                 limit: limit, now: now, caseSensitive: caseSensitive,
                 order: order, after: cursor, inSnapshot: inSnapshot
             )

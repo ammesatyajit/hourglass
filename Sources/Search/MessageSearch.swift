@@ -276,7 +276,8 @@ public struct MessageSearch: Sendable {
         // While the mirror builds, drive simple limited searches from
         // message.date. SQLite may otherwise start with every chat join
         // and sort the entire history before applying LIMIT.
-        let join = limit != nil && chatSQL.isEmpty && withSQL.isEmpty && fromSQL.isEmpty && toSQL.isEmpty
+        let join = limit != nil && chatSQL.isEmpty && chatIDSQL.isEmpty
+            && withSQL.isEmpty && fromSQL.isEmpty && toSQL.isEmpty
             ? "CROSS JOIN" : "JOIN"
         let sql = """
             SELECT
