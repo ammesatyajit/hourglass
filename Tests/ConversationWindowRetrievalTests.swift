@@ -4982,4 +4982,58 @@ final class ConversationWindowRetrievalTests: XCTestCase {
             "the window drops WHOLE — the sibling may not serve either"
         )
     }
+
+    func testQuietCacheInvalidatesForWALChangesAndRelaunch() throws {
+        let (directory, url) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try makeSourceChatDB(at: url)
+        try enableWAL(source)
+        let index = directory.appending(path: "index.sqlite")
+        try insertSourceChat(source, chatID: 1, displayName: "Group 1")
+        try insertSourceChat(source, chatID: 2, displayName: "Group 2")
+        for id in 1...6 {
+            try appendSourceRow(
+                source, rowID: Int64(id), chatID: id < 5 ? 1 : 2,
+                body: "meadow", minuteOffset: id, isFromMe: false, handleID: 1
+            )
+        }
+        do {
+            let store = try IndexStore(url: index)
+            XCTAssertEqual(try IndexBuilder.buildFullIndex(chatDBURL: url, store: store), 6)
+            XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: url, store: store), 0)
+            let search = FTSSearcher(store: store, chatDB: try ChatDatabase(url: url), contacts: emptyContacts)
+            XCTAssertEqual(try search.search(phrase: "meadow").count, 6)
+            try editMessageBody(source, rowID: 2, text: "orchard", stamp: 710_000_000_000_000_000)
+            XCTAssertEqual(try search.search(phrase: "orchard").map { $0.message.id }, [2])
+            _ = try IndexBuilder.catchUp(chatDBURL: url, store: store)
+            try source.write { db in
+                try db.execute(sql: """
+                    UPDATE message SET text = NULL, attributedBody = NULL,
+                        date_retracted = 711000000000000000 WHERE ROWID = 2
+                    """)
+            }
+            XCTAssertTrue(try search.search(phrase: "orchard").isEmpty)
+            _ = try IndexBuilder.catchUp(chatDBURL: url, store: store)
+            XCTAssertEqual(try store.dbQueue.read { db in
+                try String.fetchOne(db, sql: "SELECT body FROM messages_fts WHERE rowid = 2")
+            }, "")
+            try source.write { db in
+                try db.execute(sql: """
+                    DELETE FROM message WHERE ROWID IN (1, 2, 3, 4);
+                    DELETE FROM chat_message_join WHERE chat_id = 1;
+                    DELETE FROM chat WHERE ROWID = 1;
+                    """)
+            }
+            _ = try IndexBuilder.catchUp(chatDBURL: url, store: store)
+            XCTAssertEqual(try store.indexedRowCount(), 2)
+            XCTAssertEqual(try store.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM conversation_window WHERE chat_id = 1")
+            }, 0)
+        }
+        let reopened = try IndexStore(url: index)
+        let db = try ChatDatabase(url: url)
+        XCTAssertEqual(try reopened.freshness(against: db), .ready)
+        let search = FTSSearcher(store: reopened, chatDB: db, contacts: emptyContacts)
+        XCTAssertEqual(try search.search(phrase: "meadow").map { $0.message.id }, [6, 5])
+    }
 }

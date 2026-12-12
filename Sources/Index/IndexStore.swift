@@ -157,13 +157,105 @@ public final class IndexStore: @unchecked Sendable {
     /// sync loop, the search path, and hybrid retrieval.
     private let verificationLock = NSLock()
     private var verificationCache: VerificationSnapshot?
+    private var fullBuildCount = 0
+
+    func beginFullBuild() {
+        verificationLock.lock()
+        fullBuildCount += 1
+        verificationLock.unlock()
+    }
+
+    func endFullBuild() {
+        verificationLock.lock()
+        fullBuildCount -= 1
+        verificationLock.unlock()
+    }
+
+    private var building: Bool {
+        verificationLock.lock()
+        defer { verificationLock.unlock() }
+        return fullBuildCount > 0
+    }
 
     /// Cached verdict of `attachedEditStampCurrent` — the live MAX stamp is
     /// a full `message` scan, far too slow per keystroke. `data_version` on
     /// the serving connection changes whenever ANOTHER connection commits
     /// to chat.db, so within one (data_version, stamped-watermark) pair the
     /// scan's answer cannot change. Guarded by `verificationLock`.
+    private weak var editStampConnection: Database?
     private var editStampGateCache: (dataVersion: Int64, stamped: Int64, verdict: Bool)?
+
+    // Never retain a private reader between ticks. A restore can replace
+    // SQLite's WAL sidecars, and a retained reader keeps the old shm alive.
+    // Include both the database and its WAL: a commit may change only one.
+    struct SyncFiles: Equatable {
+        struct Stamp: Equatable {
+            let device: dev_t
+            let inode: ino_t
+            let size: off_t
+            let seconds: Int
+            let nanos: Int
+
+            init?(_ path: String) {
+                var info = stat()
+                guard stat(path, &info) == 0 else { return nil }
+                device = info.st_dev
+                inode = info.st_ino
+                size = info.st_size
+                seconds = info.st_mtimespec.tv_sec
+                nanos = info.st_mtimespec.tv_nsec
+            }
+        }
+        let main: Stamp
+        let wal: Stamp?
+
+        init?(_ source: URL) {
+            let url = source.resolvingSymlinksInPath()
+            guard let main = Stamp(url.path) else { return nil }
+            self.main = main
+            wal = Stamp(url.path + "-wal")
+            if wal == nil && errno != ENOENT { return nil }
+        }
+    }
+
+    private struct SyncSnapshot {
+        let files: SyncFiles
+        let state: [Row]
+        let mirrorVersion: Int64
+    }
+    private var syncSnapshot: SyncSnapshot?
+
+    // Embedding backfill updates conversation_window continually. Only
+    // checkpoint/provenance changes and repair work invalidate a quiet tick.
+    private static func syncState(_ db: Database) throws -> [Row]? {
+        guard try Int.fetchOne(db, sql: "SELECT 1 FROM pending_window_repair LIMIT 1") == nil,
+              try Int.fetchOne(db, sql: "SELECT 1 FROM edit_stamp_orphans LIMIT 1") == nil
+        else { return nil }
+        return try Row.fetchAll(db, sql: "SELECT key, value FROM index_state ORDER BY key")
+    }
+
+    func rememberSync(files: SyncFiles?, url: URL) {
+        guard let files, SyncFiles(url) == files,
+              let snapshot = try? dbQueue.read({ db -> SyncSnapshot? in
+                  guard let version = try Int64.fetchOne(db, sql: "PRAGMA data_version"),
+                        let state = try Self.syncState(db) else { return nil }
+                  return SyncSnapshot(files: files, state: state, mirrorVersion: version)
+              }) else { return }
+        verificationLock.lock()
+        syncSnapshot = snapshot
+        verificationLock.unlock()
+    }
+
+    func unchangedSinceSync(files: SyncFiles?) -> Bool {
+        verificationLock.lock()
+        let cached = syncSnapshot
+        verificationLock.unlock()
+        guard let cached, cached.files == files else { return false }
+        return (try? dbQueue.read { db in
+            try Int64.fetchOne(db, sql: "PRAGMA data_version") == cached.mirrorVersion
+                && Self.syncState(db) == cached.state
+        }) == true
+    }
 
     /// In-memory shadow of `StateKey.rebuildRequested`. The disk flag can
     /// fail to write (mirror lock held by a builder batch at exactly the
@@ -650,6 +742,8 @@ extension IndexStore {
     /// `verifySourceIdentity` — cached, so the per-query cost here stays
     /// two PK lookups plus a lock in the steady state.
     public func freshness(against chatDB: ChatDatabase) throws -> Freshness {
+        // Bypass the mirror queue completely while the full build owns it.
+        if building { return .missing }
         let last = try lastIndexedROWID()
         if last == 0 { return .missing }
         // A pending rebuild request means the mirror's provenance is
@@ -997,6 +1091,7 @@ extension IndexStore {
     public func invalidateSourceVerification() {
         verificationLock.lock()
         verificationCache = nil
+        syncSnapshot = nil
         editStampGateCache = nil
         verificationLock.unlock()
     }
@@ -1022,7 +1117,7 @@ extension IndexStore {
             .flatMap(Int64.init) ?? 0
         let dataVersion = try Int64.fetchOne(db, sql: "PRAGMA data_version") ?? -1
         verificationLock.lock()
-        if let cached = editStampGateCache,
+        if editStampConnection === db, let cached = editStampGateCache,
            cached.dataVersion == dataVersion, cached.stamped == stamped {
             verificationLock.unlock()
             return cached.verdict
@@ -1033,6 +1128,7 @@ extension IndexStore {
             """) ?? 0
         let verdict = liveMax <= stamped
         verificationLock.lock()
+        editStampConnection = db
         editStampGateCache = (dataVersion, stamped, verdict)
         verificationLock.unlock()
         return verdict

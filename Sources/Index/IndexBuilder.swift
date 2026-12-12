@@ -163,9 +163,56 @@ public enum IndexBuilder {
         modulus: RowDigest.modulus2
     )
 
+    // An append changes data_version, but generally leaves every existing
+    // message alone. Compare the prefix exactly in SQLite instead of hashing
+    // all its GUIDs, stamps and homes repeatedly across the Swift bridge.
+    // Equal counts + a matching mirror row for every source PK prove equality.
+    // NULL dates, multiple distinct homes and any mismatch take the general
+    // reconciliation path. Release the attached reader BEFORE writing batches.
+    private static func unchangedPrefix(
+        _ source: DatabaseQueue, store: IndexStore, last: Int64, stamp: String
+    ) throws -> (version: Int64, marks: SourceWatermarks)? {
+        guard last > 0,
+              let count = store.stampedInt64(.sourceRowCount),
+              let sum = store.stampedInt64(.sourceRowIDSum),
+              let digest = store.stampedInt64(.sourceRowIDSqSum),
+              let digest2 = store.stampedInt64(.sourceRowIDSq2Sum),
+              let edit = store.stampedInt64(.lastEditIngestStamp)
+        else { return nil }
+        return try source.writeWithoutTransaction { db in
+            try db.execute(sql: "ATTACH DATABASE ? AS idx", arguments: [store.url.path])
+            defer { try? db.execute(sql: "DETACH DATABASE idx") }
+            var version: Int64?
+            try db.inTransaction(.deferred) {
+                guard try Int64.fetchOne(db, sql: "SELECT COUNT(*) FROM idx.message_meta") == count,
+                      try Int.fetchOne(db, sql: "SELECT 1 FROM idx.edit_stamp_orphans LIMIT 1") == nil,
+                      try Int64.fetchOne(db, sql: "SELECT COUNT(*) FROM message WHERE ROWID <= ?", arguments: [last]) == count,
+                      try Int.fetchOne(db, sql: """
+                          SELECT 1 FROM message m
+                          LEFT JOIN idx.message_meta x ON x.rowid = m.ROWID
+                          LEFT JOIN chat_message_join c ON c.message_id = m.ROWID
+                          WHERE m.ROWID <= ? AND (
+                              x.rowid IS NULL OR x.guid IS NOT m.guid OR x.date IS NOT m.date
+                              OR x.edit_stamp IS NOT \(stamp) OR x.chat_id IS NOT c.chat_id
+                          ) LIMIT 1
+                          """, arguments: [last]) == nil
+                else { return .commit }
+                version = try Int64.fetchOne(db, sql: "PRAGMA main.data_version")
+                return .commit
+            }
+            guard let version else { return nil }
+            return (version, SourceWatermarks(
+                rowSequence: nil, rowCount: count, maxEditStamp: edit,
+                rowIDSum: sum, rowIDSqSum: digest, rowIDSq2Sum: digest2
+            ))
+        }
+    }
+
     static func sourceWatermarks(
         _ db: Database,
-        editColumns: (edited: Bool, retracted: Bool)
+        editColumns: (edited: Bool, retracted: Bool),
+        prefix: SourceWatermarks? = nil,
+        through last: Int64 = 0
     ) throws -> SourceWatermarks {
         let hasSeqTable = try Int.fetchOne(db, sql: """
             SELECT COUNT(*) FROM sqlite_master
@@ -189,15 +236,16 @@ public enum IndexBuilder {
                    COALESCE(SUM(CASE WHEN date IS NOT NULL THEN ROWID END), 0) AS ids,
                    COALESCE(SUM(CASE WHEN date IS NOT NULL THEN \(rowIdentityDigestExpr) END), 0) AS idsq,
                    COALESCE(SUM(CASE WHEN date IS NOT NULL THEN \(rowIdentityDigestExpr2) END), 0) AS idsq2
-            FROM message
+            FROM message \(prefix == nil ? "" : "WHERE ROWID > \(last)")
             """)
         let count = (row?["n"] as Int64?) ?? 0
         let maxStamp = max((row?["e"] as Int64?) ?? 0, (row?["r"] as Int64?) ?? 0)
         return SourceWatermarks(
-            rowSequence: seq, rowCount: count, maxEditStamp: maxStamp,
-            rowIDSum: (row?["ids"] as Int64?) ?? 0,
-            rowIDSqSum: (row?["idsq"] as Int64?) ?? 0,
-            rowIDSq2Sum: (row?["idsq2"] as Int64?) ?? 0
+            rowSequence: seq, rowCount: count + (prefix?.rowCount ?? 0),
+            maxEditStamp: max(maxStamp, prefix?.maxEditStamp ?? 0),
+            rowIDSum: ((row?["ids"] as Int64?) ?? 0) + (prefix?.rowIDSum ?? 0),
+            rowIDSqSum: ((row?["idsq"] as Int64?) ?? 0) + (prefix?.rowIDSqSum ?? 0),
+            rowIDSq2Sum: ((row?["idsq2"] as Int64?) ?? 0) + (prefix?.rowIDSq2Sum ?? 0)
         )
     }
 
@@ -211,15 +259,17 @@ public enum IndexBuilder {
         store: IndexStore,
         advanceEditIngest: Bool
     ) throws {
-        if let seq = watermarks.rowSequence {
-            try store.setState(.sourceRowSequence, value: "\(seq)")
-        }
-        try store.setState(.sourceRowCount, value: "\(watermarks.rowCount)")
-        try store.setState(.sourceRowIDSum, value: "\(watermarks.rowIDSum)")
-        try store.setState(.sourceRowIDSqSum, value: "\(watermarks.rowIDSqSum)")
-        try store.setState(.sourceRowIDSq2Sum, value: "\(watermarks.rowIDSq2Sum)")
-        if advanceEditIngest {
-            try store.setState(.lastEditIngestStamp, value: "\(watermarks.maxEditStamp)")
+        try store.dbQueue.write { db in
+            if let seq = watermarks.rowSequence {
+                try IndexStore.setState(db: db, key: .sourceRowSequence, value: "\(seq)")
+            }
+            try IndexStore.setState(db: db, key: .sourceRowCount, value: "\(watermarks.rowCount)")
+            try IndexStore.setState(db: db, key: .sourceRowIDSum, value: "\(watermarks.rowIDSum)")
+            try IndexStore.setState(db: db, key: .sourceRowIDSqSum, value: "\(watermarks.rowIDSqSum)")
+            try IndexStore.setState(db: db, key: .sourceRowIDSq2Sum, value: "\(watermarks.rowIDSq2Sum)")
+            if advanceEditIngest {
+                try IndexStore.setState(db: db, key: .lastEditIngestStamp, value: "\(watermarks.maxEditStamp)")
+            }
         }
     }
 
@@ -234,6 +284,8 @@ public enum IndexBuilder {
         store: IndexStore,
         progress: (@Sendable (IndexProgress) -> Void)? = nil
     ) throws -> Int64 {
+        store.beginFullBuild()
+        defer { store.endFullBuild() }
         // Wipe and recreate so we get a clean ROWID match between source and
         // mirror. Use DELETE instead of DROP to keep schema/state.
         try store.dbQueue.write { db in
@@ -265,6 +317,7 @@ public enum IndexBuilder {
         // when the end-of-build stat agrees — a file renamed over the path
         // mid-build must not get the replacement's identity recorded
         // against the old file's rows (Codex round 7).
+        let files = IndexStore.SyncFiles(chatDBURL)
         let identityAtStart = Self.sourceFileIdentity(of: chatDBURL)
         let counterAtStart = Self.sourceChangeCounter(of: chatDBURL)
 
@@ -424,6 +477,7 @@ public enum IndexBuilder {
         // Mirror now describes the source we just read; drop any verdict
         // cached mid-build so the next check verifies the finished state.
         store.invalidateSourceVerification()
+        store.rememberSync(files: files, url: chatDBURL)
         return indexed
     }
 
@@ -441,6 +495,10 @@ public enum IndexBuilder {
         progress: (@Sendable (IndexProgress) -> Void)? = nil,
         allowProvenanceRetry: Bool = true
     ) throws -> Int64 {
+        let files = IndexStore.SyncFiles(chatDBURL)
+        let identityAtStart = sourceFileIdentity(of: chatDBURL)
+        if store.unchangedSinceSync(files: files),
+           !store.isRebuildRequested() { return 0 }
         let last = try store.lastIndexedROWID()
 
         // A checkpoint-zero store that nonetheless CONTAINS rows is a
@@ -484,7 +542,6 @@ public enum IndexBuilder {
         // interior same-GUID body swap sampling provably cannot see —
         // rebuilds from scratch. Until one or the other happens, serving
         // refuses the mirror (freshness/attached gates check the stamps).
-        let identityAtStart = sourceFileIdentity(of: chatDBURL)
         let counterAtStart = sourceChangeCounter(of: chatDBURL)
         if let current = identityAtStart {
             let stamped = try store.state(.sourceFileIdentity)
@@ -569,6 +626,7 @@ public enum IndexBuilder {
         // sync tick — a few point lookups — keeps the mid-run replacement
         // window bounded by the sync cadence while query-time checks stay
         // on the cached verdict.
+        let checked = try? unchangedPrefix(src, store: store, last: last, stamp: stampExpr)
         try src.read { srcDB in
             liveMax = try Int64.fetchOne(
                 srcDB, sql: "SELECT MAX(ROWID) FROM message"
@@ -580,7 +638,13 @@ public enum IndexBuilder {
             // but the AUTOINCREMENT sequence can only grow, the row count
             // cannot grow while the sequence stands still, and edit stamps
             // never rewind (Codex round 8).
-            let watermarks = try sourceWatermarks(srcDB, editColumns: editCols)
+            // Same connection, now inside the ingest snapshot. A concurrent
+            // commit between reads invalidates the prefix proof.
+            let version = try Int64.fetchOne(srcDB, sql: "PRAGMA main.data_version")
+            let prefix = checked?.version == version ? checked?.marks : nil
+            let watermarks = try sourceWatermarks(
+                srcDB, editColumns: editCols, prefix: prefix, through: last
+            )
             snapshotWatermarks = watermarks
             let stampedEdit = store.stampedInt64(.lastEditIngestStamp) ?? 0
             if last > 0 {
@@ -639,7 +703,9 @@ public enum IndexBuilder {
                 let stampedIDSq = store.stampedInt64(.sourceRowIDSqSum)
                 let stampedIDSq2 = store.stampedInt64(.sourceRowIDSq2Sum)
                 var needIdentityMerge = false
-                if let stampedIDSum, let stampedIDSq, let stampedIDSq2 {
+                if prefix != nil {
+                    needIdentityMerge = false
+                } else if let stampedIDSum, let stampedIDSq, let stampedIDSq2 {
                     let below = try Row.fetchOne(srcDB, sql: """
                         SELECT COALESCE(SUM(ROWID), 0) AS s,
                                COALESCE(SUM(\(rowIdentityDigestExpr)), 0) AS q,
@@ -752,7 +818,7 @@ public enum IndexBuilder {
             // the mirror's per-row stamps, and when they disagree re-ingest
             // every mismatched row — stamps that advanced, stamps the
             // mirror never saw, AND stamps that vanished live.
-            if editCols.edited || editCols.retracted {
+            if prefix == nil && (editCols.edited || editCols.retracted) {
                 let windowsSteady = (try store.lastWindowedROWID()) >= last
                 // Signature terms hash each stamp TOGETHER WITH its row's
                 // identity (`hg_digest(guid#rowid:stamp)` under two coprime
@@ -988,7 +1054,7 @@ public enum IndexBuilder {
             // way ingest does (MAX chat per message), hash `guid#rowid@chat`
             // under two moduli, and on mismatch re-ingest exactly the moved
             // rows with durable repair obligations for BOTH chats.
-            if last > 0 {
+            if last > 0 && prefix == nil {
                 let homeTerm1 = RowDigest.term(
                     RowDigest.homeInput(guid: "guid", rowid: "rowid", chat: "home"),
                     modulus: RowDigest.modulus1
@@ -1278,16 +1344,6 @@ public enum IndexBuilder {
             )
         }
 
-        if liveMax <= last {
-            // A process can terminate after message FTS commits but before
-            // the window checkpoint advances — and a store written by an
-            // older window algorithm stays damaged even at full checkpoint
-            // parity, because no new rowid ever reaches the incremental
-            // rebuild. The window catch-up repairs both states instead of
-            // leaving hybrid retrieval degraded forever.
-            try catchUpWindows(store: store, indexedThrough: last)
-            return 0   // Nothing new.
-        }
         // The window phase resumes from the windows' own checkpoint rather
         // than from `last`: a prior pass can commit message-FTS batches and
         // then die before its window phase finishes, leaving rows between
@@ -1297,6 +1353,9 @@ public enum IndexBuilder {
         // (Codex audit P1 #4). In the healthy steady state the checkpoints
         // agree and this is the ordinary tail update over just the new rows.
         try catchUpWindows(store: store, indexedThrough: maxROWIDSeen)
+        if editIngestAdvanced {
+            store.rememberSync(files: files, url: chatDBURL)
+        }
         return indexed
     }
 
