@@ -296,6 +296,14 @@ public enum IndexBuilder {
     ) throws -> Int64 {
         store.beginFullBuild()
         defer { store.endFullBuild() }
+        // A menu-bar app with no visible window gets App Napped to the lowest
+        // scheduling band, where a large rebuild stalls for long stretches.
+        // Idle system sleep stays allowed.
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep,
+            reason: "Rebuilding the message search index"
+        )
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         // Wipe and recreate so we get a clean ROWID match between source and
         // mirror. Use DELETE instead of DROP to keep schema/state.
         try store.dbQueue.write { db in
