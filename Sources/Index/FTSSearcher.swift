@@ -649,17 +649,9 @@ public struct FTSSearcher: Sendable {
 
     // MARK: - SQL aggregate count (Perf Pass C, Codex #4 step ②)
 
-    /// Count matching messages against the FTS5 mirror with a true SQL
-    /// `COUNT(*)` — without materializing or body-decoding any rows.
-    ///
-    /// Same parity contract as `MessageSearch.aggregateCount`: a `COUNT(*)` is
-    /// only byte-for-byte equal to `search(...).count` when NO Swift-side body
-    /// refinement runs — i.e. the parsed phrase AST is empty (filter-only query)
-    /// and no `person` filter is supplied. In that case the FTS query omits the
-    /// MATCH entirely (`matchSQL = "1"`) and every metadata row becomes a Result,
-    /// so the count is exact. Returns `nil` (= "fall back to materialized
-    /// search") otherwise, including the regex / short-term cases the search
-    /// path delegates to INSTR anyway.
+    /// Count distinct messages after chat filtering. One message can be
+    /// linked to multiple chats. Return nil when body or person refinement
+    /// must run in Swift before deduplicating message IDs.
     public func aggregateCount(
         phrase: String,
         person: Contact? = nil,
@@ -689,8 +681,7 @@ public struct FTSSearcher: Sendable {
         }
 
         // Same filter clauses + arg order as `search()` (the filter-only path,
-        // where `matchSQL` is "1" and the FROM is meta-only). COUNT(*) over the
-        // identical predicate.
+        // where no MATCH clause is needed).
         let (chatSQL, chatArgs) = MessageSearch.chatClause(parsed.chatFilters, contacts: contacts)
         let (chatIDSQL, chatIDArgs) = MessageSearch.chatRowIDClause(parsed.chatRowIDFilters)
         let (fromSQL, fromArgs) = MessageSearch.fromClause(parsed.fromFilters, contacts: contacts)
@@ -713,7 +704,7 @@ public struct FTSSearcher: Sendable {
         // include mirror rows that no longer describe the source row at
         // their ROWID.
         let sql = """
-            SELECT COUNT(*) AS c
+            SELECT COUNT(DISTINCT m.ROWID) AS c
             FROM idx.message_meta meta
             JOIN chat_message_join cmj ON cmj.message_id = meta.rowid
             JOIN chat ch ON ch.ROWID = cmj.chat_id

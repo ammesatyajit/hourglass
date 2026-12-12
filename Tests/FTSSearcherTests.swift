@@ -17,6 +17,7 @@
 //
 
 import Foundation
+import GRDB
 import XCTest
 @testable import Hourglass
 
@@ -63,6 +64,41 @@ final class FTSSearcherTests: XCTestCase {
     }
 
     // MARK: - Parity tests
+
+    func testAskCountsEachMessageOnceAcrossChatJoins() async throws {
+        let indexURL = tempIndexURL()
+        let directory = indexURL.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("chat.db")
+        try FileManager.default.copyItem(at: fixtureURL(), to: source)
+        let writer = try DatabaseQueue(path: source.path)
+        try await writer.write { db in
+            try db.execute(sql: """
+                UPDATE message SET text = 'splitfixture' WHERE ROWID = 120;
+                INSERT INTO chat_message_join (chat_id, message_id, message_date)
+                SELECT 4, message_id, message_date FROM chat_message_join WHERE message_id = 120;
+                """)
+        }
+        try writer.close()
+        let db = try ChatDatabase(url: source)
+        let contacts = ResolvedContacts(byHandle: [:], allContacts: [])
+        let live = MessageSearch(database: db, contacts: contacts)
+        let store = try IndexStore(url: indexURL)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: source, store: store)
+        let fts = FTSSearcher(store: store, chatDB: db, contacts: contacts)
+        let query = "from:me chatid:2,4"
+        XCTAssertEqual(try live.aggregateCount(phrase: query), 5)
+        XCTAssertEqual(try fts.aggregateCount(phrase: query), 5)
+        for tools in [
+            MessageSearchTools(instr: live, fts: nil, indexStore: nil, chatDB: db),
+            MessageSearchTools(instr: live, fts: fts, indexStore: store, chatDB: db),
+        ] {
+            let count = try await tools.countMatching(query: query + " splitfixture", in: nil)
+            XCTAssertEqual(count, 1)
+            let single = try await tools.countMatching(query: "chatid:2 splitfixture", in: nil)
+            XCTAssertEqual(single, 1, "Filter chat membership before deduplicating")
+        }
+    }
 
     func testParity_cactus() throws {
         let env = try makeEnvironment()

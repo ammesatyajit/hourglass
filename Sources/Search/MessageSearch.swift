@@ -571,30 +571,9 @@ public struct MessageSearch: Sendable {
 
     // MARK: - SQL aggregate count (Perf Pass C, Codex #4 step ②)
 
-    /// Count matching messages with a true SQL `COUNT(*)` — WITHOUT
-    /// materializing (and body-decoding) every matching row, which is what
-    /// `search(...).count` does.
-    ///
-    /// **Parity contract — why this returns `Int?`:** `search()` runs a
-    /// Swift-side refinement (`PhraseQuery.matches(body:)` on the decoded body,
-    /// plus the `person` participant filter) AFTER the SQL pre-filter, so a raw
-    /// `COUNT(*)` over the SQL WHERE clause is in general an OVER-count (the SQL
-    /// phrase pre-filter is a deliberate superset, refined in Swift). The ONLY
-    /// case where `COUNT(*)` is byte-for-byte equal to `search(...).count` is
-    /// when there is **no Swift refinement at all** — i.e. the parsed phrase AST
-    /// is empty (a filter-only query like `from:me type:image last:30d`) AND no
-    /// `person` filter is supplied. In that case every SQL row becomes a Result
-    /// (the `if !phraseAST.isEmpty` guard in `search` is skipped) and the
-    /// reactions/type post-processing only rewrites rows, never adds/removes
-    /// them — so the cardinality is identical.
-    ///
-    /// Returns `nil` when the query is NOT safely aggregable (non-empty phrase
-    /// AST, a `person` filter, or invalid regex). Callers MUST fall back to
-    /// `search(...).count` in that case to preserve exact behavior.
-    ///
-    /// The WHERE clause is built from the SAME clause helpers `search()` uses,
-    /// so the predicate is identical — only the projection (`COUNT(*)` vs the
-    /// row SELECT) and the absence of `ORDER BY`/`LIMIT` differ.
+    /// Count distinct messages after chat filtering. One message can be
+    /// linked to multiple chats. Return nil when body or person refinement
+    /// must run in Swift before deduplicating message IDs.
     func aggregateCount(
         phrase: String,
         person: Contact? = nil,
@@ -641,7 +620,7 @@ public struct MessageSearch: Sendable {
         let typeSQL = Self.typeClause(parsed.typeFilters)
 
         let sql = """
-            SELECT COUNT(*) AS c
+            SELECT COUNT(DISTINCT m.ROWID) AS c
             FROM message m
             JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
             JOIN chat ch ON ch.ROWID = cmj.chat_id

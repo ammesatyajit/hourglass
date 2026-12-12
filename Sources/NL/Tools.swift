@@ -601,7 +601,8 @@ public extension NLAgentTools {
         DashboardStats.OverviewCounters(total: 0, sent: 0, received: 0, chats: 0, oldest: nil, newest: nil)
     }
     func countMatching(query: String, in dateRange: ClosedRange<Date>?) async throws -> Int {
-        try await search(query: query, dateRange: dateRange, limit: nil).count
+        let results = try await search(query: query, dateRange: dateRange, limit: nil)
+        return Set(results.lazy.map { $0.message.id }).count
     }
     func firstMatching(query: String, in dateRange: ClosedRange<Date>?) async throws -> MessageSearch.Result? {
         try await search(query: query, dateRange: dateRange, limit: nil).last
@@ -1024,16 +1025,8 @@ public struct MessageSearchTools: NLAgentTools {
         lowerNanos: Int64?,
         upperNanos: Int64?
     ) async throws -> Int {
-        // Perf Pass C (Codex #4 step ②): push a true SQL/FTS `COUNT(*)` down
-        // when the query is a FILTER-ONLY shape (no free-text needle), so we
-        // don't materialize and body-decode every matching row just to count
-        // it. The engine's `aggregateCount` returns `nil` when the query needs
-        // the Swift-side body refinement (any free-text needle, a person
-        // filter, regex) — in which case we MUST fall back to the materialized
-        // search to keep the count byte-for-byte identical to the old behavior.
-        //
-        // Route through the SAME engine `search()` would pick (FTS when fresh,
-        // INSTR otherwise) so the count agrees with what a real search returns.
+        // Filter-only queries count distinct message IDs in SQL. If the
+        // body needs Swift refinement, deduplicate after that final filter.
         if shouldUseFTS(), let fts {
             if let n = try fts.aggregateCount(
                 phrase: query, dateRange: dateRange,
@@ -1053,7 +1046,7 @@ public struct MessageSearchTools: NLAgentTools {
             query: query, dateRange: dateRange,
             dateLowerNanos: lowerNanos, dateUpperNanos: upperNanos,
             limit: nil, order: .descending)
-        return results.count
+        return Set(results.lazy.map { $0.message.id }).count
     }
 
     public func firstMatching(
