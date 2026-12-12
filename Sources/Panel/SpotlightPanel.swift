@@ -39,6 +39,7 @@ struct SpotlightPanel: View {
     /// Cached NL view model. Built on first toggle into `ask` mode
     /// (lazy — see `nlSearchViewModelProvider`).
     @State private var nlViewModel: NLSearchViewModel?
+    @State private var askSourceUnavailable = false
 
     /// Example queries that crossfade through the placeholder slot while
     /// the search field is empty and unfocused. Each example demonstrates
@@ -99,6 +100,7 @@ struct SpotlightPanel: View {
         // mode than to flash an unusable Ask surface.
         if next == .ask {
             guard await viewModel.reopenIfDisplaced() != .unavailable else { return }
+            askSourceUnavailable = false
             nlViewModel = nlSearchViewModelProvider()
             guard nlViewModel != nil else { return }
         }
@@ -128,8 +130,16 @@ struct SpotlightPanel: View {
         // submitting to an agent whose tools read the dead handle. Same
         // instance comes back when nothing changed; when it did change,
         // carry the typed query over to the replacement VM.
-        guard await viewModel.reopenIfDisplaced() != .unavailable,
-              let current = nlSearchViewModelProvider() else { return }
+        askSourceUnavailable = await viewModel.reopenIfDisplaced() == .unavailable
+        if askSourceUnavailable {
+            if let nl = nlViewModel {
+                let question = nl.query
+                nl.clear()
+                nl.query = question
+            }
+            return
+        }
+        guard let current = nlSearchViewModelProvider() else { return }
         if current !== nlViewModel {
             current.query = nlViewModel?.query ?? current.query
             nlViewModel = current
@@ -662,7 +672,10 @@ struct SpotlightPanel: View {
         if let nl = nlViewModel {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: Space.md) {
-                    if let reason = nl.runtimeNotReadyReason {
+                    if askSourceUnavailable {
+                        Text("Messages is unavailable. Try submitting your question again later.")
+                            .foregroundStyle(.secondary)
+                    } else if let reason = nl.runtimeNotReadyReason {
                         askNotReadyState(reason: reason)
                     } else if let result = nl.result {
                         askAnswerView(result: result, nl: nl)

@@ -806,7 +806,7 @@ public final class SearchViewModel {
         // and the ROWID dedupe below would splice two databases into one
         // list. Restart the query from page one on the fresh handle.
         let status = await reopenIfDisplaced()
-        guard status != .unavailable else { return }
+        guard status != .unavailable, status != .superseded else { return }
         if status == .reopened {
             // The restart after a mid-list file replacement is the view
             // model's own, not a user decision — and a replacement is FIRST
@@ -1154,11 +1154,8 @@ public final class SearchViewModel {
     /// pins every query onto the INSTR fallback). Cheap when nothing
     /// changed: one stat.
     ///
-    /// Outcome of a displacement check — the three states need DIFFERENT
-    /// caller behavior (Codex round 3): `.current` keeps caches, `.reopened`
-    /// invalidates them, `.unavailable` (file gone, reopen impossible) must
-    /// not be mistaken for "unchanged" — the NL getters refuse their cached
-    /// agent rather than serve a handle whose file no longer exists.
+    /// Keyword work belongs to a specific search generation. Ask can
+    /// resolve the current agent even when a newer keyword search took over.
     public enum ReopenOutcome: Sendable {
         /// The open handle still matches the file on disk (or there is no
         /// handle to check). Nothing changed.
@@ -1167,6 +1164,8 @@ public final class SearchViewModel {
         case reopened
         /// Keep the handle only for retrying the open. Its results are stale.
         case unavailable
+        /// A newer search or handle took ownership of the check.
+        case superseded
     }
 
     /// Callers caching engine references (the NL agent's tools) must
@@ -1183,7 +1182,7 @@ public final class SearchViewModel {
             store?.requestRebuild()
             return (true, fresh)
         }.value
-        guard database === current, generation == searchGeneration else { return .unavailable }
+        guard database === current, generation == searchGeneration else { return .superseded }
         guard outcome.displaced else { return .current }
 
         nlBarLogger.notice("reopenIfDisplaced: chat.db replaced on disk — reopening handle + engines")
@@ -1594,7 +1593,8 @@ public final class SearchViewModel {
         // at this line — binding first would run the whole search
         // (including the INSTR fallback) against the dead handle.
         searchGeneration += 1
-        guard await reopenIfDisplaced() != .unavailable else { return }
+        let status = await reopenIfDisplaced()
+        guard status != .unavailable, status != .superseded else { return }
         guard let instrEngine else { return }
         let myGen = searchGeneration
 
