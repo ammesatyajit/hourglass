@@ -4983,6 +4983,55 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         )
     }
 
+    private func hasMatchingPrefix(_ source: DatabaseQueue, store: IndexStore) throws -> Bool {
+        try IndexBuilder.unchangedPrefix(
+            source, store: store, last: store.lastIndexedROWID(),
+            stamp: IndexBuilder.editStampExpr(IndexBuilder.sourceEditColumns(source))
+        ) != nil
+    }
+
+    func testPrefixUsesMaximumHomeAndRejectsARealMove() throws {
+        let (directory, url) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try makeSourceChatDB(at: url)
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        try appendSourceRow(source, rowID: 1, chatID: 2, body: "alpha",
+                            minuteOffset: 1, isFromMe: false, handleID: 1)
+        try source.write { try $0.execute(sql: "INSERT INTO chat_message_join VALUES (1, 1)") }
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+        try appendSourceRow(source, rowID: 2, chatID: 1, body: "beta",
+                            minuteOffset: 2, isFromMe: false, handleID: 1)
+        XCTAssertTrue(try hasMatchingPrefix(source, store: store))
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: url, store: store), 1)
+        try source.write { try $0.execute(sql: "DELETE FROM chat_message_join WHERE chat_id = 2") }
+        XCTAssertFalse(try hasMatchingPrefix(source, store: store))
+        _ = try IndexBuilder.catchUp(chatDBURL: url, store: store)
+        XCTAssertEqual(try store.dbQueue.read { db in
+            try Int.fetchOne(db, sql: "SELECT chat_id FROM message_meta WHERE rowid = 1")
+        }, 1)
+    }
+
+    func testPrefixCountsOnlyDatedRowsButDetectsLostEligibility() throws {
+        let (directory, url) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try makeSourceChatDB(at: url)
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        try source.write { try $0.execute(sql: "INSERT INTO message(ROWID, date) VALUES (1, NULL)") }
+        try appendSourceRow(source, rowID: 2, chatID: 1, body: "beta",
+                            minuteOffset: 2, isFromMe: false, handleID: 1)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+        try appendSourceRow(source, rowID: 3, chatID: 1, body: "gamma",
+                            minuteOffset: 3, isFromMe: false, handleID: 1)
+        XCTAssertTrue(try hasMatchingPrefix(source, store: store))
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: url, store: store), 1)
+        XCTAssertEqual(store.stampedInt64(.sourceRowCount), 3)
+        XCTAssertEqual(try store.indexedRowCount(), 2)
+        try source.write { try $0.execute(sql: "UPDATE message SET date = NULL WHERE ROWID = 2") }
+        XCTAssertFalse(try hasMatchingPrefix(source, store: store))
+        _ = try IndexBuilder.catchUp(chatDBURL: url, store: store)
+        XCTAssertEqual(try store.indexedRowCount(), 1)
+    }
+
     func testQuietTickSeesPublishedAppendWithMatchingFileStamps() throws {
         let (directory, url) = try makeSourceDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

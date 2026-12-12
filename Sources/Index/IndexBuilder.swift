@@ -166,14 +166,16 @@ public enum IndexBuilder {
     // An append changes data_version, but generally leaves every existing
     // message alone. Compare the prefix exactly in SQLite instead of hashing
     // all its GUIDs, stamps and homes repeatedly across the Swift bridge.
-    // Equal counts + a matching mirror row for every source PK prove equality.
-    // NULL dates, multiple distinct homes and any mismatch take the general
-    // reconciliation path. Release the attached reader BEFORE writing batches.
-    private static func unchangedPrefix(
+    // Compare dated rows only, using the same maximum home as writeBatch.
+    // A missing eligible row fails the join, and the count catches extra
+    // mirror rows (including a date that became NULL). Keep the all-row
+    // count separate for the sequence check, including any dateless tail
+    // above the checkpoint only when sourceWatermarks reads that tail.
+    static func unchangedPrefix(
         _ source: DatabaseQueue, store: IndexStore, last: Int64, stamp: String
     ) throws -> (version: Int64, marks: SourceWatermarks)? {
         guard last > 0,
-              let count = store.stampedInt64(.sourceRowCount),
+              let stampedCount = store.stampedInt64(.sourceRowCount),
               let sum = store.stampedInt64(.sourceRowIDSum),
               let digest = store.stampedInt64(.sourceRowIDSqSum),
               let digest2 = store.stampedInt64(.sourceRowIDSq2Sum),
@@ -183,20 +185,28 @@ public enum IndexBuilder {
             try db.execute(sql: "ATTACH DATABASE ? AS idx", arguments: [store.url.path])
             defer { try? db.execute(sql: "DETACH DATABASE idx") }
             var version: Int64?
+            var count: Int64 = 0
             try db.inTransaction(.deferred) {
-                guard try Int64.fetchOne(db, sql: "SELECT COUNT(*) FROM idx.message_meta") == count,
-                      try Int.fetchOne(db, sql: "SELECT 1 FROM idx.edit_stamp_orphans LIMIT 1") == nil,
-                      try Int64.fetchOne(db, sql: "SELECT COUNT(*) FROM message WHERE ROWID <= ?", arguments: [last]) == count,
+                guard try Int.fetchOne(db, sql: "SELECT 1 FROM idx.edit_stamp_orphans LIMIT 1") == nil,
+                      let counts = try Row.fetchOne(db, sql: """
+                          SELECT COUNT(*) AS total, COUNT(date) AS eligible
+                          FROM message WHERE ROWID <= ?
+                          """, arguments: [last]),
+                      let total: Int64 = counts["total"], total <= stampedCount,
+                      try Int64.fetchOne(db, sql: "SELECT COUNT(*) FROM idx.message_meta") == counts["eligible"],
                       try Int.fetchOne(db, sql: """
                           SELECT 1 FROM message m
                           LEFT JOIN idx.message_meta x ON x.rowid = m.ROWID
-                          LEFT JOIN chat_message_join c ON c.message_id = m.ROWID
-                          WHERE m.ROWID <= ? AND (
+                          WHERE m.ROWID <= ? AND m.date IS NOT NULL AND (
                               x.rowid IS NULL OR x.guid IS NOT m.guid OR x.date IS NOT m.date
-                              OR x.edit_stamp IS NOT \(stamp) OR x.chat_id IS NOT c.chat_id
+                              OR x.edit_stamp IS NOT \(stamp)
+                              OR x.chat_id IS NOT (
+                                  SELECT MAX(chat_id) FROM chat_message_join WHERE message_id = m.ROWID
+                              )
                           ) LIMIT 1
                           """, arguments: [last]) == nil
                 else { return .commit }
+                count = total
                 version = try Int64.fetchOne(db, sql: "PRAGMA main.data_version")
                 return .commit
             }
