@@ -91,13 +91,14 @@ struct SpotlightPanel: View {
     /// doesn't override it. `explicit = false` for the auto-detect
     /// path; the user can still ESC out and the next typed character
     /// that doesn't look NL won't re-flip them.
-    private func toggleMode() {
+    private func toggleMode() async {
         let next: SearchField.Mode = (mode == .keyword) ? .ask : .keyword
         // Ensure the NL view model is fetched on first entry into Ask
         // mode. If the provider returns nil (FDA denied, agent setup
         // failed) we silently refuse — better to stay in keyword
         // mode than to flash an unusable Ask surface.
-        if next == .ask, nlViewModel == nil {
+        if next == .ask {
+            guard await viewModel.reopenIfDisplaced() != .unavailable else { return }
             nlViewModel = nlSearchViewModelProvider()
             guard nlViewModel != nil else { return }
         }
@@ -120,14 +121,16 @@ struct SpotlightPanel: View {
 
     /// Run the NL agent against the current Ask-mode query. Mirrors
     /// `NLSearchBar`'s submit handler — same path, same agent.
-    private func runAskQuery() {
+    private func runAskQuery() async {
         // Re-resolve the shared VM on EVERY submit: the app delegate
         // rebuilds it when the chat.db handle changes (restore from
         // backup), and this view's @State copy would otherwise keep
         // submitting to an agent whose tools read the dead handle. Same
         // instance comes back when nothing changed; when it did change,
         // carry the typed query over to the replacement VM.
-        if let current = nlSearchViewModelProvider(), current !== nlViewModel {
+        guard await viewModel.reopenIfDisplaced() != .unavailable,
+              let current = nlSearchViewModelProvider() else { return }
+        if current !== nlViewModel {
             current.query = nlViewModel?.query ?? current.query
             nlViewModel = current
         }
@@ -137,7 +140,7 @@ struct SpotlightPanel: View {
         // Record into the shared recents queue so the user can pull
         // the question up again later (it'll re-detect as NL on submit).
         recentSearches.record(q)
-        Task { await nl.ask() }
+        await nl.ask()
     }
 
     /// Reveal the message GUID surfaced by the NL agent's hero result.
@@ -301,7 +304,7 @@ struct SpotlightPanel: View {
                     ? SpotlightPanel.askPlaceholderExamples
                     : SpotlightPanel.placeholderExamples,
                 mode: mode,
-                onModeToggle: { toggleMode() },
+                onModeToggle: { Task { await toggleMode() } },
                 onHelpRequested: { withAnimation(.bmDefault) { showHelp = true } }
             )
             .padding(.horizontal, Space.lg)
@@ -324,7 +327,7 @@ struct SpotlightPanel: View {
                 //   record the query as a recent (the user committed to
                 //   it by pressing Enter, even if no result was opened).
                 if mode == .ask {
-                    runAskQuery()
+                    Task { await runAskQuery() }
                 } else if !suggestions.isEmpty {
                     let idx = max(0, min(suggestionIndex, suggestions.count - 1))
                     acceptSuggestion(suggestions[idx])
@@ -375,7 +378,7 @@ struct SpotlightPanel: View {
                 // the auto-detect heuristic — see toggleMode docstring
                 // for why). Preserves the query text so the user can
                 // re-issue it through the other surface.
-                toggleMode()
+                Task { await toggleMode() }
                 return .handled
             }
             // Active filter chips — derived from the parsed query, NOT a

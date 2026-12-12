@@ -444,6 +444,21 @@ final class SearchViewModelPaginationTests: XCTestCase {
 @MainActor
 final class TraversedIntervalContinuityTests: XCTestCase {
 
+    func testSearchClearsDisplacedResultsWhileReplacementIsUnavailable() async throws {
+        let url = try makeFixtureURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let vm = SearchViewModel()
+        vm.attachDatabaseForTesting(try ChatDatabase(url: url))
+        vm.query = "cactus"
+        await vm.search()
+        XCTAssertTrue(vm.canLoadOlder)
+        try FileManager.default.removeItem(at: url)
+        await vm.search()
+        XCTAssertTrue(vm.results.isEmpty)
+        XCTAssertFalse(vm.canLoadOlder)
+        XCTAssertFalse(vm.isSearching)
+    }
+
     private static let hourNS: Int64 = 3_600_000_000_000
     private static let baseRaw: Int64 = 790_000_000_000_000_000
 

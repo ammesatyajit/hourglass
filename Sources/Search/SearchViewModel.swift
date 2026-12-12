@@ -156,6 +156,10 @@ public final class SearchViewModel {
     /// baseline recorded inside the engine's serving snapshot.
     private struct SearchOutcome: Sendable {
         let results: [MessageSearch.Result]
+        let next: MessageSearch.PageCursor?
+        let full: Bool
+        let anchor: SourceAnchor?
+        let usingIndex: Bool
         let baseline: TraversedInterval?
         let detectedColumns: (edited: Bool, retracted: Bool)?
         /// Chat ROWIDs the query's name-based chat scope matched in the
@@ -204,7 +208,7 @@ public final class SearchViewModel {
 
     /// The live source's anchor right now (µs point lookup), or nil when
     /// there is no database/eligible row.
-    private func currentSourceAnchor() -> SourceAnchor? {
+    private nonisolated static func currentSourceAnchor(_ database: ChatDatabase?) -> SourceAnchor? {
         guard let db = database else { return nil }
         return try? db.dbQueue.read { d -> SourceAnchor? in
             guard let row = try Row.fetchOne(d, sql: """
@@ -233,7 +237,9 @@ public final class SearchViewModel {
         /// append nor a restart loop; disarm pagination.
         case unverifiable
     }
-    private func boundaryRowState() -> BoundaryState {
+    private nonisolated static func boundaryRowState(
+        _ results: [MessageSearch.Result], database: ChatDatabase?
+    ) -> BoundaryState {
         guard let last = results.last?.message, let db = database else {
             return .diverged
         }
@@ -674,21 +680,14 @@ public final class SearchViewModel {
     /// the main actor — a deep multi-page span can cover most of the
     /// database (~400 ms at 500k rows), which must not block the UI.
     private func recordTraversedInterval() async {
-        guard let db = database, let bounds = Self.intervalBounds(of: results) else {
-            traversedInterval = nil
-            resultsChatScope = nil
-            return
-        }
-        let cols = sourceEditColumns ?? Self.detectEditColumns(db)
-        sourceEditColumns = cols
-        guard let cols else {
-            traversedInterval = nil
-            resultsChatScope = nil
-            return
-        }
+        guard let db = database else { return }
+        let displayed = results
+        let knownColumns = sourceEditColumns
         let myGen = searchGeneration
-        let stamped = await Task.detached(priority: .userInitiated) {
-            (try? db.dbQueue.read { d -> TraversedInterval? in
+        let stamped = await Task.detached(priority: .userInitiated) { () -> TraversedInterval? in
+            guard let bounds = Self.intervalBounds(of: displayed),
+                  let cols = knownColumns ?? Self.detectEditColumns(db) else { return nil }
+            return (try? db.dbQueue.read { d -> TraversedInterval? in
                 guard let sum = Self.intervalChecksum(
                     in: d, loRaw: bounds.loRaw, hiRaw: bounds.hiRaw,
                     editColumns: cols
@@ -806,7 +805,9 @@ public final class SearchViewModel {
         // file was replaced, they cannot be EXTENDED — the keyset boundary
         // and the ROWID dedupe below would splice two databases into one
         // list. Restart the query from page one on the fresh handle.
-        if reopenIfDisplaced() == .reopened {
+        let status = await reopenIfDisplaced()
+        guard status != .unavailable else { return }
+        if status == .reopened {
             // The restart after a mid-list file replacement is the view
             // model's own, not a user decision — and a replacement is FIRST
             // EVIDENCE of divergence, exactly what the source pin exists
@@ -850,7 +851,11 @@ public final class SearchViewModel {
             // re-picked the mirror and appended the stale row back).
             useFTS = false
         } else if let store = indexStore, let chatDB = database {
-            switch (try? store.freshness(against: chatDB)) ?? .missing {
+            let freshness = await Task.detached(priority: .userInitiated) {
+                (try? store.freshness(against: chatDB)) ?? .missing
+            }.value
+            guard searchGeneration == myGen else { return }
+            switch freshness {
             case .ready:
                 useFTS = true
             case .stale:
@@ -889,30 +894,36 @@ public final class SearchViewModel {
         // label. Verified in any later read, a pair of writes could
         // sandwich the page fetch (rename A→B→A blessed a page labeled
         // under B — Codex round 9).
-        let expectedRows = results.map {
-            DisplayedRowKey(
-                rowid: $0.message.id,
-                guid: $0.message.guid,
-                chatRowID: $0.message.chatRowID
-            )
-        }
-        var expectedLabelMap: [Int64: String] = [:]
-        for r in results where expectedLabelMap[r.message.chatRowID] == nil {
-            expectedLabelMap[r.message.chatRowID] = r.message.chatDisplayName ?? ""
-        }
-        let expectedLabels = expectedLabelMap
+        let displayed = results
+        let db = database
         let expectedChatScope = resultsChatScope
         let contactsForScope = resolvedContacts
         struct PageOutcome: Sendable {
-            let page: [MessageSearch.Result]
+            let fresh: [MessageSearch.Result]
+            let next: MessageSearch.PageCursor?
+            let full: Bool
             let verdict: IntervalVerdict
             let detectedColumns: (edited: Bool, retracted: Bool)?
+            let anchor: SourceAnchor?
+            let boundary: BoundaryState
             let displayedCurrent: Bool
             let labelsCurrent: Bool
             let chatScopeCurrent: Bool
         }
         let pageTask = Task.detached(priority: .userInitiated) {
             do {
+                let expectedRows = displayed.map {
+                    DisplayedRowKey(
+                        rowid: $0.message.id,
+                        guid: $0.message.guid,
+                        chatRowID: $0.message.chatRowID
+                    )
+                }
+                var expectedLabelMap: [Int64: String] = [:]
+                for r in displayed where expectedLabelMap[r.message.chatRowID] == nil {
+                    expectedLabelMap[r.message.chatRowID] = r.message.chatDisplayName ?? ""
+                }
+                let expectedLabels = expectedLabelMap
                 // Verify + extend INSIDE the engine's serving snapshot:
                 // the verdict is then about exactly the data the page rows
                 // came from. Out-of-snapshot verification left a gap a
@@ -966,8 +977,13 @@ public final class SearchViewModel {
                         order: order, after: cursor, inSnapshot: probe
                     )
                 }
+                var seen = Set(expectedRows.map(\.rowid))
                 return Result<PageOutcome, Error>.success(PageOutcome(
-                    page: res, verdict: verdict, detectedColumns: cols,
+                    fresh: res.filter { seen.insert($0.message.id).inserted },
+                    next: res.last?.pageCursor, full: res.count >= Self.liveResultCap,
+                    verdict: verdict, detectedColumns: cols,
+                    anchor: Self.currentSourceAnchor(db),
+                    boundary: Self.boundaryRowState(displayed, database: db),
                     displayedCurrent: displayedCurrent,
                     labelsCurrent: labelsCurrent,
                     chatScopeCurrent: chatScopeCurrent
@@ -982,7 +998,6 @@ public final class SearchViewModel {
         guard searchGeneration == myGen else { return }
         switch outcome {
         case .success(let pageOutcome):
-            let page = pageOutcome.page
             if sourceEditColumns == nil {
                 sourceEditColumns = pageOutcome.detectedColumns
             }
@@ -995,7 +1010,7 @@ public final class SearchViewModel {
             // DIFFERENT database than the rows on screen. Splicing is the
             // one failure no lower layer can see; restart instead.
             guard resultsSourceAnchor != nil,
-                  currentSourceAnchor() == resultsSourceAnchor else {
+                  pageOutcome.anchor == resultsSourceAnchor else {
                 // Budgeted restart: establishes the source-engine pin,
                 // counts the streak, keeps the internal flag. A plain
                 // internal search here neither pinned nor counted, so a
@@ -1008,7 +1023,7 @@ public final class SearchViewModel {
             // And the BOUNDARY row itself (the anchor is a low-end sample;
             // a restore can preserve it while replacing the middle): the
             // row the cursor resumes after must still be the same message.
-            switch boundaryRowState() {
+            switch pageOutcome.boundary {
             case .current:
                 break
             case .diverged:
@@ -1063,6 +1078,7 @@ public final class SearchViewModel {
                     // the restarted query is verifiable; if even that
                     // fails, stop extending instead of looping.
                     await recordTraversedInterval()
+                    guard searchGeneration == myGen else { return }
                     if traversedInterval == nil {
                         canLoadOlder = false
                         return
@@ -1076,30 +1092,19 @@ public final class SearchViewModel {
                 canLoadOlder = false
                 return
             }
-            // The strict cursor can't re-serve earlier pages' rows, but a
-            // message joined to TWO chat rows (re-homed groups) can still
-            // appear twice — dedupe by ROWID across and within pages.
-            var seen = Set(results.map(\.message.id))
-            var fresh: [MessageSearch.Result] = []
-            fresh.reserveCapacity(page.count)
-            for r in page where seen.insert(r.message.id).inserted {
-                fresh.append(r)
-            }
-            results.append(contentsOf: fresh)
+            results.append(contentsOf: pageOutcome.fresh)
             // Adopt the additively-extended interval (nil = a delta read
             // failed; the next append re-baselines or restarts).
             traversedInterval = extendedInterval
             intervalRestartStreak = 0
             // Advance to the furthest row the ENGINE returned — even one
             // the dedupe dropped — so the next page never rescans this one.
-            if let next = page.last?.pageCursor { olderPageCursor = next }
+            if let next = pageOutcome.next { olderPageCursor = next }
             // More below only when this page was full AND actually
             // advanced: a page that returned nothing new (or rows we can't
             // resume after) must never advertise another page — that's
             // exactly the infinite no-progress loop this cursor fixes.
-            canLoadOlder = page.count >= Self.liveResultCap
-                && !fresh.isEmpty
-                && page.last?.pageCursor != nil
+            canLoadOlder = pageOutcome.full && !pageOutcome.fresh.isEmpty && pageOutcome.next != nil
         case .failure(let err):
             if err is CancellationError { return }
             canLoadOlder = false
@@ -1154,28 +1159,33 @@ public final class SearchViewModel {
     /// invalidates them, `.unavailable` (file gone, reopen impossible) must
     /// not be mistaken for "unchanged" — the NL getters refuse their cached
     /// agent rather than serve a handle whose file no longer exists.
-    public enum ReopenOutcome {
+    public enum ReopenOutcome: Sendable {
         /// The open handle still matches the file on disk (or there is no
         /// handle to check). Nothing changed.
         case current
         /// The file was replaced; the handle and engines were rebuilt.
         case reopened
-        /// The file is GONE from the path and could not be reopened. The
-        /// old handle remains installed (stale-but-working beats dead for
-        /// the keyword path, whose UI has no not-ready state mid-type; the
-        /// mirror stays refused by the identity gates either way), but
-        /// callers WITH a refusal affordance should refuse.
+        /// Keep the handle only for retrying the open. Its results are stale.
         case unavailable
     }
 
     /// Callers caching engine references (the NL agent's tools) must
     /// rebuild them on `.reopened` and refuse on `.unavailable`.
     @discardableResult
-    public func reopenIfDisplaced() -> ReopenOutcome {
-        guard let current = database, current.isDisplaced() else { return .current }
-        guard let fresh = try? ChatDatabase(url: current.url) else {
-            return .unavailable
-        }
+    public func reopenIfDisplaced() async -> ReopenOutcome {
+        guard let current = database else { return .current }
+        let generation = searchGeneration
+        let store = indexStore
+        let outcome = await Task.detached(priority: .userInitiated) { () -> (displaced: Bool, fresh: ChatDatabase?) in
+            guard current.isDisplaced() else { return (false, nil) }
+            guard let fresh = try? ChatDatabase(url: current.url) else { return (true, nil) }
+            store?.invalidateSourceVerification()
+            store?.requestRebuild()
+            return (true, fresh)
+        }.value
+        guard database === current, generation == searchGeneration else { return .unavailable }
+        guard outcome.displaced else { return .current }
+
         nlBarLogger.notice("reopenIfDisplaced: chat.db replaced on disk — reopening handle + engines")
         // Invalidate ALL in-flight work AND published state from the old
         // handle: a search mid-hydration on the dead database must neither
@@ -1202,29 +1212,22 @@ public final class SearchViewModel {
         // not a user decision to trust the mirror again. Clearing them here
         // let a replaced-and-rebuilt mirror be re-picked for page two while
         // a post-rebuild edit was still invisible to it — only a USER
-        // search re-evaluates (Codex round 10). `requestRebuild()` below
+        // search re-evaluates (Codex round 10). `requestRebuild()` above
         // protects page one; the pin protects every page after.
         intervalRestartIsInternal = false
         suspendPaginationAfterSearch = false
+        allChats = []
+        guard let fresh = outcome.fresh else { return .unavailable }
         self.instrEngine = MessageSearch(database: fresh, contacts: resolvedContacts)
         if let store = indexStore {
             self.ftsEngine = FTSSearcher(store: store, chatDB: fresh, contacts: resolvedContacts)
-            // Any cached identity verdict was computed against the old
-            // handle; drop it so the next gate verifies the real file.
-            store.invalidateSourceVerification()
-            // A whole-file replacement can restore a backup whose content
-            // fingerprint PASSES (same endpoints, same max) while an
-            // interior same-GUID body differs — invisible to sampling, and
-            // rows below the checkpoint never re-ingest. The file identity
-            // change is hard evidence of provenance change: request a full
-            // rebuild. The request is never lost (in-memory shadow survives
-            // a failed disk write) and takes effect at SERVING time —
-            // freshness reports .stale while it is pending, so searches run
-            // INSTR immediately instead of waiting for the sync tick.
-            store.requestRebuild()
         }
-        if let chats = try? ChatListing.allChats(database: fresh, contacts: resolvedContacts) {
-            self.allChats = chats
+        let contacts = resolvedContacts
+        Task { [weak self] in
+            let chats = await Task.detached(priority: .utility) {
+                try? ChatListing.allChats(database: fresh, contacts: contacts)
+            }.value
+            if let self, self.database === fresh, let chats { self.allChats = chats }
         }
         self.database = fresh
         return .reopened
@@ -1251,7 +1254,7 @@ public final class SearchViewModel {
             || ProcessInfo.processInfo.environment["XCInjectBundleInto"] != nil
         if !isUnderTest, indexStore == nil, ftsEngine == nil {
             Task { [weak self] in
-                await self?.bootstrapIndexAfterRetry(chatDB: db)
+                await self?.bootstrapIndex()
             }
         }
     }
@@ -1320,26 +1323,8 @@ public final class SearchViewModel {
         let isUnderTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || ProcessInfo.processInfo.environment["XCInjectBundleInto"] != nil
 
-        if let chatDB, !isUnderTest {
-            do {
-                let store = try IndexStore()
-                self.indexStore = store
-                self.ftsEngine = FTSSearcher(store: store, chatDB: chatDB, contacts: contacts)
-                let sync = IndexSync(store: store, chatDBURL: chatDB.url)
-                self.indexSync = sync
-
-                // Kick off the appropriate first-launch action based on
-                // freshness. We do this in a Task so init returns promptly.
-                Task { [weak self] in
-                    await self?.bootstrapIndexIfNeeded(store: store, chatDB: chatDB)
-                    await sync.start()
-                }
-            } catch {
-                // Index file unavailable — log + stay on INSTR path.
-                #if DEBUG
-                print("IndexStore open failed: \(error)")
-                #endif
-            }
+        if chatDB != nil, !isUnderTest {
+            Task { [weak self] in await self?.bootstrapIndex() }
         }
     }
 
@@ -1397,7 +1382,7 @@ public final class SearchViewModel {
                 || ProcessInfo.processInfo.environment["XCInjectBundleInto"] != nil
             if !isUnderTest, indexStore == nil, ftsEngine == nil {
                 Task { [weak self] in
-                    await self?.bootstrapIndexAfterRetry(chatDB: db)
+                    await self?.bootstrapIndex()
                 }
             }
             return true
@@ -1412,21 +1397,21 @@ public final class SearchViewModel {
         }
     }
 
-    /// Same pipeline as init's index setup, but invoked after a successful
-    /// `retryOpenIfNeeded`. Defensive: any throw is swallowed (we already
-    /// have INSTR search working; FTS5 is purely a perf upgrade).
-    private func bootstrapIndexAfterRetry(chatDB: ChatDatabase) async {
+    /// The live-source engine stays available while opening or upgrading the index.
+    private func bootstrapIndex() async {
         do {
-            let store = try IndexStore()
+            // A schema upgrade drops the previous FTS and window tables.
+            let store = try await Task.detached(priority: .utility) { try IndexStore() }.value
+            guard indexStore == nil, let chatDB = database else { return }
             self.indexStore = store
             self.ftsEngine = FTSSearcher(store: store, chatDB: chatDB, contacts: resolvedContacts)
             let sync = IndexSync(store: store, chatDBURL: chatDB.url)
             self.indexSync = sync
             await bootstrapIndexIfNeeded(store: store, chatDB: chatDB)
             await sync.start()
-            nlBarLogger.info("retryOpenIfNeeded: FTS5 bootstrap complete (post-retry path)")
+            nlBarLogger.info("FTS5 bootstrap complete")
         } catch {
-            nlBarLogger.error("retryOpenIfNeeded: FTS5 bootstrap failed — \(String(describing: error), privacy: .public)")
+            nlBarLogger.error("FTS5 bootstrap failed — \(String(describing: error), privacy: .public)")
         }
     }
 
@@ -1438,7 +1423,9 @@ public final class SearchViewModel {
     private func bootstrapIndexIfNeeded(store: IndexStore, chatDB: ChatDatabase) async {
         let freshness: IndexStore.Freshness
         do {
-            freshness = try store.freshness(against: chatDB)
+            freshness = try await Task.detached(priority: .utility) {
+                try store.freshness(against: chatDB)
+            }.value
         } catch {
             #if DEBUG
             print("Freshness check failed: \(error)")
@@ -1606,10 +1593,9 @@ public final class SearchViewModel {
         // `guard let instrEngine` below captures whichever engine exists
         // at this line — binding first would run the whole search
         // (including the INSTR fallback) against the dead handle.
-        reopenIfDisplaced()
-        guard let instrEngine else { return }
-
         searchGeneration += 1
+        guard await reopenIfDisplaced() != .unavailable else { return }
+        guard let instrEngine else { return }
         let myGen = searchGeneration
 
         let phrase = query
@@ -1641,42 +1627,25 @@ public final class SearchViewModel {
         // carries the EXISTING error banner naming the bad value, rather
         // than looking like "no matches". Date parsing needs no contacts.
         let invalidDateTokens = MessageSearch.parseQuery(phrase).invalidDateTokens
-        // Decide which engine to use. Cheap (microsecond) freshness check.
-        // A continuity restart that was TRIGGERED by a detected change must
-        // serve from the SOURCE — stickily, for every page of the restarted
-        // list: the mirror's gates key on ROWID parity and an edit changes
-        // no ROWID, so re-serving the pre-edit mirror (on page one OR page
-        // two) would reproduce exactly the wrong rows the restart was meant
-        // to fix (Codex rounds 7–8). The mirror heals on its own tick; the
-        // next USER search re-evaluates it.
+
+        // Even a point lookup can queue behind a long-running search or
+        // rebuild. Do all database work on the worker, including preflight.
         let mustUseSource = requireSourceEngineForList
-        let useFTS: Bool
-        if mustUseSource {
-            useFTS = false
-        } else if let store = indexStore, let chatDB = database {
-            switch (try? store.freshness(against: chatDB)) ?? .missing {
-            case .ready:                    useFTS = true
-            case .behind, .missing, .stale: useFTS = false
-            }
-        } else {
-            useFTS = false
-        }
-        self.usingIndex = useFTS
-
-        // Capture engines for the detached task. Both are Sendable so this
-        // is safe across the actor boundary.
+        let store = indexStore
+        let db = database
         let fts = ftsEngine
-
-        // One half of the lineage-stamp SANDWICH: read the anchor before
-        // the engine runs and again after it returns; the stamp is trusted
-        // only when both agree, so a restore landing MID-SEARCH can never
-        // label old rows with the replacement database's anchor.
-        let anchorBefore = currentSourceAnchor()
-
         let knownEditColumns = sourceEditColumns
         let contactsForScope = resolvedContacts
         let searchTask = Task.detached(priority: .userInitiated) {
             do {
+                let useFTS: Bool
+                if !mustUseSource, let store, let db {
+                    useFTS = (try? store.freshness(against: db)) == .ready
+                } else {
+                    useFTS = false
+                }
+                try Task.checkCancellation()
+                let anchorBefore = Self.currentSourceAnchor(db)
                 // Record the interval baseline INSIDE the engine's serving
                 // snapshot: it must describe exactly the data these rows
                 // came from. A baseline computed in a later read leaves a
@@ -1688,6 +1657,9 @@ public final class SearchViewModel {
                 var chatScope: [Int64]?
                 var cols = knownEditColumns
                 let probe: (Database, [Int64]) throws -> Void = { d, dates in
+                    // A short candidate set cannot arm pagination. Skip
+                    // hashing a potentially years-long span for sparse hits.
+                    guard dates.count >= Self.liveResultCap else { return }
                     chatScope = try? MessageSearch.chatScopeChatIDs(
                         phrase: phrase, contacts: contactsForScope,
                         now: Date(), in: d
@@ -1732,8 +1704,13 @@ public final class SearchViewModel {
                         inSnapshot: probe
                     )
                 }
+                let anchorAfter = Self.currentSourceAnchor(db)
+                var seen = Set<Int64>()
                 return .success(SearchOutcome(
-                    results: res, baseline: baseline, detectedColumns: cols,
+                    results: res.filter { seen.insert($0.message.id).inserted },
+                    next: res.last?.pageCursor, full: res.count >= Self.liveResultCap,
+                    anchor: anchorBefore == anchorAfter ? anchorAfter : nil,
+                    usingIndex: useFTS, baseline: baseline, detectedColumns: cols,
                     chatScope: chatScope
                 ))
             } catch {
@@ -1755,24 +1732,9 @@ public final class SearchViewModel {
             // re-homed across chats can surface twice in one raw page.
             // Publish distinct messages only — the panel's ForEach keys on
             // message ID — exactly as `loadOlderResults()` already does.
-            var seen = Set<Int64>()
-            self.results = res.filter { seen.insert($0.message.id).inserted }
-            // Close the lineage-stamp sandwich: trust the stamp only when
-            // the anchor is the same row it was before the engine ran (and
-            // exists at all — an anchor-less source offers pagination no
-            // continuity evidence). Otherwise publish THIS page but leave
-            // the infinite scroll disarmed rather than risk splicing two
-            // databases across pages.
-            let anchorAfter = currentSourceAnchor()
-            let stampValid = anchorAfter != nil && anchorAfter == anchorBefore
-            self.resultsSourceAnchor = stampValid ? anchorAfter : nil
-            // Baseline for the traversed-interval continuity check — the
-            // appended pages must extend THIS interval's history. Computed
-            // in the serving snapshot; adopting it is a plain assignment,
-            // so no await sits between publishing the results and arming
-            // pagination (a suspension point there let a superseded search
-            // resume AFTER the user's clear and re-arm an empty query —
-            // Codex round 8).
+            self.results = res
+            self.usingIndex = searchOutcome.usingIndex
+            self.resultsSourceAnchor = searchOutcome.anchor
             self.traversedInterval = searchOutcome.baseline
             self.resultsChatScope = searchOutcome.chatScope
             // Arm the panel's infinite scroll from the strict cursor: a
@@ -1781,10 +1743,6 @@ public final class SearchViewModel {
             // Paging decisions judge the RAW page — the cursor must resume
             // from the furthest raw row the engine actually returned, and
             // has-more asks whether the raw page filled the cap.
-            self.olderPageCursor = res.last?.pageCursor
-            self.canLoadOlder = stampValid
-                && res.count >= Self.liveResultCap
-                && res.last?.pageCursor != nil
             // Surface the broken date filter through the existing error
             // band (it renders when results are empty — which an
             // unsatisfiable date constraint guarantees).
@@ -1793,6 +1751,9 @@ public final class SearchViewModel {
                     + "\(bad.prefix.rawValue)\(bad.value) — showing no results. "
                     + "Dates look like 2024-05-22, \"May 8\", yesterday, or last:7d."
             }
+            self.olderPageCursor = searchOutcome.next
+            self.canLoadOlder = searchOutcome.anchor != nil
+                && searchOutcome.full && searchOutcome.next != nil
             if suspendPaginationAfterSearch {
                 // Restart-budget exhaustion: this FINAL page-one refresh
                 // shows current truth; the churning span must not offer
