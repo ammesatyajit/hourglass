@@ -1325,10 +1325,12 @@ public enum DashboardLoader {
         db: Database,
         chatRowIDs: [Int64],
         dateRange: ClosedRange<Date>?,
-        wholeDayBounds: Bool = false
+        wholeDayBounds: Bool = false,
+        upperExclusive: Bool = false
     ) throws -> (sent: Int, total: Int) {
         guard !chatRowIDs.isEmpty else { return (0, 0) }
-        let (dateSQL, dateArgs) = dateClause(dateRange, wholeDayBounds: wholeDayBounds)
+        let (dateSQL, dateArgs) = dateClause(
+            dateRange, wholeDayBounds: wholeDayBounds, upperExclusive: upperExclusive)
         let placeholders = Array(repeating: "?", count: chatRowIDs.count).joined(separator: ", ")
         // CASE yields NULL for non-matching rows; COUNT(DISTINCT …)
         // ignores NULLs, so `sent` is the distinct count of sent-by-me
@@ -1507,7 +1509,8 @@ public enum DashboardLoader {
                 db: db,
                 chatRowIDs: mergedAll[i].memberRowIDs,
                 dateRange: dateRange,
-                wholeDayBounds: wholeDayBounds
+                wholeDayBounds: wholeDayBounds,
+                upperExclusive: upperExclusive
             )
             mergedAll[i].sent = deduped.sent
             mergedAll[i].total = deduped.total

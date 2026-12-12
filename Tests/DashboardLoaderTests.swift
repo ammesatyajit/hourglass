@@ -2153,6 +2153,23 @@ final class DashboardLoaderTests: XCTestCase {
         )
     }
 
+    func testMergedGroupRecountHonorsAskExclusiveEnd() throws {
+        let db = try makeDoubleJoinedSplinterDatabase()
+        let start = MessageDate.date(fromRaw: Self.groupDBDay1)
+        // Both rows are active before the double-joined send at hour five.
+        let range = start...start.addingTimeInterval(5 * 3600)
+        try db.dbQueue.read { sql in
+            let ask = try DashboardLoader.loadTopGroups(
+                db: sql, dateRange: range, contacts: emptyContacts, upperExclusive: true)
+            XCTAssertEqual(ask.map(\.sentByYou), [3])
+            XCTAssertEqual(ask.map(\.total), [5])
+            let dashboard = try DashboardLoader.loadTopGroups(
+                db: sql, dateRange: range, contacts: emptyContacts)
+            XCTAssertEqual(dashboard.map(\.sentByYou), [4])
+            XCTAssertEqual(dashboard.map(\.total), [6])
+        }
+    }
+
     /// Codex finding 5, snapshot path: a message joined to BOTH member
     /// rows of a merged cluster must count ONCE in the merged
     /// sent/received/total — `loadTopGroups` re-counts multi-member
