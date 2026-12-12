@@ -162,6 +162,28 @@ final class ContactResolverLinkedCardsTests: XCTestCase {
                        "One leaderboard row / one search identity for a linked pair")
     }
 
+    func testAskCountsBothLinkedCardsByAlias() async throws {
+        let source = try makeSourceDB([
+            FixtureRecord(pk: 1, first: "Anne", last: "Wilson",
+                          phones: ["+15551234567"], linkID: "linked"),
+            FixtureRecord(pk: 2, first: "Mom", emails: ["friend@example.com"], linkID: "linked"),
+        ])
+        let contacts = resolve([source])
+        XCTAssertEqual(contacts.allContacts.map(\.displayName), ["Anne Wilson"])
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "chat", withExtension: "db"))
+        let db = try ChatDatabase(url: url)
+        let tools = MessageSearchTools(instr: MessageSearch(database: db, contacts: contacts),
+                                       fts: nil, indexStore: nil, chatDB: db)
+        let scoped = try await tools.resolveScopedPersonChat(named: "Mom")
+        XCTAssertEqual(scoped?.resolvedName, "Anne Wilson")
+
+        // Fixture rows 103 and 104 are from the two different cards.
+        let answer = await NLAgent(runtime: StubLLMRuntime(), tools: tools).answerWithNeedle(
+            userQuery: "How many messages from Mom last month?",
+            now: Date(timeIntervalSince1970: 1_781_481_600)) // June 2026
+        XCTAssertEqual(answer.explanation, "Count = 2.")
+    }
+
     func testThreeWayLinkMergesAll() throws {
         let db = try makeSourceDB([
             FixtureRecord(pk: 1, first: "Rowan", last: "Vale", phones: ["+15550000011"], linkID: "L3"),

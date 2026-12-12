@@ -307,7 +307,7 @@ public protocol NLAgentTools: Sendable {
     /// Defaulted to `[]` so the protocol stays narrow and test mocks don't
     /// have to wire a contact list when they don't exercise the fallback.
     /// The production `MessageSearchTools` returns
-    /// `instr.contacts.allContacts.map(\.displayName)`.
+    /// `instr.contacts.allContacts.flatMap(\.allNames)`.
     func availableContactNames() async -> [String]
 
     // MARK: - Analytics / dashboard tools (Phase 2 ReAct loop)
@@ -830,7 +830,7 @@ public struct MessageSearchTools: NLAgentTools {
     /// agent's rule-based fallback so it can recognise person names in a
     /// free-text query like "find my argument with annika".
     public func availableContactNames() async -> [String] {
-        instr.contacts.allContacts.map(\.displayName)
+        instr.contacts.allContacts.flatMap(\.allNames)
     }
 
     // MARK: - Analytics tool implementations
@@ -1333,12 +1333,11 @@ public struct MessageSearchTools: NLAgentTools {
         let resolved = MessageSearch.resolveHandles(forFilter: trimmed, contacts: instr.contacts)
         guard !resolved.isEmpty else { return nil }
 
-        // Resolve to a canonical display name for the trace/prose: pick the
-        // contact whose display name best matches the phrase (longest exact
-        // contains), else echo the phrase.
+        // Keep the matched alias for handle resolution above. Use its
+        // merged contact's display name for the trace and answer.
         let lowerPhrase = trimmed.lowercased()
         let resolvedName: String = instr.contacts.allContacts
-            .filter { $0.displayName.lowercased().contains(lowerPhrase) }
+            .filter { contact in contact.allNames.contains { $0.lowercased().contains(lowerPhrase) } }
             .sorted { $0.displayName.count < $1.displayName.count }
             .first?.displayName ?? trimmed
 
