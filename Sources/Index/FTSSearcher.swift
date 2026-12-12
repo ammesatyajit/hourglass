@@ -289,6 +289,8 @@ public struct FTSSearcher: Sendable {
               \(reactionsSQL)
               \(typeSQL)
               \(editStampParityClause())
+            """
+        let orderBy = """
             ORDER BY meta.date \(order == .ascending ? "ASC" : "DESC"),
                      meta.rowid \(order == .ascending ? "ASC" : "DESC")
             """
@@ -498,8 +500,8 @@ public struct FTSSearcher: Sendable {
                         mirrorTrusted = false
                         return .commit
                     }
-                    func fetchPass(_ cap: Int?) throws -> [Row] {
-                        var passSQL = selectSQL
+                    func fetchPass(_ cap: Int?, prefix: String = "") throws -> [Row] {
+                        var passSQL = "\(selectSQL)\n\(prefix)\n\(orderBy)"
                         var passArgs = args
                         if let cap {
                             passSQL += "\nLIMIT ?"
@@ -526,14 +528,38 @@ public struct FTSSearcher: Sendable {
                         }
                         return fetched
                     }
-                    // Overfetch, refine, and — when refinement couldn't
-                    // fill `limit` from a TRUNCATED candidate set —
-                    // re-fetch unbounded IN THIS SAME TRANSACTION and
-                    // refine again. The old recursive rescan opened a
-                    // second transaction: the page then came from a
-                    // snapshot the continuity probe never described, and a
-                    // stamped edit between the two left an edited-out hit
-                    // on screen through exhaustion (Codex round 9).
+                    // A common term can match hundreds of thousands of rows.
+                    // Try a bounded prefix in exact cursor order before sorting
+                    // all matches. The rowid envelope lets FTS skip postings;
+                    // the IN check handles imports arriving out of date order.
+                    // Only a full refined page proves we can stop here.
+                    if usingFTS, let limit, (1...500).contains(limit) {
+                        let direction = order == .ascending ? "ASC" : "DESC"
+                        let comparison = order == .ascending ? ">" : "<"
+                        var boundary = ""
+                        if let cursor {
+                            boundary = "WHERE (date, rowid) \(comparison) (\(cursor.rawDate), \(cursor.rowID))"
+                        }
+                        let prefix = """
+                            SELECT rowid FROM idx.message_meta INDEXED BY idx_meta_date
+                            \(boundary) ORDER BY date \(direction), rowid \(direction) LIMIT 8192
+                            """
+                        if let bounds = try Row.fetchOne(db, sql: """
+                            SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM (\(prefix))
+                            """), let lo: Int64 = bounds["lo"], let hi: Int64 = bounds["hi"] {
+                            let first = try fetchPass(limit + limit / 4, prefix: """
+                                AND messages_fts.rowid BETWEEN \(lo) AND \(hi)
+                                AND meta.rowid IN (\(prefix))
+                                """)
+                            if first.count >= limit {
+                                results = try refine(first)
+                                if results.count == limit {
+                                    try inSnapshot?(db, first.compactMap { $0["date"] as Int64? })
+                                    return .commit
+                                }
+                            }
+                        }
+                    }
                     var rows = try fetchPass(candidateLimit)
                     results = try refine(rows)
                     if let limit, let candidateLimit,

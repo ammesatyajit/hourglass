@@ -273,6 +273,11 @@ public struct MessageSearch: Sendable {
         let (withSQL, withArgs) = Self.withClause(parsed.withFilters, contacts: contacts)
         let (reactionsSQL, reactionsArgs) = Self.reactionsClause(parsed.reactionFilters)
         let typeSQL = Self.typeClause(parsed.typeFilters)
+        // While the mirror builds, drive simple limited searches from
+        // message.date. SQLite may otherwise start with every chat join
+        // and sort the entire history before applying LIMIT.
+        let join = limit != nil && chatSQL.isEmpty && withSQL.isEmpty && fromSQL.isEmpty && toSQL.isEmpty
+            ? "CROSS JOIN" : "JOIN"
         let sql = """
             SELECT
                 m.ROWID                    AS rowid,
@@ -288,8 +293,8 @@ public struct MessageSearch: Sendable {
                 ch.display_name            AS chat_display_name,
                 ch.guid                    AS chat_guid
             FROM message m
-            JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-            JOIN chat ch ON ch.ROWID = cmj.chat_id
+            \(join) chat_message_join cmj ON cmj.message_id = m.ROWID
+            \(join) chat ch ON ch.ROWID = cmj.chat_id
             LEFT JOIN handle h ON h.ROWID = m.handle_id
             WHERE m.associated_message_type = 0
               AND m.date IS NOT NULL
@@ -484,8 +489,16 @@ public struct MessageSearch: Sendable {
             // page then came from a snapshot the continuity probe never
             // described, and a stamped edit between the two left an
             // edited-out hit on screen through exhaustion (Codex round 9).
-            var rows = try fetchPass(candidateLimit)
+            // Avoid hydrating eight pages of candidates when a common
+            // keyword already fills the first page. Keep both retries
+            // in this snapshot for selective Swift-side refinement.
+            let firstLimit = limit.map { $0 + $0 / 4 }
+            var rows = try fetchPass(firstLimit)
             results = try refine(rows)
+            if let limit, let firstLimit, results.count < limit, rows.count >= firstLimit {
+                rows = try fetchPass(candidateLimit)
+                results = try refine(rows)
+            }
             if let limit, let candidateLimit,
                results.count < limit, rows.count >= candidateLimit {
                 rows = try fetchPass(nil)
