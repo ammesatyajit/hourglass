@@ -95,11 +95,14 @@ struct OverviewPage: View {
             historyUnavailable: aggregateFailed,
             onSearch: {
                 profilePersonKey = nil
-                guard let contact, let database = viewModel.database else { return }
+                let fallbackName = contact?.displayName ?? entry.displayName
+                guard let contact, let database = viewModel.database else {
+                    runSearch(SearchQueryBuilder.person(chatRowIDs: [], fallbackName: fallbackName))
+                    return
+                }
                 Task {
-                    guard let ids = try? await DashboardLoader.chatRowIDs(for: contact, database: database),
-                          let query = SearchQueryBuilder.chats(ids) else { return }
-                    runSearch(query)
+                    let ids = (try? await DashboardLoader.chatRowIDs(for: contact, database: database)) ?? []
+                    runSearch(SearchQueryBuilder.person(chatRowIDs: ids, fallbackName: fallbackName))
                 }
             },
             onClose: { profilePersonKey = nil }
@@ -294,9 +297,10 @@ struct OverviewPage: View {
             secondaryRightLabel: nil,
             emptyMessage: "No group chats in this window.",
             onSelect: { entry in
-                guard let group = stats.topGroups.first(where: { "group:\($0.chatRowID)" == entry.id }),
-                      let query = SearchQueryBuilder.chats(group.memberRowIDs) else { return }
-                runSearch(query)
+                let query = stats.topGroups
+                    .first(where: { "group:\($0.chatRowID)" == entry.id })
+                    .flatMap(SearchQueryBuilder.group)
+                runSearch(query ?? SearchQueryBuilder.anyChat(name: entry.displayName))
             },
             actionTooltip: "Search this group",
             shareMessage: { rank, _ in

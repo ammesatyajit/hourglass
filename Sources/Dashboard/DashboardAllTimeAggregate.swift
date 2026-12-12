@@ -112,6 +112,8 @@ public struct ContactDailySeries: Sendable {
 public struct GroupDailySeries: Sendable {
     public let chatRowID: Int64
     public let memberRowIDs: [Int64]
+    /// See `DashboardStats.GroupStat.chatName`.
+    public let chatName: String?
     public let displayName: String
     public let chatAvatarData: Data?
     public let participantAvatars: [Data?]
@@ -123,6 +125,7 @@ public struct GroupDailySeries: Sendable {
     public init(
         chatRowID: Int64,
         memberRowIDs: [Int64] = [],
+        chatName: String? = nil,
         displayName: String,
         chatAvatarData: Data?,
         participantAvatars: [Data?],
@@ -131,6 +134,7 @@ public struct GroupDailySeries: Sendable {
     ) {
         self.chatRowID = chatRowID
         self.memberRowIDs = memberRowIDs.isEmpty ? [chatRowID] : memberRowIDs
+        self.chatName = chatName
         self.displayName = displayName
         self.chatAvatarData = chatAvatarData
         self.participantAvatars = participantAvatars
@@ -409,6 +413,7 @@ public struct DashboardAllTimeAggregate: Sendable {
             groupStats.append(DashboardStats.GroupStat(
                 chatRowID: series.chatRowID,
                 memberRowIDs: series.memberRowIDs,
+                chatName: series.chatName,
                 displayName: series.displayName,
                 sentByYou: s,
                 total: t,

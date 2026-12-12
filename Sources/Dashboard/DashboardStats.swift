@@ -154,6 +154,9 @@ public struct DashboardStats: Sendable {
         /// All chat rows behind this group. The canonical ID remains the
         /// identity for presentation, photos and sharing.
         public let memberRowIDs: [Int64]
+        /// The group's own name; nil when `displayName` is a label
+        /// generated from participants.
+        public let chatName: String?
         public let displayName: String
         public let sentByYou: Int
         public let total: Int
@@ -167,6 +170,7 @@ public struct DashboardStats: Sendable {
         public var id: Int64 { chatRowID }
 
         public init(chatRowID: Int64, memberRowIDs: [Int64] = [],
+                    chatName: String? = nil,
                     displayName: String,
                     sentByYou: Int, total: Int,
                     chatAvatarData: Data? = nil,
@@ -174,6 +178,7 @@ public struct DashboardStats: Sendable {
                     participantHandles: [String] = []) {
             self.chatRowID = chatRowID
             self.memberRowIDs = memberRowIDs.isEmpty ? [chatRowID] : memberRowIDs
+            self.chatName = chatName
             self.displayName = displayName
             self.sentByYou = sentByYou
             self.total = total

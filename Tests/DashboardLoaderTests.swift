@@ -469,6 +469,12 @@ final class DashboardLoaderTests: XCTestCase {
         let query = try XCTUnwrap(SearchQueryBuilder.chats(ids))
         let old = try search.search(phrase: SearchQueryBuilder.oneOnOne(name: contact.displayName))
         XCTAssertEqual(try search.search(phrase: query).map { $0.message.id }, old.map { $0.message.id })
+        XCTAssertEqual(SearchQueryBuilder.person(chatRowIDs: ids, fallbackName: contact.displayName), query)
+        // Resolution failed or found no chats: the click still opens the
+        // name search instead of doing nothing.
+        let fallback = SearchQueryBuilder.person(chatRowIDs: [], fallbackName: contact.displayName)
+        XCTAssertEqual(fallback, "with:\"Taylor\" ")
+        XCTAssertEqual(try search.search(phrase: fallback).map { $0.message.id }, old.map { $0.message.id })
     }
 
     /// P1 #6 (dashboard half): two genuinely different contacts who share
@@ -1738,7 +1744,7 @@ final class DashboardLoaderTests: XCTestCase {
         return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
     }
 
-    func testGroupSearchKeepsMergedIDsAndSeparatesUnnamedAndDisjointGroups() throws {
+    func testGroupSearchCoversMergedRowsAndScopesUnnamedGroups() throws {
         let db = try makeSplitGroupDatabase()
         let search = MessageSearch(database: db, contacts: emptyContacts)
         let snapshot = try db.dbQueue.read { sql in
@@ -1746,14 +1752,21 @@ final class DashboardLoaderTests: XCTestCase {
         }
         let aggregate = try DashboardLoader.loadAllTimeAggregateSync(
             database: db, contacts: emptyContacts, calendar: .current)
-        let expected: [Int64: Set<Int64>] = [11: [10, 11], 20: [20], 21: [21], 40: [40], 41: [41]]
+        // Named groups search by name, which reaches every same-name row
+        // at search time. As in 0.4.3, the two unrelated "Family" groups
+        // therefore open together (known, deferred). Unnamed groups search
+        // only their own row.
+        let expected: [Int64: Set<Int64>] = [11: [10, 11], 20: [20], 21: [21], 40: [40, 41], 41: [40, 41]]
         for groups in [snapshot, aggregate.recomputeForRange(nil).topGroups] {
             XCTAssertEqual(groups.count, expected.count)
             for group in groups {
-                let query = try XCTUnwrap(SearchQueryBuilder.chats(group.memberRowIDs))
+                let query = try XCTUnwrap(SearchQueryBuilder.group(group))
+                XCTAssertTrue(query.hasPrefix(group.chatName == nil ? "chatid:" : "in:"), query)
                 let hits = try search.search(phrase: query)
                 XCTAssertEqual(Set(hits.map { $0.message.chatRowID }), expected[group.chatRowID])
-                XCTAssertEqual(hits.count, group.total)
+                if group.chatRowID != 40 && group.chatRowID != 41 {
+                    XCTAssertEqual(hits.count, group.total)
+                }
             }
         }
 
@@ -1766,7 +1779,8 @@ final class DashboardLoaderTests: XCTestCase {
         for groups in [dayTwo, aggregate.recomputeForRange(window).topGroups] {
             let group = try XCTUnwrap(groups.first)
             XCTAssertEqual(group.total, 4)
-            XCTAssertEqual(SearchQueryBuilder.chats(group.memberRowIDs), "chatid:10,11 ")
+            let hits = try search.search(phrase: XCTUnwrap(SearchQueryBuilder.group(group)))
+            XCTAssertEqual(Set(hits.map { $0.message.chatRowID }), [10, 11])
         }
     }
 

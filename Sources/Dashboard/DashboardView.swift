@@ -289,6 +289,24 @@ enum SearchQueryBuilder {
         return "chatid:\(rowIDs.sorted().map(String.init).joined(separator: ",")) "
     }
 
+    /// Leaderboard person row: the chats this person's handles belong to,
+    /// resolved at click time. When that resolution fails or comes back
+    /// empty (database replaced, membership gone), fall back to the name
+    /// search rather than doing nothing.
+    static func person(chatRowIDs: [Int64], fallbackName: String) -> String {
+        chats(chatRowIDs) ?? oneOnOne(name: fallbackName)
+    }
+
+    /// Leaderboard group row. A named group searches by name: split rows
+    /// only merge under the same name, so this covers every row, including
+    /// ones iMessage creates after the dashboard loaded or a replaced
+    /// database. Unnamed groups never merge; their generated label matches
+    /// nothing, so they use the row ID.
+    static func group(_ stat: DashboardStats.GroupStat) -> String? {
+        if let name = stat.chatName { return anyChat(name: name) }
+        return chats(stat.memberRowIDs)
+    }
+
     /// Name-based queries are broad and cannot identify leaderboard rows.
     static func oneOnOne(name: String) -> String {
         let escaped = quoteEscape(name)

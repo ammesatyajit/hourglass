@@ -968,6 +968,14 @@ public enum DashboardLoader {
         return first
     }
 
+    /// The group's own name, or nil when the row label is generated from
+    /// participants ("Group chat with …"). Same whitespace rule as the
+    /// labels above.
+    static func realChatName(_ displayName: String?) -> String? {
+        guard let displayName, !displayName.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return displayName
+    }
+
     /// Preserve the old with: scope (direct and shared chats), using only
     /// the selected person's normalized handles. Read membership on demand,
     /// off the main thread, without scanning any messages.
@@ -1497,24 +1505,6 @@ public enum DashboardLoader {
             ))
         }
 
-        // Search opens the entire conversation. A re-homed sibling may
-        // have no activity in the selected window, so include it as a
-        // zero-count merge candidate under the usual membership policy.
-        if dateRange != nil {
-            let active = Set(flat.map(\.rowID))
-            let names = Set(flat.compactMap { $0.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) })
-            let candidates = try Row.fetchCursor(db, sql: """
-                SELECT ROWID, display_name FROM chat WHERE style = 43 AND display_name IS NOT NULL
-                """)
-            while let row = try candidates.next() {
-                let id: Int64 = row["ROWID"]
-                let name: String = row["display_name"]
-                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !active.contains(id), !trimmed.isEmpty, names.contains(trimmed) else { continue }
-                flat.append(SplitGroupRow(rowID: id, displayName: name, sent: 0, total: 0))
-            }
-        }
-
         // Merge split rows, drop merged groups the user never sent in
         // (the post-merge replacement for the SQL `HAVING sent > 0` —
         // summed across member rows, so a receive-only splinter can't
@@ -1529,7 +1519,7 @@ public enum DashboardLoader {
         let memberHandles = try loadChatHandleSets(db: db, chatRowIDs: mergeCandidateIDs)
         let lifetimeTotals = try loadLifetimeGroupTotals(db: db, chatRowIDs: mergeCandidateIDs)
         var mergedAll = mergeSplitGroupRows(
-            flat.filter { $0.total > 0 || lifetimeTotals[$0.rowID] != nil },
+            flat,
             memberHandles: memberHandles,
             lifetimeTotals: lifetimeTotals
         )
@@ -1626,6 +1616,7 @@ public enum DashboardLoader {
             stats.append(DashboardStats.GroupStat(
                 chatRowID: rowID,
                 memberRowIDs: group.memberRowIDs,
+                chatName: Self.realChatName(displayName),
                 displayName: label,
                 sentByYou: sent,
                 total: total,
@@ -2437,6 +2428,7 @@ public enum DashboardLoader {
             out.append(GroupDailySeries(
                 chatRowID: rowID,
                 memberRowIDs: group.memberRowIDs,
+                chatName: Self.realChatName(group.displayName),
                 displayName: label,
                 chatAvatarData: chatAvatar,
                 participantAvatars: participantAvatars,
