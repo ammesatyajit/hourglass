@@ -272,64 +272,52 @@ public enum RuleBasedQueryBuilder {
         isFuzzy: Bool,
         now: Date = Date()
     ) -> (op: String?, stripped: String) {
-        // Match "(N) (day|week|month|year)s? ago" first — most specific.
-        let nUnitAgo = try? NSRegularExpression(
-            pattern: #"(?i)(?:about|around|maybe|approximately|roughly)?\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(day|week|month|year)s?\s+ago"#
-        )
-        if let regex = nUnitAgo {
-            let range = NSRange(input.startIndex..., in: input)
-            if let m = regex.firstMatch(in: input, range: range),
-               m.numberOfRanges >= 3,
-               let nRange = Range(m.range(at: 1), in: input),
-               let unitRange = Range(m.range(at: 2), in: input) {
-                let nStr = String(input[nRange]).lowercased()
-                let unit = String(input[unitRange]).lowercased()
-                // A count too large for Int is STILL a recognized date
-                // phrase — defaulting to 1 executed "2e18 weeks ago" as
-                // yesterday-ish (codex round-11 P1). Saturate; the grammar
-                // resolves an unrepresentable `last:` to the EMPTY range.
-                let n = wordToInt(nStr) ?? Int(nStr)
-                let totalDays = n.map { daysFor(n: $0, unit: unit) } ?? Int.max
-                // Saturating widen: `Int.max + 1` and `Int(Double(Int.max)
-                // * 1.5)` both TRAP (same codex P1 — the daysFor clamp
-                // alone just moved the crash one line down).
-                let widened: Int
-                if isFuzzy {
-                    let scaled = Double(totalDays) * 1.5
-                    widened = scaled >= Double(Int.max) ? Int.max : Int(scaled)
-                } else {
-                    let (sum, overflow) = totalDays
-                        .addingReportingOverflow(max(totalDays / 4, 1))
-                    widened = overflow ? Int.max : sum
-                }
-                let op = "last:\(widened)d"
-                let stripped = strippingMatch(in: input, fullRange: m.range)
-                // The REST of the phrase vocabulary still constrains —
-                // "today and 90 days ago" kept only one of its two
-                // recognized constraints (codex round-12 P2). The grammar
-                // intersects multiple date operators, so an impossible
-                // combination executes as the EMPTY range.
-                let (phraseOps, remainder) = collectPhraseOps(in: stripped)
-                let ops = ([op] + phraseOps).joined(separator: " ")
-                return (ops, remainder)
+        let regex = try? NSRegularExpression(pattern: NeedleCallValidator.agoShapePattern)
+        let range = NSRange(input.startIndex..., in: input)
+        let matches = regex?.matches(in: input, range: range) ?? []
+        let working = matches.isEmpty ? input : regex?.stringByReplacingMatches(
+            in: input, range: range, withTemplate: " ") ?? input
+        let (phraseOps, remainder) = collectPhraseOps(in: working)
+
+        // Preserve the widened rolling window for a lone "N units ago".
+        if matches.count == 1, phraseOps.isEmpty, let match = matches.first,
+           let nRange = Range(match.range(at: 1), in: input),
+           let unitRange = Range(match.range(at: 2), in: input) {
+            let count = input[nRange].lowercased()
+            let unit = input[unitRange].lowercased()
+            let n = wordToInt(count) ?? Int(count)
+            let totalDays = n.map { daysFor(n: $0, unit: unit) } ?? Int.max
+            // Saturating widen: `Int.max + 1` and `Int(Double(Int.max)
+            // * 1.5)` both TRAP (codex round-12 P1 — the daysFor clamp
+            // alone just moved the crash one line down).
+            let widened: Int
+            if isFuzzy {
+                let scaled = Double(totalDays) * 1.5
+                widened = scaled >= Double(Int.max) ? Int.max : Int(scaled)
+            } else {
+                let (sum, overflow) = totalDays
+                    .addingReportingOverflow(max(totalDays / 4, 1))
+                widened = overflow ? Int.max : sum
             }
+            return ("last:\(widened)d", remainder)
         }
 
-        // "last week", "this week", "this month", etc. — CALENDAR periods,
-        // emitted as calendar operators the query grammar resolves through
-        // DateParser (the quoted forms parse under every date operator —
-        // pinned by the suggestion round-trip test). The old rolling
-        // approximations ("last week" → `last:14d`) admitted CURRENT-week
-        // rows into "photos last week" (codex round-6 P2, 2026-12-10).
-        // "recently" stays a rolling 30 days by design — it names no
-        // calendar period.
-        // EVERY matched phrase constrains — the first-match rule emitted
-        // `on:yesterday` alone for "today and yesterday" even though their
-        // intersection is empty (codex round-12 P2).
-        let (ops, remainder) = collectPhraseOps(in: input)
-        if !ops.isEmpty { return (ops.joined(separator: " "), remainder) }
-
-        return (nil, input)
+        // With other constraints, center each span as in Needle. A rolling
+        // lookback would include today even for "today and 90 days ago".
+        var ops: [String] = []
+        for match in matches {
+            guard let span = Range(match.range, in: input),
+                  let window = NLAgent.extractCenteredWindow(
+                    fromQuery: String(input[span]), now: now, padDays: 3),
+                  let lo = Calendar.current.dateInterval(of: .day, for: window.lower),
+                  let hi = Calendar.current.dateInterval(of: .day, for: window.upper),
+                  lo.start < hi.end,
+                  let pair = DateParser.keywordDateOperators(reproducing: lo.start...hi.end)
+            else { return ("on:invalid", remainder) }
+            ops.append(pair)
+        }
+        ops += phraseOps
+        return ops.isEmpty ? (nil, input) : (ops.joined(separator: " "), remainder)
     }
 
     /// All calendar-phrase operators present in `input`, with every matched

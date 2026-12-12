@@ -3152,3 +3152,113 @@ final class SearchDateReviewRound13Tests: XCTestCase {
         XCTAssertNil(DateParser.parseStrictTimestampBounds("٢٠٠٠-12-31T23:59:59Z"))
     }
 }
+
+final class SearchDateReviewRound14Tests: XCTestCase {
+
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+
+    private var localGregorian: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = Calendar.current.timeZone
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }
+
+    func testBuilderCollectsEveryAgoConstraint() throws {
+        let now = utc.date(from: DateComponents(year: 2026, month: 9, day: 18, hour: 12))!
+        let (op1, _) = RuleBasedQueryBuilder.extractDate(
+            from: "today and 90 days ago", isFuzzy: false, now: now)
+        let ops1 = try XCTUnwrap(op1)
+        XCTAssertTrue(ops1.contains("on:today"), ops1)
+        XCTAssertTrue(ops1.contains("after:"), ops1)
+        XCTAssertTrue(ops1.contains("before:"), ops1)
+        XCTAssertFalse(ops1.contains("last:"), ops1)
+        let p1 = MessageSearch.parseQuery("x \(ops1)", contacts: nil, now: now)
+        XCTAssertTrue(p1.dateConstraintIsEmpty || p1.dateRange.map {
+            $0.lowerBound >= $0.upperBound } == true,
+            "90 days ago centered cannot include today: \(ops1)")
+
+        let (op2, stripped2) = RuleBasedQueryBuilder.extractDate(
+            from: "3 years ago and 3 weeks ago", isFuzzy: false, now: now)
+        let ops2 = try XCTUnwrap(op2)
+        XCTAssertEqual(ops2.components(separatedBy: "after:").count - 1, 2, ops2)
+        XCTAssertEqual(ops2.components(separatedBy: "before:").count - 1, 2, ops2)
+        XCTAssertFalse(stripped2.lowercased().contains("ago"), stripped2)
+        let p2 = MessageSearch.parseQuery("x \(ops2)", contacts: nil, now: now)
+        XCTAssertTrue(p2.dateConstraintIsEmpty || p2.dateRange.map {
+            $0.lowerBound >= $0.upperBound } == true, ops2)
+
+        // A LONE ago keeps its rolling form.
+        let (lone, _) = RuleBasedQueryBuilder.extractDate(
+            from: "3 weeks ago", isFuzzy: false, now: now)
+        XCTAssertTrue(try XCTUnwrap(lone).hasPrefix("last:"), lone ?? "nil")
+    }
+
+    func testFractionalRollingBoundsBeatWiderTimestamps() throws {
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000.125)
+        let rolling = try XCTUnwrap(MessageSearch.parseQuery(
+            "last:7d", contacts: nil, now: now).dateRange)
+        let mixed = MessageSearch.parseQuery(
+            "last:7d after:2020-01-01T00:00:00Z before:2027-01-01T00:00:00Z",
+            contacts: nil, now: now)
+        XCTAssertEqual(mixed.dateRange, rolling)
+        let (lo, hi) = MessageSearch.exactBounds(
+            for: .range(rolling), parsedLower: mixed.exactNanoLower, parsedUpper: mixed.exactNanoUpper)
+        let (_, direct) = MessageSearch.dateClause(
+            constraint: .range(rolling), exactLowerNanos: lo, exactUpperNanos: hi)
+        let (_, indexed) = FTSSearcher.metaDateClause(
+            rolling, exactLowerNanos: lo, exactUpperNanos: hi)
+        for args in [direct, indexed] {
+            XCTAssertEqual(args[0] as? Int64, MessageDate.nanosecondsSinceMacEpoch(from: rolling.lowerBound))
+            XCTAssertEqual(args[1] as? Int64, MessageDate.nanosecondsSinceMacEpoch(from: now))
+        }
+    }
+
+    @MainActor
+    func testChronologicalRetryKeepsCompoundDates() async throws {
+        let spy = NLStubFallbackRoutingTests.SpyTools(contactNames: ["Fixture"])
+        let agent = NLAgent(runtime: NLStubFallbackRoutingTests.GarbageRuntime(), tools: spy)
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        _ = await agent.answer(userQuery: "find my argument with Fixture today and 90 days ago", now: now)
+        XCTAssertEqual(spy.capturedQueries.count, 2)
+        let retry = try XCTUnwrap(spy.capturedQueries.last)
+        XCTAssertTrue(MessageSearch.parseQuery(retry, contacts: nil, now: now).dateConstraintIsEmpty, retry)
+    }
+
+    func testScopedDistinctDatesSharingAPrefix() throws {
+        let now = localGregorian.date(from: DateComponents(year: 2026, month: 9, day: 18))!
+        for query in ["in May and in May 2024", "on May 1 and on May 1, 2024"] {
+            let (range, _) = ScopedPersonQuery.parseWindow(from: query, now: now, calendar: localGregorian)
+            let result = try XCTUnwrap(range)
+            XCTAssertEqual(result.lowerBound, result.upperBound, query)
+        }
+    }
+
+    func testScopedDashRangesAndSingleDayCalendar() throws {
+        let now = localGregorian.date(from: DateComponents(year: 2026, month: 9, day: 18))!
+        for query in ["May 1–May 10", "May 1-May 10"] {
+            let (range, _) = ScopedPersonQuery.parseWindow(from: query, now: now, calendar: localGregorian)
+            let result = try XCTUnwrap(range)
+            XCTAssertEqual(result.lowerBound, localGregorian.date(from: DateComponents(year: 2026, month: 5, day: 1)))
+            XCTAssertEqual(result.upperBound, localGregorian.date(from: DateComponents(year: 2026, month: 5, day: 11)))
+        }
+        var tokyo = localGregorian
+        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        let (day, _) = ScopedPersonQuery.parseWindow(
+            from: "what did I say to Fixture on May 1", now: now, calendar: tokyo)
+        XCTAssertEqual(day?.lowerBound, tokyo.date(from: DateComponents(year: 2026, month: 5, day: 1)))
+    }
+
+    func testSentenceInitialMayIsNotABodyTerm() {
+        let args = NeedleCallValidator.arguments(
+            for: "countMessages", query: "May I see my messages from last week",
+            modelArgs: [:], contactNames: [], now: Date(timeIntervalSinceReferenceDate: 800_000_000))
+        XCTAssertEqual(args["in"]?.asString, "last_week")
+        XCTAssertFalse(args["query"]?.asString?.lowercased().contains("may") == true)
+    }
+}

@@ -286,11 +286,14 @@ enum NeedleCallValidator {
         // RESCUE month names the rule builder's stopword list ate: "may" is
         // a modal verb there, so "how many messages mentioned May last
         // week" lost its only body term and counted the whole week (codex
-        // round-11 P2). After span-stripping, a surviving standalone month
-        // token is body text by construction.
+        // round-11 P2).
         if hasDate {
             let have = Set(filtered.map(normalized))
-            for raw in stripped.split(whereSeparator: { !$0.isLetter }) {
+            // Sentence capitalization doesn't make "May I ..." a body term.
+            // Remove only the request prefix so "mentioned May" still works.
+            let body = stripped.replacingOccurrences(
+                of: #"(?i)^\s*may\s+(?:i|we|you)\b"#, with: "", options: .regularExpression)
+            for raw in body.split(whereSeparator: { !$0.isLetter }) {
                 let token = String(raw)
                 let lower = token.lowercased()
                 guard DateParser.monthIndex(lower) != nil,
@@ -614,8 +617,9 @@ enum NeedleCallValidator {
         dateArgument(query, now: now)
     }
 
-    static func explicitWindow(in query: String, now: Date) -> String? {
-        let all = explicitDateWindows(in: query, now: now)
+    /// Leave lone days to the scoped reader's supplied calendar.
+    static func boundedDateWindow(in query: String, now: Date) -> String? {
+        let all = explicitDateWindowsWithSpans(in: query, now: now, includeSingle: false).windows
         if all.isEmpty { return nil }
         if all.count == 1 { return all[0] }
         return intersectionWindow(of: all, now: now)
@@ -627,12 +631,8 @@ enum NeedleCallValidator {
     /// (empty) intersection (codex round-10 P2, 2026-12-11). A matcher only
     /// claims text no earlier matcher consumed, preserving the round-5
     /// pair-before-connected ordering within a single query.
-    private static func explicitDateWindows(in query: String, now: Date) -> [String] {
-        explicitDateWindowsWithSpans(in: query, now: now).windows
-    }
-
     private static func explicitDateWindowsWithSpans(
-        in query: String, now: Date
+        in query: String, now: Date, includeSingle: Bool = true
     ) -> (windows: [String], consumed: [NSRange]) {
         let endpoint = dateEndpointPattern
         var consumed: [NSRange] = []
@@ -723,6 +723,7 @@ enum NeedleCallValidator {
             return "0001-01-01..\(isoDate(inclusive))"
         }
 
+        guard includeSingle else { return (results, consumed) }
         let single = "(?i)\\b(?:on|in|during)\\s+(\(endpoint))\\b"
         scan(single, groups: 1) { values in
             guard let bounds = endpointBounds(values[0], now: now, preferredYear: nil) else {

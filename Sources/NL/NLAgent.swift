@@ -481,7 +481,10 @@ public final class NLAgent: Sendable {
             // would be visible. The chronological-dump-from-around-
             // the-target shape mirrors what `readMessages` does on
             // the ReAct path (Tools.swift).
-            if let window = Self.extractCenteredWindow(fromQuery: userQuery, now: now, padDays: 2),
+            // Only replace a lone rolling lookback. Compound ago queries
+            // already carry every centered window and calendar constraint.
+            if built.dateOperator?.hasPrefix("last:") == true,
+               let window = Self.extractCenteredWindow(fromQuery: userQuery, now: now, padDays: 2),
                window.lower < window.upper,
                let ops = DateParser.keywordDateOperators(reproducing: window.lower...window.upper) {
                 // `keywordDateOperators` widens mid-day bounds OUTWARD to
@@ -585,7 +588,7 @@ public final class NLAgent: Sendable {
         now: Date,
         padDays: Int = 5
     ) -> (lower: Date, upper: Date)? {
-        let pattern = #"(?i)(?:about|around|maybe|approximately|roughly)?\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(day|week|month|year)s?\s+(?:ago|back)"#
+        let pattern = NeedleCallValidator.agoShapePattern
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let nsRange = NSRange(query.startIndex..., in: query)
         guard let m = regex.firstMatch(in: query, range: nsRange),

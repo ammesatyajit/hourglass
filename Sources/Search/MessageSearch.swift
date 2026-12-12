@@ -1038,6 +1038,9 @@ public struct MessageSearch: Sendable {
                 combined = r
             }
         }
+        // Keep the intersection before timestamps. A rolling window can
+        // win either side with a fractional bound, just like a timestamp.
+        let rangeBounds = combined
         var exactNanoLower: Int64? = nil
         var exactNanoUpper: Int64? = nil
         for (op, d, nanos) in dateInstants {
@@ -1079,15 +1082,19 @@ public struct MessageSearch: Sendable {
             }
         }
 
-        // Snap the exact cutoffs to the FINAL combined bounds: when a
-        // whole-second range bound (a day edge, a sentinel) won the
-        // intersection, the exact conjunct must carry THAT bound, so the
-        // engines can substitute the exact values for the rounded Date
-        // conversion wholesale — the rounded conversion of `before:T`'s
-        // ceil dropped the final eligible nanosecond (codex round-12 P2).
+        // Intersect timestamp cutoffs with the same stored bounds a
+        // standalone rolling query would use. Avoid rounding a timestamp's
+        // own outward Date back to storage units. The final snap also
+        // handles whole-day edges introduced by on:<timestamp>.
         if !contradictory, let c = combined {
-            if let lo = exactNanoLower { exactNanoLower = snappedExactLower(c.lowerBound, instantNanos: lo) }
-            if let hi = exactNanoUpper { exactNanoUpper = snappedExactUpper(c.upperBound, instantNanos: hi) }
+            if let lo = exactNanoLower {
+                let floor = rangeBounds.map { MessageDate.nanosecondsSinceMacEpoch(from: $0.lowerBound) }
+                exactNanoLower = snappedExactLower(c.lowerBound, instantNanos: max(lo, floor ?? lo))
+            }
+            if let hi = exactNanoUpper {
+                let ceiling = rangeBounds.map { MessageDate.nanosecondsSinceMacEpoch(from: $0.upperBound) }
+                exactNanoUpper = snappedExactUpper(c.upperBound, instantNanos: min(hi, ceiling ?? hi))
+            }
         }
 
         return ParsedQuery(
@@ -2196,8 +2203,8 @@ public struct MessageSearch: Sendable {
     /// The exact integer-ns value of a FINAL combined lower bound. A
     /// whole-second Date converts exactly; take the stricter of it and the
     /// instant cutoff (an `after:` whose floor TIES the whole second can
-    /// still owe one more nanosecond). A non-whole bound can only be an
-    /// instant's own Date, whose exact value IS `instantNanos`.
+    /// still owe one more nanosecond). Fractional rolling bounds have
+    /// already been intersected with the timestamp in parseQuery.
     static func snappedExactLower(_ bound: Date, instantNanos: Int64) -> Int64 {
         let t = bound.timeIntervalSinceReferenceDate
         guard t == t.rounded() else { return instantNanos }

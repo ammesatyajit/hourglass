@@ -308,31 +308,15 @@ public enum ScopedPersonQuery {
         // 2026-12-11; the bridge itself is codex round-8 P2). Resolution
         // goes through `resolveDateArg` so a contradictory or unresolvable
         // expression arrives as the EMPTY window, never a dropped filter.
-        // "to" and ".." are range connectors too — without them the
-        // single-day branch consumed the FIRST endpoint of "May 1 to
-        // May 10" and of "2024-05-01..2024-05-04" (codex round-12 P2).
-        // Both are gated on the needle actually finding a window, so a
-        // conversational "talk to Sam" never reaches resolveDateArg.
-        let operatorKeywords = #"(?i)(\b(between|after|before|since|until|through|thru|to)\b|\.\.)"#
-        if query.range(of: operatorKeywords, options: .regularExpression) != nil {
-            if let serialized = NeedleCallValidator.explicitWindow(in: query, now: now),
-               let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
-                return constrained(r, label: boundedWindowLabel(for: r, serialized: serialized),
-                                   remainder: query, now: now)
-            }
-            // The canonical wire form itself ("2024-05-01..2024-05-04")
-            // is not part of the needle's prose grammar; resolve it
-            // directly rather than letting the single-day branch keep
-            // its first endpoint (codex round-12 P2).
-            let wirePair = #"\b((?:19|20)\d{2}-\d{1,2}-\d{1,2})\.\.((?:19|20)\d{2}-\d{1,2}-\d{1,2})\b"#
-            if let pairRange = query.range(of: wirePair, options: .regularExpression) {
-                let serialized = String(query[pairRange])
-                if let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
-                    return constrained(r, label: "in \(serialized)",
-                                       remainder: strippingAll(serialized, from: query),
-                                       now: now)
-                }
-            }
+        // Skip the full endpoint grammar for ordinary single-day queries.
+        // A conversational "to" alone must not reroute a single day through
+        // the process calendar when the caller supplied a different zone.
+        let connectors = #"(?i)\b(?:between|after|before|since|until|through|thru|to)\b|\.\.|[-–—]"#
+        if query.range(of: connectors, options: .regularExpression) != nil,
+           let serialized = NeedleCallValidator.boundedDateWindow(in: query, now: now),
+           let r = NLAgent.resolveDateArg(["in": .string(serialized)], now: now) {
+            return constrained(r, label: boundedWindowLabel(for: r, serialized: serialized),
+                               remainder: query, now: now)
         }
 
         // 1c. Explicit single dates — "on 2024-04-05", "on March 1st[, 2024]".
@@ -459,7 +443,10 @@ public enum ScopedPersonQuery {
     /// intersected the supplied calendar's day with the process
     /// calendar's and returned an eight-hour slice; codex round-12 P3).
     private static func strippingAll(_ phrase: String, from query: String) -> String {
+        // A date with an explicit year is a separate constraint even
+        // when it starts with the same month or day as the first one.
         let pattern = "(?i)\\b\(NSRegularExpression.escapedPattern(for: phrase))\\b"
+            + #"(?!,?\s+\d{4}\b)"#
         return query.replacingOccurrences(
             of: pattern, with: " ", options: .regularExpression)
     }
