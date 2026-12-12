@@ -111,6 +111,7 @@ public struct ContactDailySeries: Sendable {
 /// cannot re-introduce double-counting and needs no dedupe of its own.
 public struct GroupDailySeries: Sendable {
     public let chatRowID: Int64
+    public let memberRowIDs: [Int64]
     public let displayName: String
     public let chatAvatarData: Data?
     public let participantAvatars: [Data?]
@@ -121,6 +122,7 @@ public struct GroupDailySeries: Sendable {
 
     public init(
         chatRowID: Int64,
+        memberRowIDs: [Int64] = [],
         displayName: String,
         chatAvatarData: Data?,
         participantAvatars: [Data?],
@@ -128,6 +130,7 @@ public struct GroupDailySeries: Sendable {
         days: [DailyCount]
     ) {
         self.chatRowID = chatRowID
+        self.memberRowIDs = memberRowIDs.isEmpty ? [chatRowID] : memberRowIDs
         self.displayName = displayName
         self.chatAvatarData = chatAvatarData
         self.participantAvatars = participantAvatars
@@ -405,6 +408,7 @@ public struct DashboardAllTimeAggregate: Sendable {
             if s == 0 { continue }
             groupStats.append(DashboardStats.GroupStat(
                 chatRowID: series.chatRowID,
+                memberRowIDs: series.memberRowIDs,
                 displayName: series.displayName,
                 sentByYou: s,
                 total: t,

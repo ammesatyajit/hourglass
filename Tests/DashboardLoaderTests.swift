@@ -432,6 +432,45 @@ final class DashboardLoaderTests: XCTestCase {
         )
     }
 
+    func testPersonSearchSeparatesNamesAndIncludesEveryHandle() async throws {
+        let db = try makeSameNameContactsDatabase()
+        let contacts = sameNameAlexContacts()
+        let search = MessageSearch(database: db, contacts: contacts)
+        let stats = try DashboardLoader.loadAllTimeAggregateSync(
+            database: db, contacts: contacts, calendar: .current).recomputeForRange(nil)
+        let expected: [String: Set<Int64>] = [
+            "person:+15551110001": [50, 52],
+            "person:+15552220002": [51],
+            "handle:+15559990009": [53, 54],
+        ]
+        XCTAssertEqual(stats.topContacts.count, expected.count)
+        for person in stats.topContacts {
+            let ids = try await DashboardLoader.chatRowIDs(for: person, database: db)
+            let query = try XCTUnwrap(SearchQueryBuilder.chats(ids))
+            let hits = try search.search(phrase: query)
+            XCTAssertEqual(Set(hits.map { $0.message.chatRowID }), expected[person.key])
+            XCTAssertEqual(hits.count, person.total)
+        }
+        XCTAssertNil(SearchQueryBuilder.chats([]))
+    }
+
+    func testUniquePersonSearchPreservesDirectAndSharedChats() async throws {
+        let db = try openFixture()
+        let handle = Handle(raw: "+15551234567")
+        let contact = Contact(displayName: "Taylor", handles: [handle])
+        let contacts = ResolvedContacts(byHandle: [handle: contact], allContacts: [contact])
+        let search = MessageSearch(database: db, contacts: contacts)
+        let stats = try await db.dbQueue.read { sql in
+            try DashboardLoader.loadTopContacts(db: sql, dateRange: nil, contacts: contacts)
+        }
+        let person = try XCTUnwrap(stats.first { $0.displayName == contact.displayName })
+        let ids = try await DashboardLoader.chatRowIDs(for: person, database: db)
+        XCTAssertEqual(ids, [1, 2, 4])
+        let query = try XCTUnwrap(SearchQueryBuilder.chats(ids))
+        let old = try search.search(phrase: SearchQueryBuilder.oneOnOne(name: contact.displayName))
+        XCTAssertEqual(try search.search(phrase: query).map { $0.message.id }, old.map { $0.message.id })
+    }
+
     /// P1 #6 (dashboard half): two genuinely different contacts who share
     /// a display name must stay TWO leaderboard rows with their own
     /// counts — the old `name:` keying folded them into one. On-screen
@@ -1598,6 +1637,7 @@ final class DashboardLoaderTests: XCTestCase {
                 CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
                 CREATE TABLE message (
                     ROWID INTEGER PRIMARY KEY,
+                    guid TEXT, text TEXT, attributedBody BLOB,
                     handle_id INTEGER,
                     is_from_me INTEGER NOT NULL DEFAULT 0,
                     date INTEGER,
@@ -1696,6 +1736,38 @@ final class DashboardLoaderTests: XCTestCase {
             (1041, 41, 1, nil, d1),
         ]
         return try makeGroupDatabase(setupSQL: setupSQL, messages: messages)
+    }
+
+    func testGroupSearchKeepsMergedIDsAndSeparatesUnnamedAndDisjointGroups() throws {
+        let db = try makeSplitGroupDatabase()
+        let search = MessageSearch(database: db, contacts: emptyContacts)
+        let snapshot = try db.dbQueue.read { sql in
+            try DashboardLoader.loadTopGroups(db: sql, dateRange: nil, contacts: emptyContacts)
+        }
+        let aggregate = try DashboardLoader.loadAllTimeAggregateSync(
+            database: db, contacts: emptyContacts, calendar: .current)
+        let expected: [Int64: Set<Int64>] = [11: [10, 11], 20: [20], 21: [21], 40: [40], 41: [41]]
+        for groups in [snapshot, aggregate.recomputeForRange(nil).topGroups] {
+            XCTAssertEqual(groups.count, expected.count)
+            for group in groups {
+                let query = try XCTUnwrap(SearchQueryBuilder.chats(group.memberRowIDs))
+                let hits = try search.search(phrase: query)
+                XCTAssertEqual(Set(hits.map { $0.message.chatRowID }), expected[group.chatRowID])
+                XCTAssertEqual(hits.count, group.total)
+            }
+        }
+
+        // Only chat 11 has activity on day two. Search still spans both eras.
+        let start = MessageDate.date(fromRaw: Self.groupDBDay2)
+        let window = start...start.addingTimeInterval(4 * 3600)
+        let dayTwo = try db.dbQueue.read { sql in
+            try DashboardLoader.loadTopGroups(db: sql, dateRange: window, contacts: emptyContacts)
+        }
+        for groups in [dayTwo, aggregate.recomputeForRange(window).topGroups] {
+            let group = try XCTUnwrap(groups.first)
+            XCTAssertEqual(group.total, 4)
+            XCTAssertEqual(SearchQueryBuilder.chats(group.memberRowIDs), "chatid:10,11 ")
+        }
     }
 
     /// End-to-end: `loadTopGroups` must show ONE "Trip Planning" row with

@@ -281,24 +281,22 @@ enum DashboardPage: String, CaseIterable, Identifiable, Hashable {
 
 // MARK: - Query builder
 
-/// Tiny helper for building well-formed search queries from row data.
-/// Centralized so the call sites read declaratively and the quoting rules live
-/// in one place.
-///
-/// We always wrap the value in quotes — names commonly contain spaces ("Henry
-/// Wu", "Amma Satyajit") and the parser's quote handling is well-tested. The
-/// trailing space lets the user keep typing additional terms (e.g. `chat:"Henry"
-/// cactus`).
+/// Keep a trailing space so users can continue typing in the panel.
 enum SearchQueryBuilder {
-    /// `with:"<name>"` — scopes the search to **any chat (1:1 OR group) the
-    /// named person participates in**. Used for the people-row click.
+    /// Never turn a missing identity into an unscoped search.
+    static func chats(_ rowIDs: [Int64]) -> String? {
+        guard !rowIDs.isEmpty else { return nil }
+        return "chatid:\(rowIDs.sorted().map(String.init).joined(separator: ",")) "
+    }
+
+    /// Name-based queries are broad and cannot identify leaderboard rows.
     static func oneOnOne(name: String) -> String {
         let escaped = quoteEscape(name)
         return "with:\"\(escaped)\" "
     }
 
     /// `in:"<name>"` — scopes to a **specific named chat** by case-insensitive
-    /// substring on its display name. Used for the groups-row click.
+    /// substring on its display name.
     static func anyChat(name: String) -> String {
         let escaped = quoteEscape(name)
         return "in:\"\(escaped)\" "

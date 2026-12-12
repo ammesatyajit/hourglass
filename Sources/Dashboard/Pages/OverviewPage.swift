@@ -82,13 +82,7 @@ struct OverviewPage: View {
     private func profileCard(for entry: TopListEntry) -> ContactProfileCard {
         var avatar: Data? = nil
         if case .person(let bytes) = entry.avatar { avatar = bytes }
-        // Search by the stat's PURE display name, resolved by key — not
-        // the row label. Today they're identical, but the person-identity
-        // re-keying gives on-screen labels a disambiguation hint
-        // ("Alex Lee (…0100)") that matches nothing in the search
-        // operators. (Codex review, 2026-12-08.)
-        let searchName = viewModel.stats?.topContacts
-            .first(where: { $0.key == entry.id })?.displayName ?? entry.displayName
+        let contact = viewModel.stats?.topContacts.first { $0.key == entry.id }
         // A FAILED aggregate preload is terminal — show "unavailable",
         // never an eternal spinner.
         let aggregateFailed = viewModel.allTimeAggregateUnavailable
@@ -101,7 +95,12 @@ struct OverviewPage: View {
             historyUnavailable: aggregateFailed,
             onSearch: {
                 profilePersonKey = nil
-                runSearch(SearchQueryBuilder.oneOnOne(name: searchName))
+                guard let contact, let database = viewModel.database else { return }
+                Task {
+                    guard let ids = try? await DashboardLoader.chatRowIDs(for: contact, database: database),
+                          let query = SearchQueryBuilder.chats(ids) else { return }
+                    runSearch(query)
+                }
             },
             onClose: { profilePersonKey = nil }
         )
@@ -237,12 +236,6 @@ struct OverviewPage: View {
                 // Open the texting profile anchored to the clicked row.
                 // The old jump-to-search action lives on as the card's
                 // "Search messages" button, so no capability is lost.
-                // (The card resolves its search by stat KEY → pure
-                // display name, so the hinted row label never leaks
-                // into the search query. KNOWN LIMIT, search half of
-                // P1 #6, other slice: a name query still unifies
-                // same-named people — search has no person-scoped
-                // primitive yet.)
                 profilePersonKey = entry.id
             },
             actionTooltip: "View texting profile",
@@ -301,7 +294,9 @@ struct OverviewPage: View {
             secondaryRightLabel: nil,
             emptyMessage: "No group chats in this window.",
             onSelect: { entry in
-                runSearch(SearchQueryBuilder.anyChat(name: entry.displayName))
+                guard let group = stats.topGroups.first(where: { "group:\($0.chatRowID)" == entry.id }),
+                      let query = SearchQueryBuilder.chats(group.memberRowIDs) else { return }
+                runSearch(query)
             },
             actionTooltip: "Search this group",
             shareMessage: { rank, _ in

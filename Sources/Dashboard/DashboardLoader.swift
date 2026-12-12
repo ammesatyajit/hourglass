@@ -968,6 +968,30 @@ public enum DashboardLoader {
         return first
     }
 
+    /// Preserve the old with: scope (direct and shared chats), using only
+    /// the selected person's normalized handles. Read membership on demand,
+    /// off the main thread, without scanning any messages.
+    static func chatRowIDs(
+        for contact: DashboardStats.ContactStat, database: ChatDatabase
+    ) async throws -> [Int64] {
+        let handles = Set(contact.handles)
+        guard !handles.isEmpty else { return [] }
+        return try await database.dbQueue.read { db in
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT j.chat_id, h.id
+                FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id
+                """)
+            var ids = Set<Int64>()
+            while let row = try rows.next() {
+                if let raw: String = row["id"], handles.contains(Handle.normalize(raw)),
+                   let id: Int64 = row["chat_id"] {
+                    ids.insert(id)
+                }
+            }
+            return ids.sorted()
+        }
+    }
+
     static func loadTopContacts(
         db: Database,
         dateRange: ClosedRange<Date>?,
@@ -1473,6 +1497,24 @@ public enum DashboardLoader {
             ))
         }
 
+        // Search opens the entire conversation. A re-homed sibling may
+        // have no activity in the selected window, so include it as a
+        // zero-count merge candidate under the usual membership policy.
+        if dateRange != nil {
+            let active = Set(flat.map(\.rowID))
+            let names = Set(flat.compactMap { $0.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) })
+            let candidates = try Row.fetchCursor(db, sql: """
+                SELECT ROWID, display_name FROM chat WHERE style = 43 AND display_name IS NOT NULL
+                """)
+            while let row = try candidates.next() {
+                let id: Int64 = row["ROWID"]
+                let name: String = row["display_name"]
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !active.contains(id), !trimmed.isEmpty, names.contains(trimmed) else { continue }
+                flat.append(SplitGroupRow(rowID: id, displayName: name, sent: 0, total: 0))
+            }
+        }
+
         // Merge split rows, drop merged groups the user never sent in
         // (the post-merge replacement for the SQL `HAVING sent > 0` —
         // summed across member rows, so a receive-only splinter can't
@@ -1487,7 +1529,7 @@ public enum DashboardLoader {
         let memberHandles = try loadChatHandleSets(db: db, chatRowIDs: mergeCandidateIDs)
         let lifetimeTotals = try loadLifetimeGroupTotals(db: db, chatRowIDs: mergeCandidateIDs)
         var mergedAll = mergeSplitGroupRows(
-            flat,
+            flat.filter { $0.total > 0 || lifetimeTotals[$0.rowID] != nil },
             memberHandles: memberHandles,
             lifetimeTotals: lifetimeTotals
         )
@@ -1583,6 +1625,7 @@ public enum DashboardLoader {
 
             stats.append(DashboardStats.GroupStat(
                 chatRowID: rowID,
+                memberRowIDs: group.memberRowIDs,
                 displayName: label,
                 sentByYou: sent,
                 total: total,
@@ -2393,6 +2436,7 @@ public enum DashboardLoader {
                 .sorted { $0.dayIndex < $1.dayIndex }
             out.append(GroupDailySeries(
                 chatRowID: rowID,
+                memberRowIDs: group.memberRowIDs,
                 displayName: label,
                 chatAvatarData: chatAvatar,
                 participantAvatars: participantAvatars,

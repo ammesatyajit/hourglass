@@ -90,8 +90,7 @@ public struct DashboardStats: Sendable {
 
         /// What the leaderboard row shows: the display name, suffixed
         /// with the hint only when a same-name collision is on screen.
-        /// Search handoffs and share cards should keep using the pure
-        /// `displayName`.
+        /// Shares show the pure name. Search uses the row's handles.
         public var displayLabel: String {
             guard let disambiguator, !disambiguator.isEmpty else { return displayName }
             return "\(displayName) (\(disambiguator))"
@@ -152,6 +151,9 @@ public struct DashboardStats: Sendable {
     ///   don't compute the composite.
     public struct GroupStat: Sendable, Equatable, Identifiable {
         public let chatRowID: Int64
+        /// All chat rows behind this group. The canonical ID remains the
+        /// identity for presentation, photos and sharing.
+        public let memberRowIDs: [Int64]
         public let displayName: String
         public let sentByYou: Int
         public let total: Int
@@ -164,12 +166,14 @@ public struct DashboardStats: Sendable {
 
         public var id: Int64 { chatRowID }
 
-        public init(chatRowID: Int64, displayName: String,
+        public init(chatRowID: Int64, memberRowIDs: [Int64] = [],
+                    displayName: String,
                     sentByYou: Int, total: Int,
                     chatAvatarData: Data? = nil,
                     participantAvatars: [Data?] = [],
                     participantHandles: [String] = []) {
             self.chatRowID = chatRowID
+            self.memberRowIDs = memberRowIDs.isEmpty ? [chatRowID] : memberRowIDs
             self.displayName = displayName
             self.sentByYou = sentByYou
             self.total = total
