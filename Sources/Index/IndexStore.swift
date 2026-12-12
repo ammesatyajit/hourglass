@@ -223,6 +223,7 @@ public final class IndexStore: @unchecked Sendable {
         let files: SyncFiles
         let state: [Row]
         let mirrorVersion: Int64
+        let localChanges: Int
         let sampledAt: ContinuousClock.Instant
         let lastIndexed: Int64
     }
@@ -242,11 +243,16 @@ public final class IndexStore: @unchecked Sendable {
               let snapshot = try? dbQueue.read({ db -> SyncSnapshot? in
                   guard let version = try Int64.fetchOne(db, sql: "PRAGMA data_version"),
                         let state = try Self.syncState(db),
-                        let checkpoint = state.first(where: { ($0["key"] as String) == StateKey.lastIndexedROWID.rawValue }),
+                        !state.contains(where: {
+                            ($0["key"] as String) == StateKey.rebuildRequested.rawValue && ($0["value"] as String?) == "1"
+                        }),
+                        let checkpoint = state.first(where: {
+                            ($0["key"] as String) == StateKey.lastIndexedROWID.rawValue
+                        }),
                         let raw: String = checkpoint["value"], let last = Int64(raw)
                   else { return nil }
                   return SyncSnapshot(files: files, state: state, mirrorVersion: version,
-                                      sampledAt: sampledAt, lastIndexed: last)
+                                      localChanges: db.totalChangesCount, sampledAt: sampledAt, lastIndexed: last)
               }) else { return }
         verificationLock.lock()
         syncSnapshot = snapshot
@@ -269,7 +275,7 @@ public final class IndexStore: @unchecked Sendable {
 
     func unchangedSinceSync(files: SyncFiles?, url: URL) -> Bool {
         verificationLock.lock()
-        let cached = syncSnapshot
+        let cached = rebuildRequestedInMemory ? nil : syncSnapshot
         verificationLock.unlock()
         // A late edit or deletion can leave the tail unchanged. Never renew
         // this deadline on a cache hit.
@@ -277,8 +283,11 @@ public final class IndexStore: @unchecked Sendable {
               cached.sampledAt.duration(to: .now) < .seconds(300),
               Self.liveTail(url) == cached.lastIndexed else { return false }
         return (try? dbQueue.read { db in
+            // data_version covers other writers. The queue's change count
+            // covers our own writes, including backfill, which may leave
+            // all checkpoint and repair state unchanged.
             try Int64.fetchOne(db, sql: "PRAGMA data_version") == cached.mirrorVersion
-                && Self.syncState(db) == cached.state
+                && (db.totalChangesCount == cached.localChanges || Self.syncState(db) == cached.state)
         }) == true
     }
 

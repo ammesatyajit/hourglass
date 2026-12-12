@@ -508,8 +508,7 @@ public enum IndexBuilder {
     ) throws -> Int64 {
         let sampledAt = ContinuousClock.now
         let files = IndexStore.SyncFiles(chatDBURL)
-        if store.unchangedSinceSync(files: files, url: chatDBURL),
-           !store.isRebuildRequested() { return 0 }
+        if store.unchangedSinceSync(files: files, url: chatDBURL) { return 0 }
         let identityAtStart = sourceFileIdentity(of: chatDBURL)
         let last = try store.lastIndexedROWID()
 
