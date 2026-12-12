@@ -32,6 +32,7 @@
 
 import Foundation
 import GRDB
+import SQLite3
 
 public final class IndexStore: @unchecked Sendable {
 
@@ -222,6 +223,8 @@ public final class IndexStore: @unchecked Sendable {
         let files: SyncFiles
         let state: [Row]
         let mirrorVersion: Int64
+        let sampledAt: ContinuousClock.Instant
+        let lastIndexed: Int64
     }
     private var syncSnapshot: SyncSnapshot?
 
@@ -234,23 +237,45 @@ public final class IndexStore: @unchecked Sendable {
         return try Row.fetchAll(db, sql: "SELECT key, value FROM index_state ORDER BY key")
     }
 
-    func rememberSync(files: SyncFiles?, url: URL) {
+    func rememberSync(files: SyncFiles?, url: URL, sampledAt: ContinuousClock.Instant = .now) {
         guard let files, SyncFiles(url) == files,
               let snapshot = try? dbQueue.read({ db -> SyncSnapshot? in
                   guard let version = try Int64.fetchOne(db, sql: "PRAGMA data_version"),
-                        let state = try Self.syncState(db) else { return nil }
-                  return SyncSnapshot(files: files, state: state, mirrorVersion: version)
+                        let state = try Self.syncState(db),
+                        let checkpoint = state.first(where: { ($0["key"] as String) == StateKey.lastIndexedROWID.rawValue }),
+                        let raw: String = checkpoint["value"], let last = Int64(raw)
+                  else { return nil }
+                  return SyncSnapshot(files: files, state: state, mirrorVersion: version,
+                                      sampledAt: sampledAt, lastIndexed: last)
               }) else { return }
         verificationLock.lock()
         syncSnapshot = snapshot
         verificationLock.unlock()
     }
 
-    func unchangedSinceSync(files: SyncFiles?) -> Bool {
+    // WAL bytes can reach disk before SQLite publishes the commit. Open a
+    // fresh read-only handle for the tail probe and close it before returning
+    // so a restore between ticks never inherits a reader on the old sidecars.
+    private static func liveTail(_ url: URL) -> Int64? {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, "SELECT IFNULL(MAX(ROWID), 0) FROM message", -1, &statement, nil) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return sqlite3_column_int64(statement, 0)
+    }
+
+    func unchangedSinceSync(files: SyncFiles?, url: URL) -> Bool {
         verificationLock.lock()
         let cached = syncSnapshot
         verificationLock.unlock()
-        guard let cached, cached.files == files else { return false }
+        // A late edit or deletion can leave the tail unchanged. Never renew
+        // this deadline on a cache hit.
+        guard let cached, cached.files == files,
+              cached.sampledAt.duration(to: .now) < .seconds(300),
+              Self.liveTail(url) == cached.lastIndexed else { return false }
         return (try? dbQueue.read { db in
             try Int64.fetchOne(db, sql: "PRAGMA data_version") == cached.mirrorVersion
                 && Self.syncState(db) == cached.state

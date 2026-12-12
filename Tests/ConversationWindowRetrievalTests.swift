@@ -4983,6 +4983,47 @@ final class ConversationWindowRetrievalTests: XCTestCase {
         )
     }
 
+    func testQuietTickSeesPublishedAppendWithMatchingFileStamps() throws {
+        let (directory, url) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try makeSourceChatDB(at: url)
+        try enableWAL(source)
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        try appendSourceRow(source, rowID: 1, chatID: 1, body: "alpha",
+                            minuteOffset: 1, isFromMe: false, handleID: 1)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+        XCTAssertTrue(store.unchangedSinceSync(files: IndexStore.SyncFiles(url), url: url))
+
+        try appendSourceRow(source, rowID: 2, chatID: 1, body: "beta",
+                            minuteOffset: 2, isFromMe: false, handleID: 1)
+        // Pair the old ingest checkpoint with the final WAL stamps, exactly
+        // as if the write became visible only after ingest took its snapshot.
+        store.rememberSync(files: IndexStore.SyncFiles(url), url: url)
+        XCTAssertEqual(try IndexBuilder.catchUp(chatDBURL: url, store: store), 1)
+        XCTAssertEqual(try store.lastIndexedROWID(), 2)
+        XCTAssertEqual(try store.indexedRowCount(), 2)
+    }
+
+    func testQuietTickExpiresForLateEditWithUnchangedTail() throws {
+        let (directory, url) = try makeSourceDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try makeSourceChatDB(at: url)
+        try enableWAL(source)
+        let store = try IndexStore(url: directory.appending(path: "index.sqlite"))
+        try appendSourceRow(source, rowID: 1, chatID: 1, body: "alpha",
+                            minuteOffset: 1, isFromMe: false, handleID: 1)
+        _ = try IndexBuilder.buildFullIndex(chatDBURL: url, store: store)
+        try editMessageBody(source, rowID: 1, text: "beta", stamp: 710_000_000_000_000_000)
+        let files = IndexStore.SyncFiles(url)
+        store.rememberSync(files: files, url: url)
+        XCTAssertTrue(store.unchangedSinceSync(files: files, url: url))
+        store.rememberSync(files: files, url: url, sampledAt: .now - .seconds(300))
+        _ = try IndexBuilder.catchUp(chatDBURL: url, store: store)
+        XCTAssertEqual(try store.dbQueue.read { db in
+            try String.fetchOne(db, sql: "SELECT body FROM messages_fts WHERE rowid = 1")
+        }, "beta")
+    }
+
     func testQuietCacheInvalidatesForWALChangesAndRelaunch() throws {
         let (directory, url) = try makeSourceDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

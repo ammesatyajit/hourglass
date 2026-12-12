@@ -317,6 +317,7 @@ public enum IndexBuilder {
         // when the end-of-build stat agrees — a file renamed over the path
         // mid-build must not get the replacement's identity recorded
         // against the old file's rows (Codex round 7).
+        let sampledAt = ContinuousClock.now
         let files = IndexStore.SyncFiles(chatDBURL)
         let identityAtStart = Self.sourceFileIdentity(of: chatDBURL)
         let counterAtStart = Self.sourceChangeCounter(of: chatDBURL)
@@ -477,7 +478,7 @@ public enum IndexBuilder {
         // Mirror now describes the source we just read; drop any verdict
         // cached mid-build so the next check verifies the finished state.
         store.invalidateSourceVerification()
-        store.rememberSync(files: files, url: chatDBURL)
+        store.rememberSync(files: files, url: chatDBURL, sampledAt: sampledAt)
         return indexed
     }
 
@@ -495,10 +496,11 @@ public enum IndexBuilder {
         progress: (@Sendable (IndexProgress) -> Void)? = nil,
         allowProvenanceRetry: Bool = true
     ) throws -> Int64 {
+        let sampledAt = ContinuousClock.now
         let files = IndexStore.SyncFiles(chatDBURL)
-        let identityAtStart = sourceFileIdentity(of: chatDBURL)
-        if store.unchangedSinceSync(files: files),
+        if store.unchangedSinceSync(files: files, url: chatDBURL),
            !store.isRebuildRequested() { return 0 }
+        let identityAtStart = sourceFileIdentity(of: chatDBURL)
         let last = try store.lastIndexedROWID()
 
         // A checkpoint-zero store that nonetheless CONTAINS rows is a
@@ -1354,7 +1356,7 @@ public enum IndexBuilder {
         // agree and this is the ordinary tail update over just the new rows.
         try catchUpWindows(store: store, indexedThrough: maxROWIDSeen)
         if editIngestAdvanced {
-            store.rememberSync(files: files, url: chatDBURL)
+            store.rememberSync(files: files, url: chatDBURL, sampledAt: sampledAt)
         }
         return indexed
     }
