@@ -9,6 +9,53 @@
         <description>Hourglass updates feed.</description>
         <language>en</language>
         <item>
+            <title>Version 0.5.0</title>
+            <pubDate>Sun, 13 Dec 2026 07:58:11 +0000</pubDate>
+            <sparkle:version>11</sparkle:version>
+            <sparkle:shortVersionString>0.5.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <h3>I FIXED THE LAG</h3>
+                <p>Scrolling the <strong>People you text the most</strong> leaderboard is smooth now. Two things were behind it. Every row decoded and composited a full-resolution contact photo. And all 50 rows were built at once, each carrying its own hover tracking, tooltip, and popover machinery that macOS repositioned on every scroll frame. Photos are now cached as small thumbnails sized for where they're shown, and rows only exist while they're on screen. It uses less memory too.</p>
+                <p>Search got faster as well. On a 300,000-message test library, the first page of keyword results now comes back in about 70 ms (it was about 300 ms), and search stays fast while the index is rebuilding.</p>
+                <h4>New</h4>
+                <ul>
+                    <li><strong>Texting profiles.</strong> Click anyone on the leaderboard to see a contribution-style heatmap of your conversations with them.</li>
+                    <li><strong>Linked contacts.</strong> If you've linked cards together in Contacts.app, Hourglass now treats them as one person across the dashboard.</li>
+                </ul>
+                <h4>Fixes</h4>
+                <ul>
+                    <li><strong>Same-name contacts</strong> are no longer merged into one leaderboard row. When two people share a name, each row gets a short hint to tell them apart.</li>
+                    <li><strong>Split group chats</strong>, where iMessage files one group under several rows, are merged back into one row on the dashboard.</li>
+                    <li><strong>Date filters</strong>
+                        <ul>
+                            <li>Midnight belongs to exactly one day.</li>
+                            <li>"Last week" and "this month" follow the calendar, including daylight-saving changes.</li>
+                            <li>A date Hourglass can't understand now returns no results instead of silently searching your whole history.</li>
+                            <li>Ranges like "May 1–May 10" work, and "May I see my messages from last week" no longer searches for the word "may".</li>
+                        </ul>
+                    </li>
+                    <li><strong>Searching from the leaderboard</strong> opens that person's own conversations, even when someone else has the same name.</li>
+                    <li><strong>Ask</strong> recognizes every name on linked contact cards and counts each message once.</li>
+                    <li><strong>The 30-day dashboard</strong> counts whole local days and no longer shows lifetime totals when there's no recent activity.</li>
+                    <li><strong>Search paging</strong> no longer gets stuck when many messages share a timestamp, and never shows the same message twice.</li>
+                    <li><strong>Search index integrity</strong>
+                        <ul>
+                            <li>If your Messages database is replaced (restoring from a backup, migrating to a new Mac), Hourglass notices and rebuilds instead of showing stale results.</li>
+                            <li>Edits, unsends, and deleted messages stay in sync.</li>
+                            <li>AI search no longer loses older conversations after an interrupted or incremental index update.</li>
+                        </ul>
+                    </li>
+                </ul>
+                <h4>Heads up</h4>
+                <p>The first launch after updating rebuilds the search index once. Expect a few minutes for a large history. Keyword search keeps working while it runs, and AI search fills back in on its own shortly after.</p>
+            ]]></description>
+            <enclosure
+                url="https://hourglass-downloads.ammesatyajit.workers.dev/update/0.5.0/Hourglass.dmg"
+                type="application/octet-stream"
+                sparkle:edSignature="dSDz2dLcplUJp3RcBPMq/ZcjSg1xSiwljHqGmq66MEN5GXBKb7i8zEs9RPXhqlxQJaasO5NhUYuPk7nLU/+1Ag==" length="21741008" />
+        </item>
+        <item>
             <title>Version 0.4.3</title>
             <pubDate>Sat, 05 Dec 2026 06:00:55 +0000</pubDate>
             <sparkle:version>10</sparkle:version>
